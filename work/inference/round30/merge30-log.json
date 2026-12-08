@@ -1,0 +1,252 @@
+{
+ "base_md5": "8c605b814d65bd26ee4984b094e0b680",
+ "fresh_md5": "99f50668d54c4edc88a5e79f6cc0e8cd",
+ "candidate_md5": "d0a31ccd536a79603e4f828a5584a40c",
+ "tiers": {
+  "medium": 6087,
+  "none": 421,
+  "low": 668,
+  "high": 328,
+  "data": 49,
+  "data_low": 44,
+  "data_medium": 5
+ },
+ "usable_functions": 6415,
+ "function_total": 7504,
+ "usable_share_of_functions": 0.8548773987206824,
+ "usable_all_records": 6420,
+ "changes": [
+  {
+   "module": "fpcrt.dll",
+   "name": "__muls",
+   "old": [
+    "low",
+    "DWORD __muls(DWORD a0, DWORD a1);"
+   ],
+   "new": [
+    "medium",
+    "DWORD __muls(DWORD a0, DWORD a1);"
+   ],
+   "evidence": [
+    "ghidra:disagree",
+    "fpcrt:name-from-forwarder",
+    "owncode:prologue-2args",
+    "round30:fp-body"
+   ],
+   "source": "round30:fp-body"
+  },
+  {
+   "module": "fpcrt.dll",
+   "name": "__divs",
+   "old": [
+    "low",
+    "DWORD __divs(DWORD a0, DWORD a1);"
+   ],
+   "new": [
+    "medium",
+    "DWORD __divs(DWORD a0, DWORD a1);"
+   ],
+   "evidence": [
+    "ghidra:disagree",
+    "fpcrt:name-from-forwarder",
+    "owncode:prologue-2args",
+    "round30:fp-body"
+   ],
+   "source": "round30:fp-body"
+  },
+  {
+   "module": "k.fpcrt.dll",
+   "name": "__muls",
+   "old": [
+    "low",
+    "DWORD __muls(DWORD a0, DWORD a1);"
+   ],
+   "new": [
+    "medium",
+    "DWORD __muls(DWORD a0, DWORD a1);"
+   ],
+   "evidence": [
+    "ghidra:disagree",
+    "fpcrt:name-from-forwarder",
+    "owncode:prologue-2args",
+    "round30:fp-body"
+   ],
+   "source": "round30:fp-body"
+  },
+  {
+   "module": "k.fpcrt.dll",
+   "name": "__divs",
+   "old": [
+    "low",
+    "DWORD __divs(DWORD a0, DWORD a1);"
+   ],
+   "new": [
+    "medium",
+    "DWORD __divs(DWORD a0, DWORD a1);"
+   ],
+   "evidence": [
+    "ghidra:disagree",
+    "fpcrt:name-from-forwarder",
+    "owncode:prologue-2args",
+    "round30:fp-body"
+   ],
+   "source": "round30:fp-body"
+  },
+  {
+   "module": "coredll.dll",
+   "name": "__muls",
+   "old": [
+    "low",
+    "DWORD __muls(DWORD a0, DWORD a1);"
+   ],
+   "new": [
+    "medium",
+    "DWORD __muls(DWORD a0, DWORD a1);"
+   ],
+   "evidence": [
+    "forwarder:FPCRT.#984",
+    "fpcrt:prototype-name-fixed",
+    "owncode:prologue-2args",
+    "round30:fp-target-confidence"
+   ],
+   "source": "round30:fp-target-confidence"
+  },
+  {
+   "module": "coredll.dll",
+   "name": "__divs",
+   "old": [
+    "low",
+    "DWORD __divs(DWORD a0, DWORD a1);"
+   ],
+   "new": [
+    "medium",
+    "DWORD __divs(DWORD a0, DWORD a1);"
+   ],
+   "evidence": [
+    "forwarder:FPCRT.#963",
+    "fpcrt:prototype-name-fixed",
+    "owncode:prologue-2args",
+    "round30:fp-target-confidence"
+   ],
+   "source": "round30:fp-target-confidence"
+  },
+  {
+   "module": "coredll.dll",
+   "name": "__i64tod",
+   "old": [
+    "low",
+    "DWORD __i64tod(DWORD a0, DWORD a1);"
+   ],
+   "new": [
+    "medium",
+    "DWORD __i64tod(DWORD a0, DWORD a1);"
+   ],
+   "evidence": [
+    "forwarder:FPCRT.#975",
+    "fpcrt:prototype-name-fixed",
+    "round29:fp-frame-fix",
+    "owncode:prologue-2args",
+    "round30:fp-target-confidence"
+   ],
+   "source": "round30:fp-target-confidence"
+  },
+  {
+   "module": "coredll.dll",
+   "name": "__itos",
+   "old": [
+    "low",
+    "DWORD __itos(DWORD a0);"
+   ],
+   "new": [
+    "medium",
+    "DWORD __itos(DWORD a0);"
+   ],
+   "evidence": [
+    "forwarder:FPCRT.#978",
+    "fpcrt:prototype-name-fixed",
+    "round29:fp-frame-fix",
+    "owncode:prologue-1args",
+    "round30:fp-target-confidence"
+   ],
+   "source": "round30:fp-target-confidence"
+  },
+  {
+   "module": "k.coredll.dll",
+   "name": "__muls",
+   "old": [
+    "low",
+    "DWORD __muls(DWORD a0, DWORD a1);"
+   ],
+   "new": [
+    "medium",
+    "DWORD __muls(DWORD a0, DWORD a1);"
+   ],
+   "evidence": [
+    "forwarder:FPCRT.#984",
+    "fpcrt:prototype-name-fixed",
+    "owncode:prologue-2args",
+    "round30:fp-target-confidence"
+   ],
+   "source": "round30:fp-target-confidence"
+  },
+  {
+   "module": "k.coredll.dll",
+   "name": "__divs",
+   "old": [
+    "low",
+    "DWORD __divs(DWORD a0, DWORD a1);"
+   ],
+   "new": [
+    "medium",
+    "DWORD __divs(DWORD a0, DWORD a1);"
+   ],
+   "evidence": [
+    "forwarder:FPCRT.#963",
+    "fpcrt:prototype-name-fixed",
+    "owncode:prologue-2args",
+    "round30:fp-target-confidence"
+   ],
+   "source": "round30:fp-target-confidence"
+  },
+  {
+   "module": "k.coredll.dll",
+   "name": "__i64tod",
+   "old": [
+    "low",
+    "DWORD __i64tod(DWORD a0, DWORD a1);"
+   ],
+   "new": [
+    "medium",
+    "DWORD __i64tod(DWORD a0, DWORD a1);"
+   ],
+   "evidence": [
+    "forwarder:FPCRT.#975",
+    "fpcrt:prototype-name-fixed",
+    "round29:fp-frame-fix",
+    "owncode:prologue-2args",
+    "round30:fp-target-confidence"
+   ],
+   "source": "round30:fp-target-confidence"
+  },
+  {
+   "module": "k.coredll.dll",
+   "name": "__itos",
+   "old": [
+    "low",
+    "DWORD __itos(DWORD a0);"
+   ],
+   "new": [
+    "medium",
+    "DWORD __itos(DWORD a0);"
+   ],
+   "evidence": [
+    "forwarder:FPCRT.#978",
+    "fpcrt:prototype-name-fixed",
+    "round29:fp-frame-fix",
+    "owncode:prologue-1args",
+    "round30:fp-target-confidence"
+   ],
+   "source": "round30:fp-target-confidence"
+  }
+ ]
+}
