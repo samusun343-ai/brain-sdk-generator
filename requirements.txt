@@ -1,0 +1,10 @@
+# Python 3.10+ (tested on 3.12.3)
+# Core tool: standard library only.
+# Optional, by stage:
+capstone==5.0.9   # infer stage + EXE function analysis (ARM disassembly).
+                  # Without it, infer fails with a clear error and the
+                  # coverage stage records per-file analysis errors
+                  # instead of inventing results.
+# clang is NOT a pip package: install your distro's clang (the verify
+# stage defaults to `clang-18`; pass --clang <name> to use another).
+# mtools (mdir) is optional, only for --cross-check of FAT totals.

@@ -1,0 +1,19 @@
+#!/usr/bin/env python3
+"""Single entry point for the Windows CE Firmware / ROM Analyzer.
+
+Usage (from the sandbox root):
+    ./wince-analyzer analyze emmc-copy/emmc.img --out kit-run
+
+This is a thin launcher: it puts work/ on sys.path and hands off to
+the unified CLI (work/wince_analyzer/cli.py, ``python -m
+wince_analyzer`` from inside work/).
+"""
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "work"))
+
+from wince_analyzer.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    raise SystemExit(main())

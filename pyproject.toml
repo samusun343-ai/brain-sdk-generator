@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wince-analyzer"
+version = "1.0"
+description = "Windows CE Firmware / ROM Analyzer: eMMC dump -> per-device SDK kit"
+requires-python = ">=3.10"
+dependencies = ["capstone==5.0.9"]
+license = { text = "MIT" }
+
+[project.scripts]
+wince-analyzer = "wince_analyzer.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "work" }
+packages = ["wince_analyzer", "wince_analyzer.formats",
+            "wince_analyzer.extract", "wince_analyzer.naming",
+            "wince_analyzer.sdk"]
