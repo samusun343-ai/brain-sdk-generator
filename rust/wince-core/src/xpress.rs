@@ -250,7 +250,7 @@ pub fn decompress_xpress_huffman(
                 } else if tail_bits >= 32 && reader.bits != 0 {
                     return Err("nonzero bits after EOF symbol".into());
                 }
-                if data[reader.pos..].iter().all(|b| *b == 0) {
+                if data.get(reader.pos..).unwrap_or(&[]).iter().all(|b| *b == 0) {
                     return Ok(out);
                 }
                 return Err("trailing data after EOF symbol".into());

@@ -22,6 +22,18 @@ const CACHE_VERSION: &str = "v1";
 const RETDEC_TIMEOUT_SEC: u64 = 900;
 const GHIDRA_TIMEOUT_SEC: u64 = 3600;
 const RETDEC_MAX_MEMORY: u64 = 3 * 1024 * 1024 * 1024;
+
+/// RetDec memory cap; `WINCE_RETDEC_MAX_MEMORY_MB` overrides it
+/// for memory-tight hosts (a cold run was OOM-killed at the 3GiB
+/// default alongside other work).  Default unchanged.
+fn retdec_max_memory() -> u64 {
+    std::env::var("WINCE_RETDEC_MAX_MEMORY_MB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|mb| *mb >= 256)
+        .map(|mb| mb * 1024 * 1024)
+        .unwrap_or(RETDEC_MAX_MEMORY)
+}
 const RETDEC_SELECT_CHUNK: usize = 25;
 
 fn is_executable(p: &Path) -> bool {
@@ -300,17 +312,49 @@ fn run_with_timeout(
 ) -> Result<(i32, String, String), String> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    // Drain both pipes concurrently: Ghidra/RetDec log far more
+    // than the 64KiB pipe buffer, and reading only after exit
+    // deadlocks the child on write until the timeout fires
+    // (this was the clean-tree 2h stall: targeted batch blocked
+    // on its log pipe, then the full batch did the same).
+    // Keep only a tail; callers use the last few hundred chars.
+    fn drain<R: std::io::Read + Send + 'static>(
+        mut pipe: R,
+    ) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut tail: Vec<u8> = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        tail.extend_from_slice(&buf[..n]);
+                        if tail.len() > 262_144 {
+                            let cut = tail.len() - 131_072;
+                            tail.drain(..cut);
+                        }
+                    }
+                }
+            }
+            tail
+        })
+    }
+    let out_thread = child.stdout.take().map(drain);
+    let err_thread = child.stderr.take().map(drain);
     let deadline = Instant::now() + Duration::from_secs(timeout_sec);
     loop {
         match child.try_wait() {
-            Ok(Some(_status)) => {
-                let out = child
-                    .wait_with_output()
-                    .map_err(|e| e.to_string())?;
+            Ok(Some(status)) => {
+                let stdout = out_thread
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                let stderr = err_thread
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
                 return Ok((
-                    out.status.code().unwrap_or(-1),
-                    String::from_utf8_lossy(&out.stdout).into_owned(),
-                    String::from_utf8_lossy(&out.stderr).into_owned(),
+                    status.code().unwrap_or(-1),
+                    String::from_utf8_lossy(&stdout).into_owned(),
+                    String::from_utf8_lossy(&stderr).into_owned(),
                 ));
             }
             Ok(None) => {
@@ -411,7 +455,7 @@ fn retdec_one(
         "json",
         "--cleanup",
         "--max-memory",
-        &RETDEC_MAX_MEMORY.to_string(),
+        &retdec_max_memory().to_string(),
         "-o",
         &format!("{}.c.json", outbase.display()),
     ]);
@@ -984,24 +1028,61 @@ pub fn derive_ghidra_argc(
         }
     }
     if !todo.is_empty() {
-        let batch_modules: Vec<(String, Vec<u8>)> =
-            todo.iter().map(|(m, _)| (*m).clone()).collect();
-        let fresh = match ghidra_batch(&binary, &batch_modules, GHIDRA_TIMEOUT_SEC, mode) {
-            Ok(f) => f,
-            Err(e) => {
-                let err200: String = e.chars().take(200).collect();
-                summary_push(
-                    &mut summary,
-                    "failed",
-                    obj(vec![
-                        ("module", Json::str("*")),
-                        ("error", Json::str(&err200)),
-                    ]),
-                );
-                progress(&format!("ghidra-internal: batch failed ({e})"));
-                obj(vec![])
+        // Chunked batches: the cache is written per chunk, so a
+        // killed cold run resumes from the last completed chunk
+        // instead of losing the whole (132-module) batch, and
+        // progress is visible while the batch runs.  Results are
+        // per-module independent; ordering of argc_fields and the
+        // summary shape are unchanged.
+        const GHIDRA_CHUNK: usize = 16;
+        let n_chunks = todo.len().div_ceil(GHIDRA_CHUNK);
+        let mut fresh_fields: Vec<(String, Json)> = Vec::new();
+        for (ci, chunk) in todo.chunks(GHIDRA_CHUNK).enumerate() {
+            progress(&format!(
+                "ghidra-internal: {mode} chunk {}/{} ({} modules)",
+                ci + 1,
+                n_chunks,
+                chunk.len()
+            ));
+            let batch_modules: Vec<(String, Vec<u8>)> =
+                chunk.iter().map(|(m, _)| (*m).clone()).collect();
+            let fresh = match ghidra_batch(&binary, &batch_modules, GHIDRA_TIMEOUT_SEC, mode) {
+                Ok(f) => f,
+                Err(e) => {
+                    let err200: String = e.chars().take(200).collect();
+                    summary_push(
+                        &mut summary,
+                        "failed",
+                        obj(vec![
+                            ("module", Json::str("*")),
+                            ("error", Json::str(&err200)),
+                        ]),
+                    );
+                    progress(&format!("ghidra-internal: batch failed ({e})"));
+                    obj(vec![])
+                }
+            };
+            for (k, v) in fresh.fields() {
+                fresh_fields.push((k.clone(), v.clone()));
             }
-        };
+            // Checkpoint this chunk's cache entries immediately.
+            for (module, cpath) in chunk {
+                let base = Path::new(&module.0)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| module.0.clone());
+                if let Some(entries) = fresh.get(&base.to_lowercase()) {
+                    cache_write(
+                        cpath,
+                        &obj(vec![
+                            ("module", Json::str(&module.0.to_lowercase())),
+                            ("entries", entries.clone()),
+                        ]),
+                    );
+                }
+            }
+        }
+        let fresh = Json::Obj(fresh_fields);
         for (module, cpath) in &todo {
             let base = Path::new(&module.0)
                 .file_name()

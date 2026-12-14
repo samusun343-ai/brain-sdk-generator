@@ -1,18 +1,22 @@
 //! Unified CLI for the Windows CE Firmware / ROM Analyzer.
 //!
-//! One command runs the whole pipeline end to end::
+//! One command runs the whole pipeline end to end:
 //!
-//!     wince-analyzer analyze emmc.img --out kit/
+//! ```text
+//! wince-analyzer analyze emmc.img --out kit/
+//! ```
 //!
-//! Stages (each runnable alone, and resumable from a stage)::
+//! Stages (each runnable alone, and resumable from a stage):
 //!
-//!     parse     parse the image (MBR, XIP ROM TOC, model string)
-//!     extract   build the FAT inventory (all FAT partitions, hashed)
-//!     infer     infer export signatures from the code
-//!     coverage  exhaustive binary inventory (boot blob, EXEs, ROM
-//!               files, NAND PEs by real PE header, diag-NK search)
-//!     generate  write the per-device SDK kit
-//!     verify    verify the generated kit
+//! ```text
+//! parse     parse the image (MBR, XIP ROM TOC, model string)
+//! extract   build the FAT inventory (all FAT partitions, hashed)
+//! infer     infer export signatures from the code
+//! coverage  exhaustive binary inventory (boot blob, EXEs, ROM
+//!           files, NAND PEs by real PE header, diag-NK search)
+//! generate  write the per-device SDK kit
+//! verify    verify the generated kit
+//! ```
 //!
 //! Defaults are deliberately general: the inference stage is RUN
 //! fresh for the input image by default (`--inference` only skips

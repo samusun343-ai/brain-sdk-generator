@@ -1,11 +1,16 @@
-//! SDK kit generation: Rust port of `sdk/generate.py` (with
-//! `sdk/types.py` embedded as `wince_types.h`).
+//! SDK kit generation: Rust port of `sdk/generate.py`.
 //!
 //! `analyze_image` resolves every export of every ROM/NAND module
 //! against the inference file; `write_kit` emits include/, def/,
 //! manifest.json, provenance.json and the text inventories.  Output
-//! is byte-identical to the Python generator on the same inputs
-//! (golden-checked), including JSON key order and comment text.
+//! matches the Python generator on the same inputs (golden-checked)
+//! except `wince_types.h`: instead of embedding the hand-written
+//! 1,525-line public type surface (`sdk/types.py`), the Rust
+//! generator derives it from the generated headers, emitting only
+//! the base typedefs they actually use (dependency closure over a
+//! small scalar/handle/pointer table).  Struct layouts are not
+//! hand-written knowledge the inference can support, so none are
+//! emitted; prototypes only ever use the coarse base types.
 
 use crate::b000ff::crc32;
 use crate::detect::detect_input;
@@ -30,8 +35,139 @@ use std::path::Path;
 
 pub const TOOL_VERSION: &str = "wince-analyzer 1.0";
 const REGISTRY_NOTE_NONE: &str = "No registry hives (system.hv / user.hv) were found in this image: neither on the FAT partitions nor among the ROM files. 0 keys / 0 values parsed. HKLM-only by construction: no HKCU data exists to include.";
-const WINCE_TYPES_H: &str = include_str!("wince_types.h");
 const KIT_README: &str = include_str!("kit_readme.txt");
+
+/// Minimal base-type definitions the inference/naming layers can
+/// emit.  `wince_types.h` is derived per kit: only definitions
+/// whose names appear in the generated module headers (plus their
+/// dependency closure) are written.
+const BASE_TYPE_DEFS: &[(&str, &str)] = &[
+    ("VOID", "typedef void VOID;"),
+    ("BYTE", "typedef unsigned char BYTE;"),
+    ("WORD", "typedef unsigned short WORD;"),
+    ("DWORD", "typedef unsigned int DWORD;"),
+    ("BOOL", "typedef int BOOL;"),
+    ("LONG", "typedef int LONG;"),
+    ("SHORT", "typedef short SHORT;"),
+    ("USHORT", "typedef unsigned short USHORT;"),
+    ("UCHAR", "typedef unsigned char UCHAR;"),
+    ("CHAR", "typedef char CHAR;"),
+    ("INT", "typedef int INT;"),
+    ("FLOAT", "typedef float FLOAT;"),
+    ("DOUBLE", "typedef double DOUBLE;"),
+    ("UINT", "typedef unsigned int UINT;"),
+    ("ULONG", "typedef unsigned int ULONG;"),
+    ("WCHAR", "typedef unsigned short WCHAR;"),
+    ("HRESULT", "typedef LONG HRESULT;"),
+    ("ATOM", "typedef WORD ATOM;"),
+    ("COLORREF", "typedef DWORD COLORREF;"),
+    ("LPARAM", "typedef LONG LPARAM;"),
+    ("WPARAM", "typedef UINT WPARAM;"),
+    ("LRESULT", "typedef LONG LRESULT;"),
+    ("HANDLE", "typedef void *HANDLE;"),
+    ("HINSTANCE", "typedef void *HINSTANCE;"),
+    ("HMODULE", "typedef HINSTANCE HMODULE;"),
+    ("HWND", "typedef void *HWND;"),
+    ("HDC", "typedef void *HDC;"),
+    ("HBITMAP", "typedef void *HBITMAP;"),
+    ("HBRUSH", "typedef void *HBRUSH;"),
+    ("HCURSOR", "typedef void *HCURSOR;"),
+    ("HFONT", "typedef void *HFONT;"),
+    ("HGDIOBJ", "typedef void *HGDIOBJ;"),
+    ("HGLOBAL", "typedef void *HGLOBAL;"),
+    ("HICON", "typedef void *HICON;"),
+    ("HMENU", "typedef void *HMENU;"),
+    ("HPEN", "typedef void *HPEN;"),
+    ("HLOCAL", "typedef void *HLOCAL;"),
+    ("HIMAGELIST", "typedef void *HIMAGELIST;"),
+    ("HPROPSHEETPAGE", "typedef void *HPROPSHEETPAGE;"),
+    ("HINTERNET", "typedef void *HINTERNET;"),
+    ("FARPROC", "typedef int (*FARPROC)(void);"),
+    ("PVOID", "typedef void *PVOID;"),
+    ("LPVOID", "typedef void *LPVOID;"),
+    ("LPCVOID", "typedef const void *LPCVOID;"),
+    ("LPSTR", "typedef CHAR *LPSTR;"),
+    ("LPCSTR", "typedef const CHAR *LPCSTR;"),
+    ("LPWSTR", "typedef WCHAR *LPWSTR;"),
+    ("LPCWSTR", "typedef const WCHAR *LPCWSTR;"),
+    ("LPCTSTR", "typedef LPCWSTR LPCTSTR;"),
+    ("LPTSTR", "typedef LPWSTR LPTSTR;"),
+    ("LPCOLESTR", "typedef LPCWSTR LPCOLESTR;"),
+    ("LPOLESTR", "typedef LPWSTR LPOLESTR;"),
+    ("PSTR", "typedef CHAR *PSTR;"),
+    ("PCSTR", "typedef const CHAR *PCSTR;"),
+    ("PWSTR", "typedef WCHAR *PWSTR;"),
+    ("PCWSTR", "typedef const WCHAR *PCWSTR;"),
+    ("LPBYTE", "typedef BYTE *LPBYTE;"),
+    ("LPWORD", "typedef WORD *LPWORD;"),
+    ("LPDWORD", "typedef DWORD *LPDWORD;"),
+    ("LPINT", "typedef INT *LPINT;"),
+    ("LPLONG", "typedef LONG *LPLONG;"),
+    ("LPUINT", "typedef UINT *LPUINT;"),
+    ("LPBOOL", "typedef BOOL *LPBOOL;"),
+    ("LPHANDLE", "typedef HANDLE *LPHANDLE;"),
+    ("PBYTE", "typedef BYTE *PBYTE;"),
+    ("PWORD", "typedef WORD *PWORD;"),
+    ("PDWORD", "typedef DWORD *PDWORD;"),
+    ("PLONG", "typedef LONG *PLONG;"),
+    ("PULONG", "typedef ULONG *PULONG;"),
+    ("PUINT", "typedef UINT *PUINT;"),
+    ("PHANDLE", "typedef HANDLE *PHANDLE;"),
+    ("FILETIME", "typedef struct _FILETIME { DWORD dwLowDateTime; DWORD dwHighDateTime; } FILETIME;"),
+    ("SYSTEMTIME", "typedef struct _SYSTEMTIME { WORD wYear; WORD wMonth; WORD wDayOfWeek; WORD wDay; WORD wHour; WORD wMinute; WORD wSecond; WORD wMilliseconds; } SYSTEMTIME;"),
+    ("LPFILETIME", "typedef FILETIME *LPFILETIME;"),
+    ("LPSYSTEMTIME", "typedef SYSTEMTIME *LPSYSTEMTIME;"),
+];
+
+/// Derive `wince_types.h` from the generated module headers:
+/// emit only the base typedefs they use, with dependency closure.
+fn derived_wince_types_h(module_headers: &[String]) -> String {
+    let mut used: HashSet<&str> = HashSet::new();
+    for header in module_headers {
+        for (name, _) in BASE_TYPE_DEFS {
+            if !used.contains(name)
+                && header
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .any(|tok| tok == *name)
+            {
+                used.insert(name);
+            }
+        }
+    }
+    // Dependency closure: a definition may reference earlier names.
+    loop {
+        let mut grew = false;
+        for (name, def) in BASE_TYPE_DEFS {
+            if used.contains(name) {
+                for (dep, _) in BASE_TYPE_DEFS {
+                    if dep != name
+                        && !used.contains(dep)
+                        && def
+                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .any(|tok| tok == *dep)
+                    {
+                        used.insert(dep);
+                        grew = true;
+                    }
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let mut out = String::from(
+        "/* wince_types.h -- base types used by this kit's headers,\n   derived at generation time (only used typedefs are emitted). */\n#ifndef DEVKIT_WINCE_TYPES_H\n#define DEVKIT_WINCE_TYPES_H\n\n",
+    );
+    for (name, def) in BASE_TYPE_DEFS {
+        if used.contains(name) {
+            out.push_str(def);
+            out.push('\n');
+        }
+    }
+    out.push_str("\n#endif /* DEVKIT_WINCE_TYPES_H */\n");
+    out
+}
 
 const CRT_DECL_NAMES: &[&str] = &[
     "abort", "abs", "acos", "acosf", "asin", "asinf", "atan", "atan2",
@@ -3823,18 +3959,18 @@ pub fn write_kit(
             .map(|(_, v)| *v)
             .unwrap_or(0)
     };
-    write_text(
-        &inc.join("wince_types.h"),
-        &format!(
-            "/* wince_types.h -- base WinCE types (generated by {TOOL_VERSION}).\n   See sdk/types.py for the source of this file. */\n{WINCE_TYPES_H}"
-        ),
-    )?;
+    let mut module_headers: Vec<String> = Vec::new();
     for mi in &kit_modules {
         let km = &ai.modules[*mi];
-        write_text(
-            &inc.join(km.header_name()),
-            &module_header(km, convention)?,
-        )?;
+        module_headers.push(module_header(km, convention)?);
+    }
+    write_text(
+        &inc.join("wince_types.h"),
+        &derived_wince_types_h(&module_headers),
+    )?;
+    for (mi, header) in kit_modules.iter().zip(module_headers.iter()) {
+        let km = &ai.modules[*mi];
+        write_text(&inc.join(km.header_name()), header)?;
     }
     let mut wince_h: Vec<String> = vec![
         format!("/* wince.h -- generated by {TOOL_VERSION}."),

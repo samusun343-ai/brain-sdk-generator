@@ -1,11 +1,13 @@
 //! SD additional-app builders.
 //!
-//! An additional app on SD is a folder containing four files::
+//! An additional app on SD is a folder containing four files:
 //!
-//!     AppMain.exe   the application (any CE PE; see the gate below)
-//!     AppMain.cfg   display-size conditions only — NOT a model gate
-//!     index.din     list display only (the launch path never opens it)
-//!     AppMain.blr   the 1024-byte companion the wceprj gate verifies
+//! ```text
+//! AppMain.exe   the application (any CE PE; see the gate below)
+//! AppMain.cfg   display-size conditions only — NOT a model gate
+//! index.din     list display only (the launch path never opens it)
+//! AppMain.blr   the 1024-byte companion the wceprj gate verifies
+//! ```
 //!
 //! The gate (the wceprj.exe gate function in the analysed image's
 //! wceprj.exe, a version-specific documentation reference, NOT
