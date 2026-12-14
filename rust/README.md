@@ -7,8 +7,7 @@ PASS, tests pass) before it replaces the Python path.
 
 - Stage 1 (`wince-core`): PE32 parser, WinCE `.pdata` reader,
   pure-Rust ARMv5TEJ/Thumb-1 decoders (structured operands +
-  capstone-compatible mnemonics). No external crates, builds
-  offline. Golden-checked against the Python formats layer on all
+  capstone-compatible mnemonics). Golden-checked against the Python formats layer on all
   151 ROM modules of the input image: PE/pdata field diff 0;
   mnemonic census over all .pdata bodies 3,129,263/3,129,886
   (99.9801%) identical to capstone, the remainder being
@@ -82,10 +81,24 @@ PASS, tests pass) before it replaces the Python path.
   decoder-garbage class), all post-fields exact, 15.6s vs Python
   182.8s; 34 extras (4 record + 30 caller) exact diff 0 including
   65,984 call sites; 185 analyses / 163,336 sites in 35.1s.
-- Later: inference core, pseudo-dynamic, generate/verify, CLI;
-  Ghidra/RetDec stay internal subprocesses until the
-  ghidra-decompiler experiment decides otherwise (see
-  `remeasure/push-clean/perf/rust-plan.md`, local only).
+- Later stages (inference core, pseudo-dynamic, generate/verify,
+  CLI) are in: the Rust binary runs the full pipeline
+  (`analyze`/`infer`/`generate`/`verify`/...) on the image alone.
+  RetDec stays an internal subprocess; targeted decompilation
+  runs in-process via the pure-Rust ghidra-decompiler crate
+  (feature `ghidra-rust`, **on by default**), and the Java
+  Ghidra full-mode derivation is removed -- the own-engine
+  signature gate covers it (usable 7,498/7,498, no demotions vs
+  the full-mode baseline; see
+  `remeasure/push-clean/perf/ghidra-swap/report.md`, local only).
+  The Python tree under `work/` remains as the reference
+  implementation the Rust port was golden-checked against.
 
-Build: `cargo build --release` in `wince-core/`.
+Build: `cargo build --release` in `wince-core/`. The default
+build fetches ghidra-decompiler (Apache-2.0, see
+`wince-core/NOTICE`) and its transitive dependencies from
+crates.io at build time (or use a vendored copy); the binary
+is ~19.1MB and needs no network or Java at run time.
+`--no-default-features` builds offline with no external
+dependencies, but the decompiler agreement lane is then inert.
 Test: `cargo test --release`.

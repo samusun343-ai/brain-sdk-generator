@@ -1,10 +1,14 @@
-//! Internal decompiler execution: Rust port of
-//! `extract/layers/decompiler_internal.py`. Runs RetDec / Ghidra
-//! headless as subprocesses on module bytes taken from the image,
-//! with the same on-disk cache format (`decompiler-internal/`), so
-//! warm caches are shared with the Python implementation. No
-//! evidence file is bundled; the tools are located via the same
-//! environment variables / `~/opt` layout.
+//! Internal decompiler execution. RetDec runs as a subprocess
+//! on module bytes taken from the image (located via the same
+//! environment variables / `~/opt` layout as the Python
+//! implementation, cache format `decompiler-internal/` shared).
+//! Targeted decompilation runs in-process with the pure-Rust
+//! ghidra-decompiler crate (feature `ghidra-rust`, on by
+//! default; see NOTICE).  There is no Java Ghidra subprocess:
+//! the full-mode auto-analysis signatures it used to supply are
+//! covered by the own-engine signature gate
+//! (`layers_agree::own_sig_gate_enabled`).  No evidence file is
+//! bundled; everything is derived from the input image.
 
 use crate::callsites::export_key;
 use crate::infer::{farr, fi, fs, obj};
@@ -20,7 +24,6 @@ use std::time::{Duration, Instant};
 
 const CACHE_VERSION: &str = "v1";
 const RETDEC_TIMEOUT_SEC: u64 = 900;
-const GHIDRA_TIMEOUT_SEC: u64 = 3600;
 const RETDEC_MAX_MEMORY: u64 = 3 * 1024 * 1024 * 1024;
 
 /// RetDec memory cap; `WINCE_RETDEC_MAX_MEMORY_MB` overrides it
@@ -76,79 +79,6 @@ pub fn find_retdec() -> Option<String> {
     None
 }
 
-pub fn find_ghidra() -> Option<String> {
-    if let Ok(cand) = std::env::var("WINCE_GHIDRA_HEADLESS") {
-        if is_executable(Path::new(&cand)) {
-            return Some(cand);
-        }
-    }
-    if let Ok(home) = std::env::var("GHIDRA_INSTALL_DIR") {
-        let p = Path::new(&home).join("support").join("analyzeHeadless");
-        if is_executable(&p) {
-            return Some(p.to_string_lossy().into_owned());
-        }
-    }
-    if let Some(found) = which("analyzeHeadless") {
-        return Some(found);
-    }
-    for root in [home_opt(), Some(PathBuf::from("/opt"))].into_iter().flatten() {
-        if !root.is_dir() {
-            continue;
-        }
-        let mut dirs: Vec<PathBuf> = std::fs::read_dir(&root)
-            .map(|rd| {
-                rd.filter_map(|e| e.ok())
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.file_name()
-                            .map(|n| n.to_string_lossy().starts_with("ghidra_"))
-                            .unwrap_or(false)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        dirs.sort();
-        for d in dirs.into_iter().rev() {
-            let p = d.join("support").join("analyzeHeadless");
-            if is_executable(&p) {
-                return Some(p.to_string_lossy().into_owned());
-            }
-        }
-    }
-    None
-}
-
-fn java_home() -> Option<String> {
-    if let Ok(v) = std::env::var("JAVA_HOME") {
-        if !v.is_empty() {
-            return Some(v);
-        }
-    }
-    let root = home_opt()?;
-    if !root.is_dir() {
-        return None;
-    }
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&root)
-        .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.file_name()
-                        .map(|n| n.to_string_lossy().starts_with("java"))
-                        .unwrap_or(false)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    dirs.sort();
-    for d in dirs.into_iter().rev() {
-        if d.join("bin").join("java").is_file() {
-            return Some(d.to_string_lossy().into_owned());
-        }
-    }
-    None
-}
-
 /// `candidate_modules(results, analyses, tool)`.
 pub fn candidate_modules(results: &Json, analyses: &[Json], tool: &str) -> BTreeSet<String> {
     let owncode = owncode_map(analyses);
@@ -184,53 +114,6 @@ pub fn candidate_modules(results: &Json, analyses: &[Json], tool: &str) -> BTree
                     break;
                 }
             }
-            let shape = fs(own, "wrapper_shape").unwrap_or("none");
-            let call_targets: HashSet<i64> = farr(own, "call_targets")
-                .iter()
-                .filter_map(|v| v.as_i64())
-                .collect();
-            if parse_filed_argc(entry) == Some(0)
-                && fi(own, "argc").is_none()
-                && (shape == "none" || shape.is_empty())
-                && !own.get("is_stub").map(|v| v.truthy()).unwrap_or(false)
-                && !own.get("marshal_shape").map(|v| v.truthy()).unwrap_or(false)
-                && call_targets.len() == 1
-                && own.get("returns_value").map(|v| !matches!(v, Json::Null)).unwrap_or(false)
-            {
-                mods.insert(ml.clone());
-                break;
-            }
-        }
-    }
-    mods
-}
-
-/// `layer_agreement_candidate_modules(results, analyses, retdec_argc)`.
-pub fn layer_agreement_candidate_modules(
-    results: &Json,
-    analyses: &[Json],
-    retdec_argc: &Json,
-) -> BTreeSet<String> {
-    let owncode = owncode_map(analyses);
-    let mut mods: BTreeSet<String> = BTreeSet::new();
-    for (module, records) in results.fields() {
-        let ml = module.to_lowercase();
-        let rmap = retdec_argc.get(&ml);
-        for (key, entry) in records.fields() {
-            let tier = fs(entry, "sig_confidence");
-            if tier != Some("low") && tier != Some("none") {
-                continue;
-            }
-            if fs(entry, "export_kind") == Some("data") {
-                continue;
-            }
-            if rmap.and_then(|m| m.get(key)).is_none() {
-                continue;
-            }
-            let own = match owncode.get(&(ml.clone(), key.clone())) {
-                Some(o) if o.truthy() => *o,
-                _ => continue,
-            };
             let shape = fs(own, "wrapper_shape").unwrap_or("none");
             let call_targets: HashSet<i64> = farr(own, "call_targets")
                 .iter()
@@ -312,11 +195,11 @@ fn run_with_timeout(
 ) -> Result<(i32, String, String), String> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    // Drain both pipes concurrently: Ghidra/RetDec log far more
+    // Drain both pipes concurrently: RetDec logs far more
     // than the 64KiB pipe buffer, and reading only after exit
     // deadlocks the child on write until the timeout fires
-    // (this was the clean-tree 2h stall: targeted batch blocked
-    // on its log pipe, then the full batch did the same).
+    // (a subprocess blocked on its log pipe stalls the run
+    // until the timeout fires).
     // Keep only a tail; callers use the last few hundred chars.
     fn drain<R: std::io::Read + Send + 'static>(
         mut pipe: R,
@@ -820,174 +703,8 @@ pub fn derive_retdec_argc(
     (Json::Obj(argc_fields), summary)
 }
 
-const GHIDRA_SCRIPT: &str = include_str!("ghidra_script.java");
-
-fn ghidra_batch(
-    binary: &str,
-    modules: &[(String, Vec<u8>)],
-    timeout: u64,
-    mode: &str,
-) -> Result<Json, String> {
-    let td = TempDir::new("wince-ghidra-").map_err(|e| e.to_string())?;
-    let mods_dir = td.0.join("modules");
-    let import_dir = td.0.join("import");
-    let out_dir = td.0.join("out");
-    let script_dir = td.0.join("scripts");
-    let proj_dir = td.0.join("projects");
-    for d in [&mods_dir, &import_dir, &out_dir, &script_dir, &proj_dir] {
-        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(script_dir.join("WinceTargetedBatch.java"), GHIDRA_SCRIPT)
-        .map_err(|e| e.to_string())?;
-    let mut seen: HashSet<String> = HashSet::new();
-    for (name, pe_bytes) in modules {
-        let base = Path::new(name)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| name.clone());
-        if !seen.insert(base.to_lowercase()) {
-            continue;
-        }
-        std::fs::write(mods_dir.join(&base), pe_bytes).map_err(|e| e.to_string())?;
-        std::fs::write(import_dir.join(&base), pe_bytes).map_err(|e| e.to_string())?;
-        let pe = parse_pe(pe_bytes).map_err(|e| e.0)?;
-        let exports: Vec<Json> = pe
-            .exports
-            .iter()
-            .map(|e| {
-                obj(vec![
-                    ("key", Json::str(&export_key(e))),
-                    (
-                        "name",
-                        e.name.as_ref().map(|n| Json::str(n)).unwrap_or(Json::Null),
-                    ),
-                    ("ordinal", Json::int(e.ordinal as i64)),
-                    ("rva", Json::int(e.rva as i64)),
-                    (
-                        "forwarder",
-                        e.forwarder
-                            .as_ref()
-                            .map(|f| Json::str(f))
-                            .unwrap_or(Json::Null),
-                    ),
-                ])
-            })
-            .collect();
-        std::fs::write(
-            mods_dir.join(format!("{base}.exports.json")),
-            Json::Arr(exports).to_compact(),
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    let mut cmd = Command::new(binary);
-    cmd.env(
-        "GHIDRA_HEADLESS_MAXMEM",
-        std::env::var("GHIDRA_HEADLESS_MAXMEM").unwrap_or_else(|_| "1G".to_string()),
-    );
-    if let Some(jh) = java_home() {
-        cmd.env("JAVA_HOME", jh);
-    }
-    cmd.arg(&proj_dir)
-        .arg(format!("wince-{mode}"))
-        .arg("-import")
-        .arg(&import_dir);
-    if mode == "targeted" {
-        cmd.arg("-noanalysis");
-    }
-    cmd.args(["-readOnly", "-scriptPath"])
-        .arg(&script_dir)
-        .args(["-postScript", "WinceTargetedBatch.java"])
-        .arg(&mods_dir)
-        .arg(&out_dir);
-    let (code, stdout, stderr) = run_with_timeout(cmd, timeout)?;
-    let mut result_fields: Vec<(String, Json)> = Vec::new();
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&out_dir)
-        .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| p.extension().map(|e| e == "json").unwrap_or(false))
-                .collect()
-        })
-        .unwrap_or_default();
-    files.sort();
-    for f in files {
-        let data = match std::fs::read_to_string(&f)
-            .ok()
-            .and_then(|t| Json::parse(&t).ok())
-        {
-            Some(d) => d,
-            None => continue,
-        };
-        let mut entries: Vec<(String, Json)> = Vec::new();
-        for func in farr(&data, "functions") {
-            let key = match fs(func, "key") {
-                Some(k) if !k.is_empty() => k.to_string(),
-                _ => continue,
-            };
-            entries.push((
-                key,
-                obj(vec![
-                    (
-                        "argc_used",
-                        func.get("argc_used").cloned().unwrap_or(Json::Null),
-                    ),
-                    (
-                        "argc_sig",
-                        func.get("argc_sig").cloned().unwrap_or(Json::Null),
-                    ),
-                    (
-                        "decompile_ok",
-                        func.get("decompile_ok").cloned().unwrap_or(Json::Null),
-                    ),
-                    (
-                        "body_size",
-                        func.get("body_size").cloned().unwrap_or(Json::Null),
-                    ),
-                    (
-                        "mangled",
-                        func.get("mangled").cloned().unwrap_or(Json::Bool(false)),
-                    ),
-                    (
-                        "created",
-                        func.get("created").cloned().unwrap_or(Json::Null),
-                    ),
-                    (
-                        "sig_source",
-                        func.get("sig_source").cloned().unwrap_or(Json::Null),
-                    ),
-                    ("ghidra_mode", Json::str(mode)),
-                ]),
-            ));
-        }
-        let fname = f
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let mod_key = fname
-            .strip_suffix(".json")
-            .unwrap_or(&fname)
-            .to_lowercase();
-        result_fields.push((mod_key, Json::Obj(entries)));
-    }
-    if result_fields.is_empty() && code != 0 {
-        let combined = format!("{stdout}{stderr}");
-        let tail: String = combined
-            .chars()
-            .rev()
-            .take(500)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        return Err(format!("analyzeHeadless exit {code}: {tail:?}"));
-    }
-    Ok(Json::Obj(result_fields))
-}
-
-/// `derive_ghidra_argc(modules, cache_dir, progress, mode)`.
 /// Distinct `param_N` tokens in a decompiled body: the targeted
-/// `argc_used` definition, shared by the Java script and the
-/// in-process Rust decompiler.
+/// `argc_used` definition for the in-process Rust decompiler.
 #[cfg(feature = "ghidra-rust")]
 fn param_used(body: &str) -> i64 {
     let mut seen: BTreeSet<i64> = BTreeSet::new();
@@ -1018,15 +735,15 @@ fn param_used(body: &str) -> i64 {
 }
 
 /// Targeted derivation with the pure-Rust ghidra-decompiler
-/// crate (feature `ghidra-rust`, Apache-2.0; see NOTICE), in
-/// process instead of the Java analyzeHeadless subprocess.
-/// Entries match the Java targeted shape (`argc_sig` 0,
-/// `sig_source` DEFAULT); `body_size` is the .pdata function
-/// extent, as the crate API does not expose Ghidra's body
-/// address count.  Cache namespace `ghidra-rust` keeps these
-/// entries distinct from Java-derived ones.  Full mode
-/// (auto-analysis signatures) is not reproducible this way;
-/// the own-engine signature gate covers its absence.
+/// crate (feature `ghidra-rust`, on by default; Apache-2.0,
+/// see NOTICE), entirely in process.
+/// Entries carry `argc_sig` 0 / `sig_source` DEFAULT (no
+/// committed signature -- targeted decompilation only);
+/// `body_size` is the .pdata function extent, as the crate API
+/// does not expose a body address count.  Cache namespace
+/// `ghidra-rust`.  Full-mode auto-analysis signatures are not
+/// derived at all any more; the own-engine signature gate
+/// covers their absence.
 #[cfg(feature = "ghidra-rust")]
 fn derive_ghidra_argc_rust(
     modules: &[(String, Vec<u8>)],
@@ -1146,164 +863,35 @@ fn derive_ghidra_argc_rust(
     (Json::Obj(argc_fields), summary)
 }
 
+/// Targeted decompiler derivation, in-process only.  With the
+/// `ghidra-rust` feature (default) this is
+/// `derive_ghidra_argc_rust`; without it the lane is inert and
+/// the summary says so -- there is no Java fallback.
 pub fn derive_ghidra_argc(
     modules: &[(String, Vec<u8>)],
     cache_dir: Option<&Path>,
-    mode: &str,
     progress: &mut dyn FnMut(&str),
 ) -> (Json, Json) {
     #[cfg(feature = "ghidra-rust")]
-    if mode == "targeted" {
-        return derive_ghidra_argc_rust(modules, cache_dir, progress);
+    {
+        derive_ghidra_argc_rust(modules, cache_dir, progress)
     }
-    let binary = find_ghidra();
-    let mut summary = obj(vec![
-        ("applied", Json::Bool(false)),
-        ("source", Json::str("internal-execution")),
-        ("mode", Json::str(mode)),
-        ("modules", Json::int(0)),
-        ("cached", Json::int(0)),
-        ("failed", Json::Arr(vec![])),
-        ("seconds", float_json(0.0)),
-    ]);
-    let binary = match binary {
-        Some(b) => b,
-        None => {
-            summary.set("reason", Json::str("binary-not-found"));
-            return (obj(vec![]), summary);
-        }
-    };
-    summary.set("binary", Json::str(&binary));
-    let t0 = Instant::now();
-    let mut argc_fields: Vec<(String, Json)> = Vec::new();
-    let mut todo: Vec<(&(String, Vec<u8>), Option<PathBuf>)> = Vec::new();
-    for module in modules {
-        let tool = if mode == "targeted" {
-            "ghidra"
-        } else {
-            "ghidra-full"
-        };
-        let cpath = cache_path(cache_dir, tool, &module.1);
-        if let Some(cached) = cache_read(&cpath) {
-            let entries = cached.get("entries").cloned().unwrap_or(obj(vec![]));
-            argc_fields.push((module.0.to_lowercase(), entries));
-            summary_bump(&mut summary, "cached");
-        } else {
-            todo.push((module, cpath));
-        }
+    #[cfg(not(feature = "ghidra-rust"))]
+    {
+        let _ = (modules, cache_dir, progress);
+        (
+            obj(vec![]),
+            obj(vec![
+                ("applied", Json::Bool(false)),
+                ("source", Json::str("internal-execution")),
+                ("engine", Json::str("ghidra-decompiler-rust")),
+                ("mode", Json::str("targeted")),
+                ("modules", Json::int(0)),
+                ("cached", Json::int(0)),
+                ("failed", Json::Arr(vec![])),
+                ("seconds", float_json(0.0)),
+                ("reason", Json::str("ghidra-rust-feature-disabled")),
+            ]),
+        )
     }
-    if !todo.is_empty() {
-        // Chunked batches: the cache is written per chunk, so a
-        // killed cold run resumes from the last completed chunk
-        // instead of losing the whole (132-module) batch, and
-        // progress is visible while the batch runs.  Results are
-        // per-module independent; ordering of argc_fields and the
-        // summary shape are unchanged.
-        const GHIDRA_CHUNK: usize = 16;
-        let n_chunks = todo.len().div_ceil(GHIDRA_CHUNK);
-        let mut fresh_fields: Vec<(String, Json)> = Vec::new();
-        for (ci, chunk) in todo.chunks(GHIDRA_CHUNK).enumerate() {
-            progress(&format!(
-                "ghidra-internal: {mode} chunk {}/{} ({} modules)",
-                ci + 1,
-                n_chunks,
-                chunk.len()
-            ));
-            let batch_modules: Vec<(String, Vec<u8>)> =
-                chunk.iter().map(|(m, _)| (*m).clone()).collect();
-            let fresh = match ghidra_batch(&binary, &batch_modules, GHIDRA_TIMEOUT_SEC, mode) {
-                Ok(f) => f,
-                Err(e) => {
-                    let err200: String = e.chars().take(200).collect();
-                    summary_push(
-                        &mut summary,
-                        "failed",
-                        obj(vec![
-                            ("module", Json::str("*")),
-                            ("error", Json::str(&err200)),
-                        ]),
-                    );
-                    progress(&format!("ghidra-internal: batch failed ({e})"));
-                    obj(vec![])
-                }
-            };
-            for (k, v) in fresh.fields() {
-                fresh_fields.push((k.clone(), v.clone()));
-            }
-            // Checkpoint this chunk's cache entries immediately.
-            for (module, cpath) in chunk {
-                let base = Path::new(&module.0)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| module.0.clone());
-                if let Some(entries) = fresh.get(&base.to_lowercase()) {
-                    cache_write(
-                        cpath,
-                        &obj(vec![
-                            ("module", Json::str(&module.0.to_lowercase())),
-                            ("entries", entries.clone()),
-                        ]),
-                    );
-                }
-            }
-        }
-        let fresh = Json::Obj(fresh_fields);
-        for (module, cpath) in &todo {
-            let base = Path::new(&module.0)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| module.0.clone());
-            match fresh.get(&base.to_lowercase()) {
-                None => {
-                    let has_star = summary
-                        .get("failed")
-                        .and_then(|v| v.as_arr())
-                        .map(|items| {
-                            items
-                                .iter()
-                                .any(|f| fs(f, "module") == Some("*"))
-                        })
-                        .unwrap_or(false);
-                    if !has_star {
-                        summary_push(
-                            &mut summary,
-                            "failed",
-                            obj(vec![
-                                ("module", Json::str(&module.0.to_lowercase())),
-                                ("error", Json::str("no dump produced")),
-                            ]),
-                        );
-                    }
-                }
-                Some(entries) => {
-                    let entries = entries.clone();
-                    cache_write(
-                        cpath,
-                        &obj(vec![
-                            ("module", Json::str(&module.0.to_lowercase())),
-                            ("entries", entries.clone()),
-                        ]),
-                    );
-                    progress(&format!(
-                        "ghidra-internal: {} {} exports",
-                        module.0,
-                        entries.fields().len()
-                    ));
-                    argc_fields.push((module.0.to_lowercase(), entries));
-                }
-            }
-        }
-    }
-    let exports: i64 = argc_fields
-        .iter()
-        .map(|(_, v)| v.fields().len() as i64)
-        .sum();
-    summary.set("applied", Json::Bool(true));
-    summary.set("modules", Json::int(argc_fields.len() as i64));
-    summary.set("exports", Json::int(exports));
-    summary.set(
-        "seconds",
-        float_json((t0.elapsed().as_secs_f64() * 10.0).round() / 10.0),
-    );
-    (Json::Obj(argc_fields), summary)
 }

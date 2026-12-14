@@ -560,6 +560,10 @@ fn layer_agreement_fires(
         return None;
     }
     let n = g_used;
+    // A committed ANALYSIS signature can now only arrive via a
+    // user-supplied --ghidra-argc map: internal derivation is
+    // targeted-only (no Java full mode), so on the default path
+    // the own-engine gate below is what fires.
     let analysis_sig = fs(ghidra, "sig_source") == Some("ANALYSIS")
         && fs(ghidra, "ghidra_mode") != Some("targeted")
         && fi(ghidra, "argc_sig") == Some(g_used);
@@ -698,6 +702,13 @@ pub fn apply_ghidra_retdec_agreement_rule(
 // ---------------------------------------------------------------------------
 
 pub const VOID_SIG_TAG: &str = "layers:ghidra-analyzer:void-sig";
+
+// Full-mode void signatures are no longer derived internally
+// (no Java Ghidra); this annotation only fires for entries in
+// a user-supplied --ghidra-argc map.  On the default path the
+// own-engine zero witness in final_witness substitutes for
+// the tag, and the tag's absence is a provenance difference
+// only (918 annotations in the full-mode baseline).
 
 pub fn is_void_signature(entry: Option<&Json>) -> bool {
     let entry = match entry {

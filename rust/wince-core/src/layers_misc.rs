@@ -1080,6 +1080,10 @@ pub fn decide_proto_correct(record: &Json, ev: &CorrectionEvidence) -> Option<De
     // and no decompiler witness sees an argument at or beyond k
     // (targeted argc_used within 1..=k) -- the own-engine
     // reconstruction of a committed k-parameter signature.
+    // Full-mode entries can only come from a user-supplied
+    // --ghidra-argc map now (internal derivation is
+    // targeted-only); they keep the original full-mode path
+    // below, everything else goes through the own gate.
     let own_k = if crate::layers_agree::own_sig_gate_enabled()
         && ev.ghidra_mode.as_deref() != Some("full")
     {

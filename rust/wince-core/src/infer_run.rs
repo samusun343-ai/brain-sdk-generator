@@ -11,10 +11,7 @@
 
 use crate::analyze_module::analyze_module;
 use crate::callsites::export_key;
-use crate::decompiler::{
-    candidate_modules, derive_ghidra_argc, derive_retdec_argc,
-    layer_agreement_candidate_modules,
-};
+use crate::decompiler::{candidate_modules, derive_ghidra_argc, derive_retdec_argc};
 use crate::dispatch::OwncodeMap;
 use crate::extras::{collect_extra_modules, global_va_map_and_ce_version, ExtraModule};
 use crate::final_witness::{CallSite as FwCallSite, FwInputs};
@@ -875,7 +872,7 @@ pub fn run_inference(
             }
             derive_retdec_argc(&mods, cache_dir.as_deref(), &select_names, progress)
         } else {
-            derive_ghidra_argc(&mods, cache_dir.as_deref(), "targeted", progress)
+            derive_ghidra_argc(&mods, cache_dir.as_deref(), progress)
         };
         dsummary.set("candidates", Json::int(cand.len() as i64));
         if !dsummary.get("applied").map(|v| v.truthy()).unwrap_or(false) {
@@ -1007,46 +1004,6 @@ pub fn run_inference(
     rss_trace("decompiler-done");
     let mut layer_agreement_summary = not_applied();
     let mut layer_agreement_changes: Vec<Json> = Vec::new();
-    let mut ghidra_full_summary: Option<Json> = None;
-    if retdec_argc.is_some()
-        && ghidra_argc.is_some()
-        && opts.ghidra_argc_path.is_none()
-        && opts.internal_ghidra
-    {
-        let cand = layer_agreement_candidate_modules(
-            &results,
-            &layer_analyses,
-            retdec_argc.as_ref().unwrap(),
-        );
-        let mods: Vec<(String, Vec<u8>)> = cand
-            .iter()
-            .filter_map(|c| module_pes_map.get(c).cloned())
-            .collect();
-        if !mods.is_empty() {
-            let (full_map, mut full_summary) =
-                derive_ghidra_argc(&mods, cache_dir.as_deref(), "full", progress);
-            full_summary.set("candidates", Json::int(cand.len() as i64));
-            let full_map = rename_layer_map_keys(&full_map, &layer_rename_map);
-            if let Some(gmap) = ghidra_argc.as_mut() {
-                for (ml, entries) in full_map.fields() {
-                    match gmap.get_mut(ml) {
-                        Some(existing) => {
-                            for (k, v) in entries.fields() {
-                                existing.set(k, v.clone());
-                            }
-                        }
-                        None => gmap.set(ml, entries.clone()),
-                    }
-                }
-            }
-            progress(&format!(
-                "ghidra-full: {}/{} candidate modules",
-                full_summary.get("modules").and_then(|v| v.as_i64()).unwrap_or(0),
-                cand.len()
-            ));
-            ghidra_full_summary = Some(full_summary);
-        }
-    }
     if let (Some(retdec_map), Some(ghidra_map)) = (&retdec_argc, &ghidra_argc) {
         layer_agreement_changes = apply_ghidra_retdec_agreement_rule(
             &mut results,
@@ -1082,10 +1039,6 @@ pub fn run_inference(
                         "file"
                     },
                 ),
-            ),
-            (
-                "ghidra_full",
-                ghidra_full_summary.clone().unwrap_or(Json::Null),
             ),
         ]);
         progress(&format!(
