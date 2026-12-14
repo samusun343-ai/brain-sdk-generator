@@ -583,27 +583,75 @@ pub fn verify_kit(
             ));
         }
     }
-    let wince_h = kit.join("include").join("wince.h");
-    if !wince_h.exists() {
-        failures.push("include/wince.h missing".into());
-    } else {
-        let included = find_includes(&read_text_lossy(&wince_h));
-        let mut want_h: HashSet<String> = modules
-            .iter()
-            .map(|m| json_str(m.get("header")))
-            .collect();
-        want_h.insert("wince_types.h".into());
-        if included != want_h {
+    // Umbrella split (SDK/WDK practice): wince.h/windows.h is
+    // the user-mode surface, wince_kernel.h the kernel-space
+    // modules, wince_driver.h the stream-driver modules.
+    // Classification comes from the manifest context (space by
+    // ImageBase, stream-driver by export pattern); older kits
+    // without context fall back to ImageBase for space and
+    // skip the driver check.
+    let module_space = |m: &Json| -> String {
+        let ctx = m.get("context").cloned().unwrap_or(Json::Obj(Vec::new()));
+        let space = json_str(ctx.get("space"));
+        if space == "kernel" || space == "user" {
+            space
+        } else if json_i64(m.get("image_base")) >= 0x8000_0000 {
+            "kernel".into()
+        } else {
+            "user".into()
+        }
+    };
+    let check_umbrella = |file: &str,
+                          want: HashSet<String>,
+                          failures: &mut Vec<String>| {
+        let path = kit.join("include").join(file);
+        if !path.exists() {
+            failures.push(format!("include/{file} missing"));
+            return;
+        }
+        let included = find_includes(&read_text_lossy(&path));
+        if included != want {
             let mut missing: Vec<String> =
-                want_h.difference(&included).cloned().collect();
+                want.difference(&included).cloned().collect();
             missing.sort();
+            let mut extra: Vec<String> =
+                included.difference(&want).cloned().collect();
+            extra.sort();
             failures.push(format!(
-                "wince.h includes {} headers, expected {}; missing={:?}",
+                "{file} includes {} headers, expected {}; missing={:?} extra={:?}",
                 included.len(),
-                want_h.len(),
-                &missing[..missing.len().min(5)]
+                want.len(),
+                &missing[..missing.len().min(5)],
+                &extra[..extra.len().min(5)]
             ));
         }
+    };
+    let mut want_user: HashSet<String> = modules
+        .iter()
+        .filter(|m| module_space(m) == "user")
+        .map(|m| json_str(m.get("header")))
+        .collect();
+    want_user.insert("wince_types.h".into());
+    check_umbrella("wince.h", want_user, &mut failures);
+    let mut want_kernel: HashSet<String> = modules
+        .iter()
+        .filter(|m| module_space(m) == "kernel")
+        .map(|m| json_str(m.get("header")))
+        .collect();
+    want_kernel.insert("wince_types.h".into());
+    check_umbrella("wince_kernel.h", want_kernel, &mut failures);
+    if modules.iter().any(|m| m.get("context").is_some()) {
+        let mut want_driver: HashSet<String> = modules
+            .iter()
+            .filter(|m| {
+                let ctx =
+                    m.get("context").cloned().unwrap_or(Json::Obj(Vec::new()));
+                !matches!(ctx.get("stream_driver"), None | Some(Json::Null))
+            })
+            .map(|m| json_str(m.get("header")))
+            .collect();
+        want_driver.insert("wince_types.h".into());
+        check_umbrella("wince_driver.h", want_driver, &mut failures);
     }
     if !kit.join("include").join("wince_types.h").exists() {
         failures.push("include/wince_types.h missing".into());
@@ -634,7 +682,12 @@ pub fn verify_kit(
             .collect();
         let mut sorted_headers: Vec<String> = kit_headers
             .iter()
-            .filter(|h| *h != "windows.h" && *h != "wince.h")
+            .filter(|h| {
+                *h != "windows.h"
+                    && *h != "wince.h"
+                    && *h != "wince_kernel.h"
+                    && *h != "wince_driver.h"
+            })
             .cloned()
             .collect();
         sorted_headers.sort();

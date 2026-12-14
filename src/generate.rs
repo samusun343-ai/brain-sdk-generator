@@ -119,9 +119,24 @@ const BASE_TYPE_DEFS: &[(&str, &str)] = &[
     ("LPSYSTEMTIME", "typedef SYSTEMTIME *LPSYSTEMTIME;"),
 ];
 
+/// SDK-conventional version macro value from the image's OS
+/// version ("6.0" -> 0x0600), or None when unparsable.
+fn wince_version_macro(os_version: &str) -> Option<u32> {
+    let (major, minor) = os_version.split_once('.')?;
+    let major: u32 = major.trim().parse().ok()?;
+    let minor: u32 = minor
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .ok()?;
+    Some((major << 8) | minor)
+}
+
 /// Derive `wince_types.h` from the generated module headers:
 /// emit only the base typedefs they use, with dependency closure.
-fn derived_wince_types_h(module_headers: &[String]) -> String {
+fn derived_wince_types_h(module_headers: &[String], os_version: &str) -> String {
     let mut used: HashSet<&str> = HashSet::new();
     for header in module_headers {
         for (name, _) in BASE_TYPE_DEFS {
@@ -157,7 +172,33 @@ fn derived_wince_types_h(module_headers: &[String]) -> String {
         }
     }
     let mut out = String::from(
-        "/* wince_types.h -- base types used by this kit's headers,\n   derived at generation time (only used typedefs are emitted). */\n#ifndef DEVKIT_WINCE_TYPES_H\n#define DEVKIT_WINCE_TYPES_H\n\n",
+        "/* wince_types.h -- base types used by this kit's headers,\n   derived at generation time (only used typedefs are emitted). */\n#ifndef DEVKIT_WINCE_TYPES_H\n#define DEVKIT_WINCE_TYPES_H\n\n\
+         /* Kernel-space modules (ImageBase in the kernel half of\n   the address space) cannot be imported by user-mode code.\n   Their kernel-only declarations carry WINCE_KIT_KERNEL_DECL,\n   a deprecated-attribute warning on use, so calling a\n   kernel-only export from user mode is flagged at compile\n   time.  Kernel-mode / driver code that legitimately uses\n   them defines WINCE_KIT_KERNEL_DECLS before including any\n   kit header to silence the warning; defining\n   WINCE_KIT_NO_KERNEL_DECLS instead omits kernel-space\n   module declarations entirely. */\n\
+         #if defined(WINCE_KIT_KERNEL_DECLS) || \\\n    !(defined(__clang__) || defined(__GNUC__))\n\
+         #define WINCE_KIT_KERNEL_DECL\n\
+         #else\n\
+         #define WINCE_KIT_KERNEL_DECL \\\n    __attribute__((deprecated(\"kernel-space module export: not callable from user mode; define WINCE_KIT_KERNEL_DECLS for kernel-mode/driver code\")))\n\
+         #endif\n\n",
+    );
+    // SDK-conventional compatibility macros (names and meaning
+    // only; no SDK content): existing WinCE code expects
+    // UNDER_CE / _WIN32_WCE version guards, WINAPI/CALLBACK
+    // calling-convention spellings (empty under AAPCS), TEXT()
+    // for the Unicode-only API, and TRUE/FALSE.  Each is
+    // defined only when the compiler/user has not defined it.
+    if let Some(version) = wince_version_macro(os_version) {
+        out.push_str(&format!(
+            "#ifndef UNDER_CE\n#define UNDER_CE 0x{version:04X}\n#endif\n\
+             #ifndef _WIN32_WCE\n#define _WIN32_WCE 0x{version:04X}\n#endif\n"
+        ));
+    }
+    out.push_str(
+        "#ifndef WINAPI\n#define WINAPI\n#endif\n\
+         #ifndef CALLBACK\n#define CALLBACK\n#endif\n\
+         #ifndef APIENTRY\n#define APIENTRY WINAPI\n#endif\n\
+         #ifndef TEXT\n#define TEXT(s) L##s\n#endif\n\
+         #ifndef TRUE\n#define TRUE 1\n#endif\n\
+         #ifndef FALSE\n#define FALSE 0\n#endif\n\n",
     );
     for (name, def) in BASE_TYPE_DEFS {
         if used.contains(name) {
@@ -207,6 +248,184 @@ const INTRINSIC_DECL_NAMES: &[&str] = &[
     "_lrotl", "_lrotr", "_rotl", "_rotl64", "_rotr", "_rotr64",
     "_byteswap_ushort", "_byteswap_ulong", "_byteswap_uint64",
 ];
+
+/// POSIX socket / name-resolution names (public standard names,
+/// the same class of table as CRT_DECL_NAMES above -- not
+/// device-derived).  The kit's coarse inferred prototypes for
+/// these exports conflict with the POSIX headers' own
+/// declarations (<sys/socket.h>, <netdb.h>, <arpa/inet.h>,
+/// <sys/select.h>: fd_set / accept / bind / ...), so module
+/// headers wrap them in #ifndef WINCE_KIT_NO_POSIX_DECLS,
+/// exactly like CRT names.  The umbrella header defines that
+/// macro (POSIX headers then supply the declarations; the
+/// exports stay linkable via the .def / import libraries),
+/// unless the user defines WINCE_KIT_POSIX_DECLS first to get
+/// the kit's own declarations from windows.h.  A module header
+/// included standalone still declares them.
+const POSIX_DECL_NAMES: &[&str] = &[
+    "accept", "accept4", "bind", "connect", "listen", "socket",
+    "socketpair", "send", "recv", "sendto", "recvfrom", "sendmsg",
+    "recvmsg", "shutdown", "getsockname", "getpeername",
+    "getsockopt", "setsockopt", "select", "pselect", "poll",
+    "getaddrinfo", "getnameinfo", "freeaddrinfo", "gai_strerror",
+    "gethostbyname", "gethostbyaddr", "getservbyname",
+    "getservbyport", "getprotobyname", "getprotobynumber",
+    "gethostname", "sethostname", "inet_addr", "inet_ntoa",
+    "inet_pton", "inet_ntop", "inet_aton", "htons", "htonl",
+    "ntohs", "ntohl", "closesocket", "ioctlsocket",
+    "in6addr_any", "in6addr_loopback",
+];
+
+/// A module whose preferred load address lies in the kernel
+/// half of the address space is a kernel-space module: the
+/// loader refuses to map it into a user-mode process, so its
+/// exports are callable only from kernel-mode / driver code
+/// (or reached indirectly through a user-mode API-set twin).
+/// This is a structural property of the PE header, derived
+/// per module from the image -- no module names involved.
+fn is_kernel_space(image_base: u32) -> bool {
+    image_base >= 0x8000_0000
+}
+
+/// Verbs of the conventional stream-driver interface
+/// (`<PREFIX>_Init`, `<PREFIX>_Open`, ...).  A module exporting
+/// several of these under one prefix is a stream driver: its
+/// entry points are invoked by the device manager / services host after
+/// registration, not called directly by applications.
+const STREAM_DRIVER_VERBS: &[&str] = &[
+    "Init", "Deinit", "Open", "Close", "Read", "Write", "Seek",
+    "IOControl", "PowerUp", "PowerDown",
+];
+
+/// Detect a stream-driver interface among export names:
+/// returns (prefix, verb count) for the strongest prefix when
+/// at least four distinct interface verbs are present.
+fn stream_driver_interface<'a>(
+    names: impl Iterator<Item = &'a str>,
+) -> Option<(String, usize)> {
+    let mut by_prefix: Vec<(String, Vec<&str>)> = Vec::new();
+    for name in names {
+        if let Some((prefix, verb)) = name.rsplit_once('_') {
+            if !prefix.is_empty() && STREAM_DRIVER_VERBS.contains(&verb) {
+                match by_prefix.iter_mut().find(|(p, _)| p == prefix) {
+                    Some((_, verbs)) => {
+                        if !verbs.contains(&verb) {
+                            verbs.push(verb);
+                        }
+                    }
+                    None => by_prefix.push((prefix.to_string(), vec![verb])),
+                }
+            }
+        }
+    }
+    by_prefix
+        .into_iter()
+        .filter(|(_, verbs)| verbs.len() >= 4)
+        .max_by_key(|(_, verbs)| verbs.len())
+        .map(|(prefix, verbs)| (prefix, verbs.len()))
+}
+
+/// Calling-context classification of one kit module, derived
+/// only from image evidence: its PE ImageBase (kernel vs user
+/// space), whether a user-mode twin module exists, which
+/// in-image modules import it (by DLL name, split by the
+/// importer's own space), and whether it exposes a
+/// stream-driver interface.  Anything beyond that --
+/// initialization chains, adapter/volume prerequisites -- is
+/// reported as unknown rather than guessed.
+#[derive(Debug, Clone, Default)]
+struct ModuleContext {
+    kernel_space: bool,
+    /// User-mode twin module name when this is a `k.*` kernel
+    /// twin of a user-space module present in the kit.
+    twin_of: Option<String>,
+    importers_user: usize,
+    importers_kernel: usize,
+    stream_driver: Option<(String, usize)>,
+}
+
+impl ModuleContext {
+    fn prerequisites(&self) -> &'static str {
+        if self.stream_driver.is_some() {
+            "stream-driver-registration"
+        } else if self.kernel_space {
+            "unknown"
+        } else {
+            "user-mode"
+        }
+    }
+}
+
+fn compute_module_contexts(
+    modules: &[KitModule],
+    kit_modules: &[usize],
+) -> Vec<ModuleContext> {
+    // Importer evidence by DLL name (case-insensitive), split
+    // by the importing module's own address space.
+    let mut importers: Vec<(String, usize, usize)> = Vec::new();
+    for (i, m) in modules.iter().enumerate() {
+        let mut dlls: Vec<String> = Vec::new();
+        for imp in &m.pe.imports {
+            let dll = imp.dll.to_lowercase();
+            if !dlls.contains(&dll) {
+                dlls.push(dll);
+            }
+        }
+        for dll in dlls {
+            if dll == m.name.to_lowercase() {
+                continue;
+            }
+            let entry = match importers.iter_mut().find(|(d, _, _)| *d == dll)
+            {
+                Some(e) => e,
+                None => {
+                    importers.push((dll, 0, 0));
+                    importers.last_mut().unwrap()
+                }
+            };
+            if is_kernel_space(m.pe.image_base) {
+                entry.2 += 1;
+            } else {
+                entry.1 += 1;
+            }
+            let _ = i;
+        }
+    }
+    let kit_stems: Vec<String> = kit_modules
+        .iter()
+        .map(|mi| modules[*mi].stem().to_lowercase())
+        .collect();
+    kit_modules
+        .iter()
+        .map(|mi| {
+            let km = &modules[*mi];
+            let stem = km.stem().to_lowercase();
+            let twin_of = stem.strip_prefix("k.").and_then(|base| {
+                kit_modules
+                    .iter()
+                    .zip(kit_stems.iter())
+                    .find(|(_, s)| s.as_str() == base)
+                    .map(|(tj, _)| modules[*tj].name.clone())
+            });
+            let (importers_user, importers_kernel) = importers
+                .iter()
+                .find(|(d, _, _)| *d == km.name.to_lowercase())
+                .map(|(_, u, k)| (*u, *k))
+                .unwrap_or((0, 0));
+            ModuleContext {
+                kernel_space: is_kernel_space(km.pe.image_base),
+                twin_of,
+                importers_user,
+                importers_kernel,
+                stream_driver: stream_driver_interface(
+                    km.exports
+                        .iter()
+                        .filter_map(|r| r.export.name.as_deref()),
+                ),
+            }
+        })
+        .collect()
+}
 
 #[derive(Debug, Clone)]
 pub struct ResolvedExport {
@@ -3581,7 +3800,76 @@ pub fn apply_naming(
     })
 }
 
-fn module_header(km: &KitModule, convention: &str) -> Result<String, String> {
+/// Header-top calling-context annotation, derived from image
+/// evidence only (see ModuleContext).  Prerequisites that the
+/// image does not establish are stated as unknown.
+fn context_comment_lines(km: &KitModule, ctx: &ModuleContext) -> Vec<String> {
+    let mut lines = vec![format!(
+        "   Context: {}-space module (ImageBase 0x{:08X}).",
+        if ctx.kernel_space { "kernel" } else { "user" },
+        km.pe.image_base
+    )];
+    if ctx.kernel_space {
+        lines.push(
+            "   Not importable from user mode; declarations are for".into(),
+        );
+        lines.push(
+            "   kernel-mode / driver code (include wince_kernel.h,".into(),
+        );
+        lines.push(
+            "   or define WINCE_KIT_KERNEL_DECLS) or for reference.".into(),
+        );
+        if let Some(twin) = &ctx.twin_of {
+            lines.push(format!(
+                "   Kernel twin of user-mode {twin}: applications use"
+            ));
+            lines.push("   the user-mode module's declarations.".into());
+        }
+    }
+    if let Some((prefix, verbs)) = &ctx.stream_driver {
+        lines.push(format!(
+            "   Stream-driver interface detected ({prefix}_*, {verbs} of"
+        ));
+        lines.push(
+            "   the conventional verbs): entry points are invoked by".into(),
+        );
+        lines.push(
+            "   the device manager / services host after registration (registry /".into(),
+        );
+        lines.push(
+            "   ActivateDevice), not called directly; applications".into(),
+        );
+        lines.push(
+            "   reach the driver through its registered device name.".into(),
+        );
+    } else if ctx.kernel_space {
+        lines.push(
+            "   Prerequisites (initialization chain, registration,".into(),
+        );
+        lines.push(
+            "   adapter/volume context): unknown -- not derivable".into(),
+        );
+        lines.push("   from image evidence alone.".into());
+    }
+    lines.push(format!(
+        "   In-image importers (by DLL name): {} user-space, {} kernel-space.",
+        ctx.importers_user, ctx.importers_kernel
+    ));
+    if ctx.importers_user == 0 && ctx.importers_kernel == 0 {
+        lines.push(
+            "   No in-image caller: calling context is not established".into(),
+        );
+        lines.push("   by importer evidence.".into());
+    }
+    lines
+}
+
+fn module_header(
+    km: &KitModule,
+    convention: &str,
+    ctx: &ModuleContext,
+    user_declared_names: &HashSet<String>,
+) -> Result<String, String> {
     let mut lines: Vec<String> = vec![
         format!("/* {} -- generated by {TOOL_VERSION}.", km.name),
         format!(
@@ -3595,6 +3883,9 @@ fn module_header(km: &KitModule, convention: &str) -> Result<String, String> {
             km.pe.ordinal_only_count(),
             km.pe.forwarder_count()
         ),
+    ];
+    lines.extend(context_comment_lines(km, ctx));
+    lines.extend([
         "   Signatures: see the INFERRED / UNKNOWN comment".into(),
         "   above each prototype.".into(),
         "   Parameter names: evidence-derived by the naming engine".into(),
@@ -3605,9 +3896,30 @@ fn module_header(km: &KitModule, convention: &str) -> Result<String, String> {
         format!("#ifndef {}", guard(&header_stem(&km.header_name()))),
         format!("#define {}", guard(&header_stem(&km.header_name()))),
         String::new(),
-        "#include \"wince_types.h\"".into(),
-        String::new(),
-    ];
+    ]);
+    // Winsock order convention (SDK practice): winsock2.h
+    // defines _WINSOCKAPI_ so a later windows.h / winsock.h
+    // does not pull in the Winsock 1.1 declarations; winsock.h
+    // itself is inert once _WINSOCKAPI_ is defined.
+    let stem_lower = km.stem().to_lowercase();
+    if stem_lower == "ws2" {
+        lines.push("#ifndef _WINSOCK2API_".into());
+        lines.push("#define _WINSOCK2API_".into());
+        lines.push("#endif".into());
+        lines.push("#ifndef _WINSOCKAPI_".into());
+        lines.push("#define _WINSOCKAPI_".into());
+        lines.push("#endif".into());
+        lines.push(String::new());
+    }
+    if stem_lower == "winsock" {
+        lines.push("/* Winsock 1.1 surface: inert if winsock2.h (or".into());
+        lines.push("   WIN32_LEAN_AND_MEAN windows.h) came first. */".into());
+        lines.push("#ifndef _WINSOCKAPI_".into());
+        lines.push("#define _WINSOCKAPI_".into());
+        lines.push(String::new());
+    }
+    lines.push("#include \"wince_types.h\"".into());
+    lines.push(String::new());
     for rexp in &km.exports {
         let exp = &rexp.export;
         let mut block: Vec<String> = vec![header_comment(rexp)];
@@ -3639,8 +3951,43 @@ fn module_header(km: &KitModule, convention: &str) -> Result<String, String> {
                 rexp.c_name
             ));
         }
+        // Kernel-only names (not also declared by a user-space
+        // module, so legitimate user-mode calls through the
+        // twin are never warned about) carry the deprecated
+        // attribute: misuse from user mode is flagged, kernel
+        // code silences it with WINCE_KIT_KERNEL_DECLS.
+        let declaration = if ctx.kernel_space
+            && !user_declared_names.contains(&rexp.c_name)
+            && declaration.trim_end().ends_with(';')
+        {
+            let trimmed = declaration.trim_end();
+            format!(
+                "{} WINCE_KIT_KERNEL_DECL;",
+                trimmed.trim_end_matches(';').trim_end()
+            )
+        } else {
+            declaration
+        };
         block.push(declaration);
         let mut guards: Vec<(String, String)> = Vec::new();
+        if ctx.kernel_space {
+            guards.push((
+                "#ifndef WINCE_KIT_NO_KERNEL_DECLS".into(),
+                format!(
+                    "#endif /* kernel-space {}: omitted under WINCE_KIT_NO_KERNEL_DECLS */",
+                    rexp.c_name
+                ),
+            ));
+        }
+        if POSIX_DECL_NAMES.contains(&rexp.c_name.as_str()) {
+            guards.push((
+                "#ifndef WINCE_KIT_NO_POSIX_DECLS".into(),
+                format!(
+                    "#endif /* POSIX name {}: declared by the POSIX headers; see WINCE_KIT_NO_POSIX_DECLS / WINCE_KIT_POSIX_DECLS */",
+                    rexp.c_name
+                ),
+            ));
+        }
         if CRT_DECL_NAMES.contains(&rexp.c_name.as_str()) {
             guards.push((
                 "#ifndef WINCE_KIT_NO_CRT_DECLS".into(),
@@ -3691,6 +4038,9 @@ fn module_header(km: &KitModule, convention: &str) -> Result<String, String> {
             lines.push(closing.clone());
         }
         lines.push(String::new());
+    }
+    if stem_lower == "winsock" {
+        lines.push("#endif /* _WINSOCKAPI_ */".into());
     }
     lines.push(format!(
         "#endif /* {} */",
@@ -3889,7 +4239,7 @@ fn filter_kit_modules(
 
 fn windows_h_text() -> String {
     format!(
-        "/* windows.h -- generated by {TOOL_VERSION}.\n   Conventional umbrella header for this kit: includes\n   wince.h, the kit's umbrella over every per-module\n   header.  The declarations behind it are the kit's own\n   device-derived ones, never the\n   official SDK's. */\n#ifndef WINCE_WINDOWS_H\n#define WINCE_WINDOWS_H\n\n#include \"wince.h\"\n\n#endif /* WINCE_WINDOWS_H */\n"
+        "/* windows.h -- generated by {TOOL_VERSION}.\n   Conventional user-mode umbrella header for this kit:\n   includes wince.h, the kit's umbrella over every\n   user-space per-module header.  Kernel-space and driver\n   modules are deliberately not included (SDK/WDK split):\n   kernel-mode / driver code includes wince_kernel.h /\n   wince_driver.h explicitly.  Macro controls follow SDK\n   practice: WIN32_LEAN_AND_MEAN keeps the Winsock 1.1\n   header out (include winsock2.h before windows.h for\n   Winsock 2); NOMINMAX is honored by construction (this\n   kit never defines min/max macros).  The declarations\n   behind it are the kit's own device-derived ones, never\n   the official SDK's. */\n#ifndef WINCE_WINDOWS_H\n#define WINCE_WINDOWS_H\n\n#include \"wince.h\"\n\n#endif /* WINCE_WINDOWS_H */\n"
     )
 }
 
@@ -3959,52 +4309,205 @@ pub fn write_kit(
             .map(|(_, v)| *v)
             .unwrap_or(0)
     };
+    let contexts = compute_module_contexts(&ai.modules, &kit_modules);
+    let user_declared_names: HashSet<String> = kit_modules
+        .iter()
+        .zip(contexts.iter())
+        .filter(|(_, ctx)| !ctx.kernel_space)
+        .flat_map(|(mi, _)| {
+            ai.modules[*mi]
+                .exports
+                .iter()
+                .map(|r| r.c_name.clone())
+                .collect::<Vec<_>>()
+        })
+        .collect();
     let mut module_headers: Vec<String> = Vec::new();
-    for mi in &kit_modules {
+    for (mi, ctx) in kit_modules.iter().zip(contexts.iter()) {
         let km = &ai.modules[*mi];
-        module_headers.push(module_header(km, convention)?);
+        module_headers.push(module_header(
+            km,
+            convention,
+            ctx,
+            &user_declared_names,
+        )?);
     }
     write_text(
         &inc.join("wince_types.h"),
-        &derived_wince_types_h(&module_headers),
+        &derived_wince_types_h(&module_headers, &ai.os_version),
     )?;
     for (mi, header) in kit_modules.iter().zip(module_headers.iter()) {
         let km = &ai.modules[*mi];
         write_text(&inc.join(km.header_name()), header)?;
     }
+    // Umbrella structure follows SDK/WDK practice: windows.h
+    // (via wince.h) is the user-mode surface only; kernel-space
+    // modules sit behind the explicit wince_kernel.h master
+    // header (the ntddk.h/wdm.h role), stream drivers behind
+    // wince_driver.h.  Every module header also stands alone,
+    // so no declaration is lost by the split.
     let mut wince_h: Vec<String> = vec![
         format!("/* wince.h -- generated by {TOOL_VERSION}."),
-        "   Includes every per-module header in this kit. */".into(),
+        "   User-mode umbrella: includes every user-space".into(),
+        "   per-module header in this kit.  Kernel-space modules".into(),
+        "   are NOT included here; kernel-mode / driver code".into(),
+        "   includes wince_kernel.h / wince_driver.h explicitly,".into(),
+        "   as WDK code includes ntddk.h / wdm.h instead of".into(),
+        "   windows.h. */".into(),
         "#ifndef WINCE_H".into(),
         "#define WINCE_H".into(),
         String::new(),
-        "/* The umbrella never redeclares the standard C".into(),
-        "   library: module headers wrap CRT-name exports".into(),
-        "   in #ifndef WINCE_KIT_NO_CRT_DECLS (their coarse".into(),
-        "   inferred prototypes would conflict with the C".into(),
-        "   library's own declarations).  Include the CRT".into(),
-        "   headers (<string.h>, <stdio.h>, ...) for those".into(),
-        "   names; the exports stay linkable via the .def /".into(),
-        "   import libraries.  A module header included".into(),
-        "   standalone still declares its CRT exports. */".into(),
+        "/* The umbrella never redeclares the standard C or POSIX".into(),
+        "   libraries: module headers wrap CRT-name exports in".into(),
+        "   #ifndef WINCE_KIT_NO_CRT_DECLS and POSIX socket /".into(),
+        "   name-resolution exports in #ifndef".into(),
+        "   WINCE_KIT_NO_POSIX_DECLS (their coarse inferred".into(),
+        "   prototypes would conflict with the libraries' own".into(),
+        "   declarations, e.g. fd_set / accept / bind in".into(),
+        "   <sys/socket.h>).  Include the CRT / POSIX headers".into(),
+        "   for those names; the exports stay linkable via the".into(),
+        "   .def / import libraries.  Define WINCE_KIT_POSIX_DECLS".into(),
+        "   before including windows.h to get the kit's own".into(),
+        "   socket declarations instead (then do not include the".into(),
+        "   POSIX socket headers).  A module header included".into(),
+        "   standalone still declares its CRT/POSIX exports. */".into(),
         "#ifndef WINCE_KIT_NO_CRT_DECLS".into(),
         "#define WINCE_KIT_NO_CRT_DECLS".into(),
         "#endif".into(),
+        "#if !defined(WINCE_KIT_POSIX_DECLS) && !defined(WINCE_KIT_NO_POSIX_DECLS)".into(),
+        "#define WINCE_KIT_NO_POSIX_DECLS".into(),
+        "#endif".into(),
         String::new(),
+        "/* Macro controls, SDK-style: WIN32_LEAN_AND_MEAN keeps".into(),
+        "   the Winsock 1.1 header out of windows.h (include".into(),
+        "   winsock2.h explicitly, before windows.h, for Winsock".into(),
+        "   2; winsock2.h defines _WINSOCKAPI_ which also blocks".into(),
+        "   the 1.1 header).  NOMINMAX is honored by construction:".into(),
+        "   this kit never defines min/max macros. */".into(),
         "#include \"wince_types.h\"".into(),
         String::new(),
     ];
-    for mi in &kit_modules {
-        wince_h.push(format!(
-            "#include \"{}\"",
-            ai.modules[*mi].header_name()
-        ));
+    let winsock1 = kit_modules
+        .iter()
+        .zip(contexts.iter())
+        .find(|(mi, ctx)| {
+            !ctx.kernel_space
+                && ai.modules[**mi].stem().to_lowercase() == "winsock"
+        })
+        .map(|(mi, _)| ai.modules[*mi].header_name());
+    if let Some(hdr) = &winsock1 {
+        wince_h.push("#if !defined(WIN32_LEAN_AND_MEAN) && !defined(_WINSOCKAPI_)".into());
+        wince_h.push(format!("#include \"{hdr}\""));
+        wince_h.push("#endif".into());
+    }
+    for (mi, ctx) in kit_modules.iter().zip(contexts.iter()) {
+        if ctx.kernel_space {
+            continue;
+        }
+        let hdr = ai.modules[*mi].header_name();
+        if Some(&hdr) == winsock1.as_ref() {
+            continue;
+        }
+        wince_h.push(format!("#include \"{hdr}\""));
     }
     wince_h.push(String::new());
     wince_h.push("#endif /* WINCE_H */".into());
     wince_h.push(String::new());
     write_text(&inc.join("wince.h"), &wince_h.join("\n"))?;
-    let extra_headers = vec!["windows.h".to_string()];
+    // Kernel master header (WDK ntddk.h/wdm.h role): explicit
+    // inclusion is the opt-in, so it silences the kernel-only
+    // deprecated warnings for its modules.
+    let mut kernel_h: Vec<String> = vec![
+        format!("/* wince_kernel.h -- generated by {TOOL_VERSION}."),
+        "   Kernel-mode master header: includes every kernel-space".into(),
+        "   per-module header (ImageBase in the kernel half of the".into(),
+        "   address space; not importable from user mode).".into(),
+        "   Include this explicitly from kernel-mode / driver".into(),
+        "   code only -- windows.h deliberately does not. */".into(),
+        "#ifndef WINCE_KERNEL_H".into(),
+        "#define WINCE_KERNEL_H".into(),
+        String::new(),
+        "#ifndef WINCE_KIT_KERNEL_DECLS".into(),
+        "#define WINCE_KIT_KERNEL_DECLS".into(),
+        "#endif".into(),
+        // Explicit kernel/driver opt-in: also silence the
+        // deprecated marker if wince_types.h was already
+        // included (e.g. windows.h first).
+        "#undef WINCE_KIT_KERNEL_DECL".into(),
+        "#define WINCE_KIT_KERNEL_DECL".into(),
+        "#ifndef WINCE_KIT_NO_CRT_DECLS".into(),
+        "#define WINCE_KIT_NO_CRT_DECLS".into(),
+        "#endif".into(),
+        "#if !defined(WINCE_KIT_POSIX_DECLS) && !defined(WINCE_KIT_NO_POSIX_DECLS)".into(),
+        "#define WINCE_KIT_NO_POSIX_DECLS".into(),
+        "#endif".into(),
+        String::new(),
+        "#include \"wince_types.h\"".into(),
+        String::new(),
+    ];
+    for (mi, ctx) in kit_modules.iter().zip(contexts.iter()) {
+        if ctx.kernel_space {
+            kernel_h.push(format!(
+                "#include \"{}\"",
+                ai.modules[*mi].header_name()
+            ));
+        }
+    }
+    kernel_h.push(String::new());
+    kernel_h.push("#endif /* WINCE_KERNEL_H */".into());
+    kernel_h.push(String::new());
+    write_text(&inc.join("wince_kernel.h"), &kernel_h.join("\n"))?;
+    // Driver master header: modules exposing a stream-driver
+    // interface (evidence-detected), whatever their space.
+    let mut driver_h: Vec<String> = vec![
+        format!("/* wince_driver.h -- generated by {TOOL_VERSION}."),
+        "   Driver master header: includes every module that".into(),
+        "   exposes a stream-driver interface (<PREFIX>_Init /".into(),
+        "   _Open / _IOControl / ...), as detected from its".into(),
+        "   exports.  Those entry points are invoked by the".into(),
+        "   device manager / services host after registration,".into(),
+        "   not called directly; see each module header's".into(),
+        "   Context note.".into(),
+        "   Kernel-space driver support modules are in".into(),
+        "   wince_kernel.h. */".into(),
+        "#ifndef WINCE_DRIVER_H".into(),
+        "#define WINCE_DRIVER_H".into(),
+        String::new(),
+        "#ifndef WINCE_KIT_KERNEL_DECLS".into(),
+        "#define WINCE_KIT_KERNEL_DECLS".into(),
+        "#endif".into(),
+        // Explicit kernel/driver opt-in: also silence the
+        // deprecated marker if wince_types.h was already
+        // included (e.g. windows.h first).
+        "#undef WINCE_KIT_KERNEL_DECL".into(),
+        "#define WINCE_KIT_KERNEL_DECL".into(),
+        "#ifndef WINCE_KIT_NO_CRT_DECLS".into(),
+        "#define WINCE_KIT_NO_CRT_DECLS".into(),
+        "#endif".into(),
+        "#if !defined(WINCE_KIT_POSIX_DECLS) && !defined(WINCE_KIT_NO_POSIX_DECLS)".into(),
+        "#define WINCE_KIT_NO_POSIX_DECLS".into(),
+        "#endif".into(),
+        String::new(),
+        "#include \"wince_types.h\"".into(),
+        String::new(),
+    ];
+    for (mi, ctx) in kit_modules.iter().zip(contexts.iter()) {
+        if ctx.stream_driver.is_some() {
+            driver_h.push(format!(
+                "#include \"{}\"",
+                ai.modules[*mi].header_name()
+            ));
+        }
+    }
+    driver_h.push(String::new());
+    driver_h.push("#endif /* WINCE_DRIVER_H */".into());
+    driver_h.push(String::new());
+    write_text(&inc.join("wince_driver.h"), &driver_h.join("\n"))?;
+    let extra_headers = vec![
+        "windows.h".to_string(),
+        "wince_kernel.h".to_string(),
+        "wince_driver.h".to_string(),
+    ];
     write_text(&inc.join("windows.h"), &windows_h_text())?;
     for mi in &kit_modules {
         let km = &ai.modules[*mi];
@@ -4116,7 +4619,8 @@ pub fn write_kit(
     ]);
     let module_rows: Vec<Json> = kit_modules
         .iter()
-        .map(|mi| {
+        .zip(contexts.iter())
+        .map(|(mi, ctx)| {
             let km = &ai.modules[*mi];
             Json::Obj(vec![
                 ("name".into(), Json::Str(km.name.clone())),
@@ -4151,6 +4655,51 @@ pub fn write_kit(
                 ("has_debug".into(), Json::Bool(km.pe.has_debug)),
                 ("def".into(), Json::Str(km.def_name())),
                 ("header".into(), Json::Str(km.header_name())),
+                (
+                    "context".into(),
+                    Json::Obj(vec![
+                        (
+                            "space".into(),
+                            Json::str(if ctx.kernel_space {
+                                "kernel"
+                            } else {
+                                "user"
+                            }),
+                        ),
+                        (
+                            "twin_of".into(),
+                            opt_json_str(&ctx.twin_of),
+                        ),
+                        (
+                            "importers_user".into(),
+                            Json::int(ctx.importers_user as i64),
+                        ),
+                        (
+                            "importers_kernel".into(),
+                            Json::int(ctx.importers_kernel as i64),
+                        ),
+                        (
+                            "stream_driver".into(),
+                            match &ctx.stream_driver {
+                                Some((prefix, verbs)) => Json::Obj(vec![
+                                    (
+                                        "prefix".into(),
+                                        Json::Str(prefix.clone()),
+                                    ),
+                                    (
+                                        "verbs".into(),
+                                        Json::int(*verbs as i64),
+                                    ),
+                                ]),
+                                None => Json::Null,
+                            },
+                        ),
+                        (
+                            "prerequisites".into(),
+                            Json::str(ctx.prerequisites()),
+                        ),
+                    ]),
+                ),
                 (
                     "sig".into(),
                     Json::Obj(
@@ -4620,6 +5169,37 @@ mod tests {
             h.hexdigest(),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
+    }
+
+    #[test]
+    fn context_classification() {
+        assert!(is_kernel_space(0xC002_0000));
+        assert!(is_kernel_space(0x8000_0000));
+        assert!(!is_kernel_space(0x4001_0000));
+        assert!(!is_kernel_space(0x0001_0000));
+        let stream = stream_driver_interface(
+            [
+                "COM_Init",
+                "COM_Open",
+                "COM_Close",
+                "COM_IOControl",
+                "COM_Read",
+                "Other_Init",
+            ]
+            .into_iter(),
+        );
+        assert_eq!(stream, Some(("COM".to_string(), 5)));
+        // Fewer than four verbs is not an interface.
+        assert_eq!(
+            stream_driver_interface(["X_Init", "X_Open"].into_iter()),
+            None
+        );
+        // POSIX table covers the socket surface that conflicts
+        // with <sys/socket.h>; device names are not in it.
+        for name in ["accept", "bind", "select", "socket"] {
+            assert!(POSIX_DECL_NAMES.contains(&name));
+        }
+        assert!(!POSIX_DECL_NAMES.contains(&"CreateFileW"));
     }
 
     #[test]

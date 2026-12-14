@@ -18,7 +18,10 @@ Layout
   modules.txt         every PE module found, with exports/imports
   registry.txt        registry hives parsed (0 if none found)
   include/            one .h per module + wince.h + wince_types.h
-                      + windows.h (umbrella) + winsock2.h (ws2 content)
+                      + windows.h (user-mode umbrella)
+                      + wince_kernel.h (kernel-mode master header)
+                      + wince_driver.h (stream-driver master header)
+                      + winsock2.h (ws2 content)
                       + Shlwapi.h (shlwapi content, documented casing)
   def/                one .def per module + ALL.def index
   build-import-libs.sh  host script: .def -> import .lib
@@ -32,7 +35,8 @@ are spread across the SDK's winbase.h / winuser.h /
 wingdi.h / ... -- so those module headers are kept, and
 the conventional entry point for them is windows.h, an
 umbrella that includes wince.h (which includes every
-per-module header).  Two names are conventional:
+user-space per-module
+header).  Two names are conventional:
 winsock2.h carries the ws2.dll (Winsock 2) content --
 Microsoft Learn attributes WSAStartup to Winsock2.h --
 and Shlwapi.h carries the shlwapi.dll content under
@@ -41,6 +45,38 @@ There are no alias or shim headers: each renamed
 module's content is emitted under its conventional
 name only.  The contents behind these names are the kit's
 own device-derived declarations, never the SDK's.
+
+User / kernel / driver boundary
+--------------------------------
+Following SDK/WDK practice, windows.h is the user-mode
+surface only.  Kernel-space modules (preferred load address
+in the kernel half of the address space; not importable
+from user mode) sit behind wince_kernel.h, the master
+header kernel-mode code includes explicitly -- the role
+ntddk.h/wdm.h play in the WDK.  Modules exposing a
+stream-driver interface sit behind wince_driver.h; their
+entry points are invoked by the device manager / services host after
+registration, not called directly.  Every module header
+also stands alone, and each carries a Context note derived
+from image evidence (address space, kernel twin, in-image
+importers, stream-driver pattern); prerequisites the image
+does not establish are marked unknown, never guessed.
+manifest.json records the same classification per module.
+
+Macro controls (SDK-style): WIN32_LEAN_AND_MEAN keeps the
+Winsock 1.1 header out of windows.h -- include winsock2.h
+before windows.h for Winsock 2 (winsock2.h defines
+_WINSOCKAPI_, which also blocks the 1.1 header).  NOMINMAX
+is honored by construction: the kit never defines min/max
+macros.  The umbrella does not redeclare the C or POSIX
+libraries (WINCE_KIT_NO_CRT_DECLS / WINCE_KIT_NO_POSIX_DECLS;
+define WINCE_KIT_POSIX_DECLS before windows.h to get the
+kit's own socket declarations instead of <sys/socket.h>'s).
+Kernel-only declarations carry a deprecated-attribute
+warning on use from user mode; kernel/driver code defines
+WINCE_KIT_KERNEL_DECLS (wince_kernel.h/wince_driver.h do)
+to silence it, or WINCE_KIT_NO_KERNEL_DECLS to omit
+kernel-space declarations entirely.
 
 Signatures
 ---------
