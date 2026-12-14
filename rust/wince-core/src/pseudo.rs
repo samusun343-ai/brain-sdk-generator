@@ -2974,7 +2974,7 @@ pub fn debug_observe(
 
 pub fn apply_pseudo_dynamic(
     results: &mut Json,
-    analyses: &Json,
+    analyses: &[Json],
     module_pe: &[(String, Vec<u8>)],
     cache_dir: Option<&Path>,
     progress: &mut dyn FnMut(&str),
@@ -3009,7 +3009,7 @@ pub fn apply_pseudo_dynamic(
     }
     let mut owncode: HashMap<(String, String), Json> = HashMap::new();
     let mut exports: HashMap<(String, String), Json> = HashMap::new();
-    for a in analyses.as_arr().unwrap_or(&[]) {
+    for a in analyses {
         let module = fs(a, "module").unwrap_or("").to_lowercase();
         if let Some(own) = a.get("owncode") {
             for (key, v) in own.fields() {

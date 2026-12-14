@@ -369,12 +369,12 @@ pub fn apply_internal_callee_confirm_zero(
 }
 
 fn sites_by_target(analyses: &[Json]) -> HashMap<(String, String), Vec<Json>> {
-    let mut by_dll_ord: HashMap<(String, i64), Json> = HashMap::new();
+    let mut by_dll_ord: HashMap<(String, i64), &Json> = HashMap::new();
     for a in analyses {
         let mod_ = fs(a, "module").unwrap_or("").to_lowercase();
         for e in farr(a, "exports") {
             if let Some(ord) = fi(e, "ordinal") {
-                by_dll_ord.insert((mod_.clone(), ord), e.clone());
+                by_dll_ord.insert((mod_.clone(), ord), e);
             }
         }
     }

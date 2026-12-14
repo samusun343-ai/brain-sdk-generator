@@ -242,6 +242,20 @@ impl Json {
         }
     }
 
+    pub fn fields_mut(&mut self) -> &mut [(String, Json)] {
+        match self {
+            Json::Obj(f) => f,
+            _ => &mut [],
+        }
+    }
+
+    pub fn arr_mut(&mut self) -> &mut [Json] {
+        match self {
+            Json::Arr(a) => a,
+            _ => &mut [],
+        }
+    }
+
     pub fn fields(&self) -> &[(String, Json)] {
         match self {
             Json::Obj(f) => f,

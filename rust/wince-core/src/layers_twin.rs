@@ -288,12 +288,12 @@ pub fn apply_deref_guard(results: &mut Json, analyses: &[Json]) -> Vec<Json> {
 // ---------------------------------------------------------------------------
 
 pub fn build_site_argcs(analyses: &[Json]) -> HashMap<(String, String), Vec<i64>> {
-    let mut by_dll_ord: HashMap<(String, i64), Json> = HashMap::new();
+    let mut by_dll_ord: HashMap<(String, i64), &Json> = HashMap::new();
     for a in analyses {
         let module = fs(a, "module").unwrap_or("").to_string();
         for e in farr(a, "exports") {
             if let Some(ord) = fi(e, "ordinal") {
-                by_dll_ord.insert((module.clone(), ord), e.clone());
+                by_dll_ord.insert((module.clone(), ord), e);
             }
         }
     }
@@ -781,12 +781,12 @@ fn has_split(evidence: &[String]) -> bool {
 }
 
 fn build_sites<'a>(analyses: &'a [Json]) -> HashMap<(String, String), Vec<&'a Json>> {
-    let mut by_dll_ord: HashMap<(String, i64), Json> = HashMap::new();
+    let mut by_dll_ord: HashMap<(String, i64), &Json> = HashMap::new();
     for a in analyses {
         let module = fs(a, "module").unwrap_or("").to_string();
         for e in farr(a, "exports") {
             if let Some(ord) = fi(e, "ordinal") {
-                by_dll_ord.insert((module.clone(), ord), e.clone());
+                by_dll_ord.insert((module.clone(), ord), e);
             }
         }
     }
@@ -1082,7 +1082,7 @@ fn detail_reason(reason: &str) -> Vec<Json> {
 pub fn adjudicate_jumpthrough_body(
     own: Option<&Json>,
     results_index: &HashMap<(String, String), Json>,
-    by_dll_ord: &HashMap<(String, i64), Json>,
+    by_dll_ord: &HashMap<(String, i64), &Json>,
     pair_keys: &HashSet<(String, String)>,
 ) -> (bool, Vec<Json>) {
     let mut detail: Vec<Json> = Vec::new();
@@ -1348,12 +1348,12 @@ pub fn apply_twin_jumpthrough_adjudication_rule(
             results_index.insert((mod_.to_lowercase(), key.clone()), entry.clone());
         }
     }
-    let mut by_dll_ord: HashMap<(String, i64), Json> = HashMap::new();
+    let mut by_dll_ord: HashMap<(String, i64), &Json> = HashMap::new();
     for a in analyses {
         let mod_ = fs(a, "module").unwrap_or("").to_lowercase();
         for e in farr(a, "exports") {
             if let Some(ord) = fi(e, "ordinal") {
-                by_dll_ord.insert((mod_.clone(), ord), e.clone());
+                by_dll_ord.insert((mod_.clone(), ord), e);
             }
         }
     }

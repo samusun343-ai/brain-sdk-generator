@@ -2141,8 +2141,27 @@ pub fn build_joint_data(
     results: &Json,
     hint_mode: &str,
 ) -> (JointData, BTreeMap<String, i64>) {
-    let rename_map = forwarder_rename_map(analyses_in);
+    build_joint_data_inner(analyses_in, results, hint_mode, false)
+}
+
+fn build_joint_data_inner(
+    analyses_in: &[Json],
+    results: &Json,
+    hint_mode: &str,
+    prerenamed: bool,
+) -> (JointData, BTreeMap<String, i64>) {
+    // On already-renamed analyses the rename is a no-op (every
+    // target key already exists), so prerenamed skips the full
+    // analyses clone it used to make each round.
+    let rename_map = if prerenamed {
+        std::collections::BTreeMap::new()
+    } else {
+        forwarder_rename_map(analyses_in)
+    };
     let mut stats: BTreeMap<String, i64> = BTreeMap::new();
+    if prerenamed {
+        stats.insert("n_renamed_exports".into(), 0);
+    }
     let analyses_owned;
     let analyses: &[Json] = if !rename_map.is_empty() {
         let (renamed_analyses, renamed) =
@@ -2153,13 +2172,13 @@ pub fn build_joint_data(
     } else {
         analyses_in
     };
-    let mut by_dll_ord: HashMap<(String, i64), Json> = HashMap::new();
+    let mut by_dll_ord: HashMap<(String, i64), &Json> = HashMap::new();
     let mut ordinal_map: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for a in analyses {
         let mod_name = fs(a, "module").unwrap_or("").to_string();
         for e in farr(a, "exports") {
             if let Some(ord) = fi(e, "ordinal") {
-                by_dll_ord.insert((mod_name.clone(), ord), e.clone());
+                by_dll_ord.insert((mod_name.clone(), ord), e);
                 ordinal_map
                     .entry(mod_name.clone())
                     .or_default()
@@ -2167,7 +2186,7 @@ pub fn build_joint_data(
             }
         }
     }
-    let mut sites_by_target: BTreeMap<Key, Vec<Json>> = BTreeMap::new();
+    let mut sites_by_target: BTreeMap<Key, Vec<&Json>> = BTreeMap::new();
     let mut import_sites: Vec<Json> = Vec::new();
     for a in analyses {
         let caller_mod = fs(a, "module").unwrap_or("").to_string();
@@ -2192,7 +2211,7 @@ pub fn build_joint_data(
             sites_by_target
                 .entry((dll, key))
                 .or_default()
-                .push(cs.clone());
+                .push(cs);
         }
     }
     stats.insert("n_import_sites".into(), import_sites.len() as i64);
@@ -2470,26 +2489,27 @@ pub fn build_joint_data(
 pub fn build_bindiff_matches(
     analyses: &[Json],
     inference: &Json,
-    sites_by_target: Option<&BTreeMap<Key, Vec<Json>>>,
+    sites_by_target: Option<&BTreeMap<Key, Vec<&Json>>>,
 ) -> (Vec<Json>, i64) {
     let mut by_hash: BTreeMap<String, Vec<(String, String, i64)>> = BTreeMap::new();
     // Python dict insertion order for by_hash groups: first-seen hash.
     let mut hash_order: Vec<String> = Vec::new();
     let mut own_floor: HashMap<Key, Option<i64>> = HashMap::new();
-    let mut own_code: HashMap<Key, Json> = HashMap::new();
+    let mut own_code: HashMap<Key, &Json> = HashMap::new();
     for a in analyses {
         let mod_name = fs(a, "module").unwrap_or("").to_string();
         for e in farr(a, "exports") {
             let key = fs(e, "key").unwrap_or("").to_string();
-            let oc = a
-                .get("owncode")
-                .and_then(|oc| oc.get(&key))
-                .cloned()
-                .unwrap_or(Json::Obj(Vec::new()));
-            own_floor.insert((mod_name.clone(), key.clone()), fi(&oc, "argc"));
-            own_code.insert((mod_name.clone(), key.clone()), oc.clone());
-            let h = fs(&oc, "body_hash").filter(|s| !s.is_empty());
-            let n = fi(&oc, "body_n_insns").unwrap_or(0);
+            let oc = a.get("owncode").and_then(|oc| oc.get(&key));
+            own_floor.insert(
+                (mod_name.clone(), key.clone()),
+                oc.and_then(|oc| fi(oc, "argc")),
+            );
+            if let Some(oc) = oc {
+                own_code.insert((mod_name.clone(), key.clone()), oc);
+            }
+            let h = oc.and_then(|oc| fs(oc, "body_hash")).filter(|s| !s.is_empty());
+            let n = oc.and_then(|oc| fi(oc, "body_n_insns")).unwrap_or(0);
             if h.is_none() || n < MIN_BINDIFF_INSNS {
                 continue;
             }
@@ -3341,6 +3361,23 @@ pub fn apply_joint_fixpoint_pass(
     analyses: &[Json],
     results: &mut Json,
 ) -> (Vec<Json>, Json) {
+    apply_joint_fixpoint_pass_inner(analyses, results, false)
+}
+
+/// As `apply_joint_fixpoint_pass`, for analyses already run
+/// through the forwarder rename (see build_joint_data_inner).
+pub fn apply_joint_fixpoint_pass_prerenamed(
+    analyses: &[Json],
+    results: &mut Json,
+) -> (Vec<Json>, Json) {
+    apply_joint_fixpoint_pass_inner(analyses, results, true)
+}
+
+fn apply_joint_fixpoint_pass_inner(
+    analyses: &[Json],
+    results: &mut Json,
+    prerenamed: bool,
+) -> (Vec<Json>, Json) {
     let r6c_idx = AnalysesIndex::new(analyses);
     let mut gate_validated = 0i64;
     let mut gate_accepted = 0i64;
@@ -3353,7 +3390,7 @@ pub fn apply_joint_fixpoint_pass(
     let mut lift_total = 0i64;
     let mut lift_list: Vec<(Key, Key, i64)> = Vec::new();
     for round in 0..5 {
-        let (data, astats) = build_joint_data(analyses, results, "liveness");
+        let (data, astats) = build_joint_data_inner(analyses, results, "liveness", prerenamed);
         let index = build_index(&data.inference);
         let graph = build_graph(&index, &data.ordinal_map, &data);
         let (states, sstats) = joint_solve(&index, &graph, &data);

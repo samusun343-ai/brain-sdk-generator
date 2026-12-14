@@ -5,8 +5,18 @@ edition = "2021"
 license = "MIT"
 description = "Windows CE Firmware / ROM Analyzer core (Rust migration stage 1: PE, .pdata, ARM/Thumb decode)"
 
-# No external dependencies: the final form is a single binary built
-# from this tree alone, and stage 1 must build offline.
+# Default build has no external dependencies: a single binary
+# built from this tree alone, offline.  The optional
+# `ghidra-rust` feature adds the pure-Rust ghidra-decompiler
+# crate (Apache-2.0, see NOTICE) for in-process targeted
+# decompilation instead of the Java Ghidra subprocess; it needs
+# the crate from crates.io (or a vendored copy) at build time.
+
+[features]
+ghidra-rust = ["dep:ghidra-decompiler"]
+
+[dependencies]
+ghidra-decompiler = { version = "=2.1.0", optional = true, default-features = false, features = ["arm"] }
 
 [profile.release]
 opt-level = 3

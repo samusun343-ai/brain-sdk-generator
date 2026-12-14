@@ -468,6 +468,25 @@ pub fn apply_ghidra_agreement_rule(
 // layers/layer_agreement.py
 // ---------------------------------------------------------------------------
 
+
+/// Own-engine signature gate (default on; `WINCE_OWN_SIG_GATE=0`
+/// disables): where Ghidra full mode would supply an ANALYSIS
+/// signature (argc_sig/sig_source from auto-analysis, not
+/// reproducible by a targeted decompiler), an agreement of
+/// witnesses the tool derives itself from the image substitutes
+/// -- targeted decompiler argc_used, RetDec argc, exact owncode
+/// live-register sets, pseudo-execution consumption.  Measured
+/// 2026-12-14: targeted-only + own gate keeps usable 7,498/7,498
+/// with zero demotions (one return-type prototype difference,
+/// twin-inconsistent in the full-mode baseline); with full mode
+/// present it changes no prototype or tier.  See
+/// remeasure/push-clean/perf/ghidra-swap/report.md.
+pub fn own_sig_gate_enabled() -> bool {
+    std::env::var("WINCE_OWN_SIG_GATE")
+        .map(|v| v != "0")
+        .unwrap_or(true)
+}
+
 pub const LAYER_AGREEMENT_TAG: &str = "layers:ghidra-retdec-agree-new";
 
 fn live_regs(own: &Json) -> BTreeSet<i64> {
@@ -533,21 +552,40 @@ fn layer_agreement_fires(
     if parse_filed_argc(entry) != Some(0) {
         return None;
     }
-    if fs(ghidra, "sig_source") != Some("ANALYSIS") {
-        return None;
-    }
     if ghidra.get("decompile_ok") == Some(&Json::Bool(false)) {
         return None;
     }
-    if fs(ghidra, "ghidra_mode") == Some("targeted") {
-        return None;
-    }
     let g_used = fi(ghidra, "argc_used")?;
-    let g_sig = fi(ghidra, "argc_sig")?;
-    if g_used != g_sig || retdec_argc != g_used {
+    if retdec_argc != g_used {
         return None;
     }
     let n = g_used;
+    let analysis_sig = fs(ghidra, "sig_source") == Some("ANALYSIS")
+        && fs(ghidra, "ghidra_mode") != Some("targeted")
+        && fi(ghidra, "argc_sig") == Some(g_used);
+    if !analysis_sig {
+        // Own-engine substitute for the ANALYSIS signature: the
+        // targeted decompiler and RetDec agree on n (checked
+        // above), and owncode's live-at-call set is exactly the
+        // argument prefix 0..n-1 -- no further argument register
+        // is live at the sole call, which is what a committed
+        // n-parameter prototype asserts -- and no argument at or
+        // beyond n is read before written.
+        if !own_sig_gate_enabled() {
+            return None;
+        }
+        let live = live_regs(own);
+        if live != (0..n).collect::<BTreeSet<i64>>() {
+            return None;
+        }
+        let rbw: BTreeSet<i64> = farr(own, "rbw_regs")
+            .iter()
+            .filter_map(|v| v.as_i64())
+            .collect();
+        if rbw.iter().any(|r| *r >= n) {
+            return None;
+        }
+    }
     if n < 1 {
         return None;
     }

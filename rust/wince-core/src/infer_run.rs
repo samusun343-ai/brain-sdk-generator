@@ -20,8 +20,7 @@ use crate::extras::{collect_extra_modules, global_va_map_and_ce_version, ExtraMo
 use crate::final_witness::{CallSite as FwCallSite, FwInputs};
 use crate::infer::{
     analysis_json, apply_placeholder_twin_transfer, apply_twin_transfer_rule, evidence_of,
-    farr, fi, fs, infer_signatures_with_stats, is_jumpthrough_stub, norm_type, obj,
-    set_evidence, sorted_keys,
+    farr, fi, fs, is_jumpthrough_stub, norm_type, obj, set_evidence,
 };
 use crate::layers_agree::{
     annotate_void_signatures, apply_callsite_consensus, apply_ghidra_agreement_rule,
@@ -605,10 +604,46 @@ fn sections_by_module(
     out
 }
 
+
+/// Env-gated RSS trace (`WINCE_RSS_TRACE=1`): prints VmRSS/VmHWM
+/// at pipeline stage boundaries so memory work is measured, not
+/// guessed.  No output (and no /proc read) when unset.
+pub fn rss_trace(label: &str) {
+    if std::env::var_os("WINCE_RSS_TRACE").is_none() {
+        return;
+    }
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let mut rss = "?";
+    let mut hwm = "?";
+    for line in status.lines() {
+        if let Some(v) = line.strip_prefix("VmRSS:") {
+            rss = v.trim();
+        } else if let Some(v) = line.strip_prefix("VmHWM:") {
+            hwm = v.trim();
+        }
+    }
+    eprintln!("rss[{label}] VmRSS={rss} VmHWM={hwm}");
+}
+
+/// Return freed heap pages to the OS after dropping the large
+/// intermediate structures (analyses / PE copies).  glibc keeps
+/// freed arenas mapped otherwise, which inflates RSS alongside
+/// subprocesses (RetDec/Ghidra) and risks OOM on small hosts.
+pub fn rss_trim() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        malloc_trim(0);
+    }
+}
+
 pub fn run_inference(
     opts: &InferOptions,
     progress: &mut dyn FnMut(&str),
 ) -> Result<(Json, Json), String> {
+    rss_trace("start");
     let rom = parse_emmc(&opts.emmc_path, None)?;
     let mut modules: Vec<(String, Vec<u8>)> = rom
         .modules
@@ -743,14 +778,26 @@ pub fn run_inference(
             }
         }
     }
-    let (mut results, joint_stats) =
-        infer_signatures_with_stats(&analyses, &resolutions, ce_version);
+    rss_trace("analyses-built");
+    // Rename once, in place on the layer copy, and hand the
+    // renamed analyses to inference: previously inference and
+    // the joint pass each cloned the full analyses again
+    // (peak-RSS measure; results identical).
     let layer_rename_map = crate::infer::forwarder_rename_map(&analyses);
-    let layer_analyses: Vec<Json> = if !layer_rename_map.is_empty() {
-        crate::infer::apply_forwarder_rename(&analyses, &layer_rename_map).0
-    } else {
-        analyses.clone()
-    };
+    let (layer_analyses, renamed): (Vec<Json>, std::collections::BTreeSet<(String, String)>) =
+        if !layer_rename_map.is_empty() {
+            crate::infer::apply_forwarder_rename_owned(analyses.clone(), &layer_rename_map)
+        } else {
+            (analyses.clone(), std::collections::BTreeSet::new())
+        };
+    let (mut results, joint_stats) =
+        crate::infer::infer_signatures_with_stats_prerenamed(
+            &layer_analyses,
+            &renamed,
+            &resolutions,
+            ce_version,
+        );
+    rss_trace("infer-signatures+layer-analyses");
     let cache_dir: Option<PathBuf> = opts.cache_dir.as_ref().map(PathBuf::from);
     let out_dir = opts.out_dir.as_str();
 
@@ -957,6 +1004,7 @@ pub fn run_inference(
         ghidra_argc = Some(preload);
     }
 
+    rss_trace("decompiler-done");
     let mut layer_agreement_summary = not_applied();
     let mut layer_agreement_changes: Vec<Json> = Vec::new();
     let mut ghidra_full_summary: Option<Json> = None;
@@ -1046,6 +1094,9 @@ pub fn run_inference(
         ));
     }
 
+    drop(module_pes_map);
+    rss_trim();
+    rss_trace("layer-agreement-done");
     let mut void_sig_summary = not_applied();
     let mut void_sig_changes: Vec<Json> = Vec::new();
     if let Some(ghidra_map) = &ghidra_argc {
@@ -2319,6 +2370,8 @@ pub fn run_inference(
     write_changes(out_dir, "stub-impl-changes.json", &stub_impl_changes);
     write_changes(out_dir, "stub-impl-held.json", &stub_impl_held);
 
+    drop(analyses);
+    rss_trim();
     let (cs_changes, cs_held, callsite_consensus_summary) =
         apply_callsite_consensus(&mut results, &layer_analyses);
     progress(&format!(
@@ -2342,11 +2395,19 @@ pub fn run_inference(
             module_pe.push((ex.name.to_lowercase(), ex.pe.clone()));
         }
     }
-    let layer_analyses_json = Json::Arr(layer_analyses.clone());
+    // PE bytes now live only in module_pe; drop the ROM image,
+    // module list and extras (each held its own PE copies).
+    drop(extras);
+    drop(caller_extras);
+    drop(all_extras);
+    drop(modules);
+    drop(rom);
+    rss_trim();
+    rss_trace("pre-pseudo");
     let (pseudo_dynamic_changes, pseudo_dynamic_summary, pseudo_detail) =
         crate::pseudo::apply_pseudo_dynamic(
             &mut results,
-            &layer_analyses_json,
+            &layer_analyses,
             &module_pe,
             cache_dir.as_deref(),
             progress,
@@ -2418,6 +2479,9 @@ pub fn run_inference(
                 })
                 .collect()
         });
+    drop(layer_analyses);
+    rss_trim();
+    rss_trace("pre-fw");
     let fw_inputs = FwInputs {
         owncode: &owncode_map_layer,
         callsites: &fw_callsites,
@@ -2743,5 +2807,6 @@ pub fn run_inference(
         ("joint_fixpoint", joint_summary),
     ]);
     write_json(out_dir, "summary.json", &summary, true);
+    rss_trace("end");
     Ok((results, summary))
 }

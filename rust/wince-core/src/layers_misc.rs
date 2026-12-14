@@ -867,6 +867,10 @@ fn qemu_veto(pass_argcs: &[i64], k: i64) -> bool {
 pub struct CorrectionEvidence {
     pub ghidra_used: Option<i64>,
     pub ghidra_mode: Option<String>,
+    /// Own-signature-gate fields: targeted argc_used and the
+    /// owncode union (rbw + passthrough-forwarded) prefix length.
+    pub targeted_used: Option<i64>,
+    pub own_union_k: Option<i64>,
     pub ghidra_decompile_ok: Option<bool>,
     pub is_stub: bool,
     pub is_thunk: bool,
@@ -999,20 +1003,40 @@ pub fn build_evidence_bundles(
             let filed = parse_prototype_argc(fs(record, "prototype").unwrap_or(""));
             let g = ghidra_map.get(name).cloned().unwrap_or(Json::Obj(vec![]));
             let g_used = fi(&g, "argc_used");
-            let (filed, g_used) = match (filed, g_used) {
-                (Some(f), Some(g)) if g > f => (f, g),
-                _ => continue,
-            };
-            let _ = filed;
             let own = owncode
                 .get(&(mod_lower.clone(), name.clone()))
                 .copied();
+            // Own union prefix length (rbw + passthrough-forwarded).
+            let own_union_k = own.and_then(|o| {
+                let union: BTreeSet<i64> = ints_of(o.get("rbw_regs"))
+                    .into_iter()
+                    .chain(ints_of(o.get("passthrough_forwarded")))
+                    .collect();
+                let vec: Vec<i64> = union.into_iter().collect();
+                prefix_k(&vec)
+            });
+            let (filed, g_used) = match (filed, g_used) {
+                (Some(f), Some(g)) if g > f => (f, g),
+                // Own-signature gate: the candidate arity comes
+                // from the owncode union prefix, not from a
+                // full-mode decompiler signature.
+                (Some(f), gu)
+                    if crate::layers_agree::own_sig_gate_enabled()
+                        && own_union_k.map(|k| k > f).unwrap_or(false) =>
+                {
+                    (f, gu.unwrap_or(0))
+                }
+                _ => continue,
+            };
+            let _ = filed;
             let site = sites.get(&(mod_lower.clone(), name.clone()));
             evidence.insert(
                 (mod_.clone(), name.clone()),
                 CorrectionEvidence {
                     ghidra_used: Some(g_used),
                     ghidra_mode: fs(&g, "ghidra_mode").map(|s| s.to_string()),
+                    targeted_used: fi(&g, "argc_used"),
+                    own_union_k,
                     ghidra_decompile_ok: g.get("decompile_ok").and_then(|v| v.as_bool()),
                     is_stub: own.map(|o| fb(o, "is_stub")).unwrap_or(false),
                     is_thunk: own.map(|o| fb(o, "is_thunk")).unwrap_or(false),
@@ -1050,13 +1074,46 @@ pub struct Decision {
 
 pub fn decide_proto_correct(record: &Json, ev: &CorrectionEvidence) -> Option<Decision> {
     let filed = parse_prototype_argc(fs(record, "prototype").unwrap_or(""))?;
-    let k = ev.ghidra_used?;
-    if k <= filed {
-        return None;
-    }
-    if ev.ghidra_mode.as_deref() != Some("full") || ev.ghidra_decompile_ok != Some(true) {
-        return None;
-    }
+    // Own-signature gate: k is the owncode union prefix length;
+    // the body forwards argument k-1 untouched to a callee
+    // (passthrough), reads/forwards exactly the prefix 0..k-1,
+    // and no decompiler witness sees an argument at or beyond k
+    // (targeted argc_used within 1..=k) -- the own-engine
+    // reconstruction of a committed k-parameter signature.
+    let own_k = if crate::layers_agree::own_sig_gate_enabled()
+        && ev.ghidra_mode.as_deref() != Some("full")
+    {
+        ev.own_union_k.filter(|k| *k > filed)
+    } else {
+        None
+    };
+    let k = match own_k {
+        Some(k) => {
+            if ev.ghidra_decompile_ok != Some(true) {
+                return None;
+            }
+            match ev.targeted_used {
+                Some(t) if (1..=k).contains(&t) => {}
+                _ => return None,
+            }
+            if ev.passthrough_forwarded.iter().max() != Some(&(k - 1)) {
+                return None;
+            }
+            k
+        }
+        None => {
+            let k = ev.ghidra_used?;
+            if k <= filed {
+                return None;
+            }
+            if ev.ghidra_mode.as_deref() != Some("full")
+                || ev.ghidra_decompile_ok != Some(true)
+            {
+                return None;
+            }
+            k
+        }
+    };
     if ev.is_stub || ev.is_thunk || ev.is_tailcall_alias {
         return None;
     }

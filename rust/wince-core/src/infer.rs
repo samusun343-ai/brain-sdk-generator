@@ -606,7 +606,7 @@ pub const POINTER_LIKE: [&str; 53] = [
 pub fn resolve_ordinal_key(
     dll: &str,
     key: &str,
-    by_dll_ord: &HashMap<(String, i64), Json>,
+    by_dll_ord: &HashMap<(String, i64), &Json>,
 ) -> String {
     if !key.starts_with("Ordinal_") {
         return key.to_string();
@@ -859,15 +859,27 @@ pub fn choose_arg_type(votes: &BTreeMap<String, i64>) -> &'static str {
     "DWORD"
 }
 
-pub fn choose_ret(own: &Json, sites: &[Json]) -> Option<&'static str> {
+/// A callsite borrowed from the analyses, with the caller
+/// annotations `_infer_one` needs.  Borrowing instead of cloning
+/// every site (163k Json objects) into sites_by_target is a
+/// peak-RSS measure; semantics are unchanged.
+#[derive(Clone, Copy)]
+pub struct SiteRef<'a> {
+    pub site: &'a Json,
+    pub caller_origin: &'static str,
+    pub caller_module: &'a str,
+    pub caller_nand: bool,
+}
+
+pub fn choose_ret(own: &Json, sites: &[SiteRef]) -> Option<&'static str> {
     if !fb(own, "returns_value") {
         if !fb(own, "saw_return") {
             return None;
         }
         if sites.iter().any(|s| {
-            fb(s, "retval_checked_null")
-                || fb(s, "retval_used_ptr")
-                || fb(s, "retval_stored")
+            fb(s.site, "retval_checked_null")
+                || fb(s.site, "retval_used_ptr")
+                || fb(s.site, "retval_stored")
         }) {
             return Some("DWORD");
         }
@@ -877,11 +889,11 @@ pub fn choose_ret(own: &Json, sites: &[Json]) -> Option<&'static str> {
         return Some("DWORD");
     }
     if fb(own, "returns_boolish")
-        && sites.iter().any(|s| fb(s, "retval_checked_null"))
+        && sites.iter().any(|s| fb(s.site, "retval_checked_null"))
     {
         return Some("BOOL");
     }
-    if fb(own, "returns_ptr") || sites.iter().any(|s| fb(s, "retval_used_ptr")) {
+    if fb(own, "returns_ptr") || sites.iter().any(|s| fb(s.site, "retval_used_ptr")) {
         return Some("LPVOID");
     }
     None
@@ -1806,13 +1818,13 @@ pub fn apply_twin_anchored_wrapper_rule(
             }
         }
     }
-    let mut by_dll_ord: HashMap<(String, i64), Json> = HashMap::new();
+    let mut by_dll_ord: HashMap<(String, i64), &Json> = HashMap::new();
     for a in analyses {
         for e in farr(a, "exports") {
             if let Some(ord) = fi(e, "ordinal") {
                 by_dll_ord.insert(
                     (fs(a, "module").unwrap_or("").to_string(), ord),
-                    e.clone(),
+                    e,
                 );
             }
         }
@@ -2035,10 +2047,13 @@ pub fn forwarder_rename_map(analyses: &[Json]) -> BTreeMap<(String, i64), String
     raw
 }
 
-pub fn apply_forwarder_rename(
+fn forwarder_rename_per_module(
     analyses: &[Json],
     rename_map: &BTreeMap<(String, i64), String>,
-) -> (Vec<Json>, BTreeSet<(String, String)>) {
+) -> (
+    HashMap<String, HashMap<String, String>>,
+    BTreeSet<(String, String)>,
+) {
     let mut per_module: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut renamed: BTreeSet<(String, String)> = BTreeSet::new();
     for a in analyses {
@@ -2071,76 +2086,82 @@ pub fn apply_forwarder_rename(
         }
         per_module.insert(mod_name, new_key);
     }
-    let mut out = Vec::new();
-    for a in analyses {
+    (per_module, renamed)
+}
+
+/// In-place form of `apply_forwarder_rename`: mutates only the
+/// renamed keys, so no second full copy of the analyses exists
+/// (peak-RSS measure; result identical).
+pub fn apply_forwarder_rename_owned(
+    mut analyses: Vec<Json>,
+    rename_map: &BTreeMap<(String, i64), String>,
+) -> (Vec<Json>, BTreeSet<(String, String)>) {
+    let (per_module, renamed) = forwarder_rename_per_module(&analyses, rename_map);
+    for a in &mut analyses {
         let mod_name = fs(a, "module").unwrap_or("").to_string();
-        let new_key = per_module.get(&mod_name).cloned().unwrap_or_default();
-        let mut b = a.clone();
-        let exports: Vec<Json> = farr(a, "exports")
-            .iter()
-            .map(|e| {
-                let mut e2 = e.clone();
-                let k = fs(e, "key").unwrap_or("");
-                if let Some(nk) = new_key.get(k) {
-                    e2.set("key", Json::str(nk));
+        let empty: HashMap<String, String> = HashMap::new();
+        let new_key = per_module.get(&mod_name).unwrap_or(&empty);
+        if let Some(exports) = a.get_mut("exports") {
+            for e in exports.arr_mut() {
+                let k = fs(e, "key").unwrap_or("").to_string();
+                if let Some(nk) = new_key.get(&k) {
+                    e.set("key", Json::str(nk));
                 }
-                e2
-            })
-            .collect();
-        b.set("exports", Json::Arr(exports));
-        let mut owncode_fields: Vec<(String, Json)> = Vec::new();
-        if let Some(oc) = a.get("owncode") {
-            for (k, v) in oc.fields() {
-                let mut v2 = v.clone();
-                if let Some(alias) = fs(v, "alias_target_key") {
-                    if let Some(nk) = new_key.get(alias) {
-                        v2.set("alias_target_key", Json::str(nk));
+            }
+        }
+        if let Some(oc) = a.get_mut("owncode") {
+            for (k, v) in oc.fields_mut() {
+                if let Some(alias) = fs(v, "alias_target_key").map(|s| s.to_string()) {
+                    if let Some(nk) = new_key.get(&alias) {
+                        v.set("alias_target_key", Json::str(nk));
                     }
                 }
-                owncode_fields.push((
-                    new_key.get(k).cloned().unwrap_or_else(|| k.clone()),
-                    v2,
-                ));
+                if let Some(nk) = new_key.get(k.as_str()) {
+                    *k = nk.clone();
+                }
             }
         }
-        b.set("owncode", Json::Obj(owncode_fields));
-        let mut thunk_fields: Vec<(String, Json)> = Vec::new();
-        if let Some(tm) = a.get("thunk_map") {
-            for (rva, hit) in tm.fields() {
-                let arr: Vec<Json> = hit.as_arr().map(|a| a.to_vec()).unwrap_or_default();
-                let dll = arr.first().and_then(|x| x.as_str()).unwrap_or("");
-                let tkey = arr.get(1).and_then(|x| x.as_str()).unwrap_or("");
-                let tkey2 = per_module
-                    .get(dll)
-                    .and_then(|m| m.get(tkey))
-                    .cloned()
-                    .unwrap_or_else(|| tkey.to_string());
-                thunk_fields.push((
-                    rva.clone(),
-                    Json::Arr(vec![Json::str(dll), Json::str(&tkey2)]),
-                ));
+        if let Some(tm) = a.get_mut("thunk_map") {
+            for (_, hit) in tm.fields_mut() {
+                let dll = hit
+                    .as_arr()
+                    .and_then(|a| a.first())
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let tkey = hit
+                    .as_arr()
+                    .and_then(|a| a.get(1))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(tkey2) = per_module.get(&dll).and_then(|m| m.get(&tkey)) {
+                    let tkey2 = tkey2.clone();
+                    if let Some(slot) = hit.arr_mut().get_mut(1) {
+                        *slot = Json::str(&tkey2);
+                    }
+                }
             }
         }
-        b.set("thunk_map", Json::Obj(thunk_fields));
-        let callsites: Vec<Json> = farr(a, "callsites")
-            .iter()
-            .map(|cs| {
-                let mut cs2 = cs.clone();
-                let dll = fs(cs, "target_dll").unwrap_or("");
-                let tkey = fs(cs, "target_key").unwrap_or("");
-                let tkey2 = per_module
-                    .get(dll)
-                    .and_then(|m| m.get(tkey))
-                    .cloned()
-                    .unwrap_or_else(|| tkey.to_string());
-                cs2.set("target_key", Json::str(&tkey2));
-                cs2
-            })
-            .collect();
-        b.set("callsites", Json::Arr(callsites));
-        out.push(b);
+        if let Some(callsites) = a.get_mut("callsites") {
+            for cs in callsites.arr_mut() {
+                let dll = fs(cs, "target_dll").unwrap_or("").to_string();
+                let tkey = fs(cs, "target_key").unwrap_or("").to_string();
+                if let Some(tkey2) = per_module.get(&dll).and_then(|m| m.get(&tkey)) {
+                    let tkey2 = tkey2.clone();
+                    cs.set("target_key", Json::str(&tkey2));
+                }
+            }
+        }
     }
-    (out, renamed)
+    (analyses, renamed)
+}
+
+pub fn apply_forwarder_rename(
+    analyses: &[Json],
+    rename_map: &BTreeMap<(String, i64), String>,
+) -> (Vec<Json>, BTreeSet<(String, String)>) {
+    apply_forwarder_rename_owned(analyses.to_vec(), rename_map)
 }
 
 pub fn apply_single_site_strong_promotion(results: &mut Json) -> Vec<Json> {
@@ -2177,8 +2198,8 @@ pub fn apply_single_site_strong_promotion(results: &mut Json) -> Vec<Json> {
 
 pub fn parse_forwarder(
     fwd: &str,
-    by_dll_key: &HashMap<(String, String), Json>,
-    by_dll_ord: &HashMap<(String, i64), Json>,
+    by_dll_key: &HashMap<(String, String), &Json>,
+    by_dll_ord: &HashMap<(String, i64), &Json>,
 ) -> Option<(String, String)> {
     let low = fwd.to_lowercase();
     let (dll, rest) = if let Some(idx) = low.find(".dll.") {
@@ -2203,9 +2224,9 @@ pub fn parse_forwarder(
     Some((dll, fs(e, "key")?.to_string()))
 }
 
-fn single_site_strong_for(sites: &[Json], pt_k: i64, own_argc: i64) -> bool {
+fn single_site_strong_for(sites: &[SiteRef], pt_k: i64, own_argc: i64) -> bool {
     let arg_sites: Vec<&Json> =
-        sites.iter().filter(|s| fi(s, "argc").is_some()).collect();
+        sites.iter().map(|s| s.site).filter(|s| fi(s, "argc").is_some()).collect();
     if arg_sites.len() != 1 {
         return false;
     }
@@ -2497,18 +2518,18 @@ pub fn infer_one(
     key: &str,
     _exp: &Json,
     own: &Json,
-    sites: &[Json],
+    sites: &[SiteRef],
     pdb: Option<&str>,
 ) -> Json {
     let mut evidence: Vec<String> = Vec::new();
     if pdb.map(|s| !s.is_empty()).unwrap_or(false) {
         evidence.push("debug:pdb-path".to_string());
     }
-    let cs_argcs: Vec<i64> = sites.iter().filter_map(|s| fi(s, "argc")).collect();
+    let cs_argcs: Vec<i64> = sites.iter().filter_map(|s| fi(s.site, "argc")).collect();
     let cs_argcs_split: Vec<i64> = sites
         .iter()
-        .filter(|s| fs(s, "_caller_origin").unwrap_or("toc") == "toc")
-        .filter_map(|s| fi(s, "argc"))
+        .filter(|s| s.caller_origin == "toc")
+        .filter_map(|s| fi(s.site, "argc"))
         .collect();
     let n_sites = sites.len() as i64;
     let n_arg_sites = cs_argcs.len() as i64;
@@ -2644,20 +2665,20 @@ pub fn infer_one(
         if k_max == argc.unwrap() + 1 {
             let sup = votes.get(k_max);
             let p = k_max - 1;
-            let k_sites: Vec<&Json> =
-                sites.iter().filter(|s| fi(s, "argc") == Some(k_max)).collect();
+            let k_sites: Vec<SiteRef> =
+                sites.iter().copied().filter(|s| fi(s.site, "argc") == Some(k_max)).collect();
             let delib = k_sites
                 .iter()
                 .filter(|s| {
-                    site_pos_map(s, "arg_strong", p).map(|v| v.truthy()).unwrap_or(false)
-                        || site_pos_map(s, "arg_consts", p)
+                    site_pos_map(s.site, "arg_strong", p).map(|v| v.truthy()).unwrap_or(false)
+                        || site_pos_map(s.site, "arg_consts", p)
                             .map(|v| v.truthy())
                             .unwrap_or(false)
                 })
                 .count() as i64;
             let callers: BTreeSet<&str> = k_sites
                 .iter()
-                .filter_map(|s| fs(s, "_caller_module"))
+                .map(|s| s.caller_module)
                 .filter(|s| !s.is_empty())
                 .collect();
             let body_ok = if k_max <= 4 {
@@ -2668,7 +2689,7 @@ pub fn infer_one(
                     let strong = k_sites
                         .iter()
                         .filter(|s| {
-                            site_pos_map(s, "arg_strong", p)
+                            site_pos_map(s.site, "arg_strong", p)
                                 .map(|v| v.truthy())
                                 .unwrap_or(false)
                         })
@@ -2718,10 +2739,10 @@ pub fn infer_one(
         && argc.map(|a| a != 0 && a <= 4).unwrap_or(false)
     {
         for s in sites {
-            if fi(s, "argc").is_none() {
+            if fi(s.site, "argc").is_none() {
                 continue;
             }
-            if let Some(strong) = s.get("arg_strong") {
+            if let Some(strong) = s.site.get("arg_strong") {
                 for (pos, kinds) in strong.fields() {
                     if kinds.truthy() {
                         if let Ok(pos) = pos.parse::<i64>() {
@@ -2808,40 +2829,41 @@ pub fn infer_one(
     if single_site_strong {
         evidence.push("callsites:1-strong".to_string());
     }
-    let n_strings: i64 = sites.iter().map(|s| fi(s, "strings").unwrap_or(0)).sum();
+    let n_strings: i64 = sites.iter().map(|s| fi(s.site, "strings").unwrap_or(0)).sum();
     if n_strings != 0 {
         evidence.push(format!("strings:{n_strings}"));
     }
-    if sites.iter().any(|s| fb(s, "retval_checked_null")) {
+    if sites.iter().any(|s| fb(s.site, "retval_checked_null")) {
         evidence.push("retval:checked-null".to_string());
     }
-    if sites.iter().any(|s| fb(s, "retval_used_ptr")) {
+    if sites.iter().any(|s| fb(s.site, "retval_used_ptr")) {
         evidence.push("retval:used-ptr".to_string());
     }
-    if sites.iter().any(|s| fb(s, "retval_stored")) {
+    if sites.iter().any(|s| fb(s.site, "retval_stored")) {
         evidence.push("retval:stored".to_string());
     }
-    if sites.iter().any(|s| fb(s, "retval_returned")) {
+    if sites.iter().any(|s| fb(s.site, "retval_returned")) {
         evidence.push("retval:returned".to_string());
     }
     // Per-position types.
     let mut arg_types: BTreeMap<i64, String> = BTreeMap::new();
-    let agreeing: Vec<&Json> = sites
+    let agreeing: Vec<SiteRef> = sites
         .iter()
+        .copied()
         .filter(|s| {
             argc.is_some()
-                && fi(s, "argc").is_some()
-                && callsite_register_agrees(fi(s, "argc"), argc)
+                && fi(s.site, "argc").is_some()
+                && callsite_register_agrees(fi(s.site, "argc"), argc)
         })
         .collect();
-    let n_nand_agree = agreeing.iter().filter(|s| fb(s, "_caller_nand")).count();
+    let n_nand_agree = agreeing.iter().filter(|s| s.caller_nand).count();
     if n_nand_agree > 0 {
         evidence.push(format!("nand:callsites:{n_nand_agree}-agree"));
     }
     let agreeing_votes = |pos: i64| -> BTreeMap<String, i64> {
         let mut votes: BTreeMap<String, i64> = BTreeMap::new();
         for s in &agreeing {
-            if let Some(m) = site_pos_map(s, "arg_types", pos) {
+            if let Some(m) = site_pos_map(s.site, "arg_types", pos) {
                 for (t, c) in m.fields() {
                     *votes.entry(t.clone()).or_insert(0) += c.as_i64().unwrap_or(0);
                 }
@@ -2852,7 +2874,7 @@ pub fn infer_one(
     let agreeing_strong = |pos: i64| -> BTreeSet<String> {
         let mut out = BTreeSet::new();
         for s in &agreeing {
-            if let Some(v) = site_pos_map(s, "arg_strong", pos) {
+            if let Some(v) = site_pos_map(s.site, "arg_strong", pos) {
                 match v {
                     Json::Arr(items) => {
                         for it in items {
@@ -2873,7 +2895,7 @@ pub fn infer_one(
     let agreeing_consts = |pos: i64| -> BTreeMap<String, i64> {
         let mut consts: BTreeMap<String, i64> = BTreeMap::new();
         for s in &agreeing {
-            if let Some(m) = site_pos_map(s, "arg_consts", pos) {
+            if let Some(m) = site_pos_map(s.site, "arg_consts", pos) {
                 for (t, c) in m.fields() {
                     *consts.entry(t.clone()).or_insert(0) += c.as_i64().unwrap_or(0);
                 }
@@ -2889,10 +2911,10 @@ pub fn infer_one(
         for pos in 0..argc_v {
             let mut votes: BTreeMap<String, i64> = BTreeMap::new();
             for s in sites {
-                if fs(s, "_caller_origin").unwrap_or("toc") != "toc" {
+                if s.caller_origin != "toc" {
                     continue;
                 }
-                if let Some(m) = site_pos_map(s, "arg_types", pos) {
+                if let Some(m) = site_pos_map(s.site, "arg_types", pos) {
                     for (t, c) in m.fields() {
                         *votes.entry(t.clone()).or_insert(0) +=
                             c.as_i64().unwrap_or(0);
@@ -2901,7 +2923,7 @@ pub fn infer_one(
             }
             if votes.is_empty() {
                 for s in sites {
-                    if let Some(m) = site_pos_map(s, "arg_types", pos) {
+                    if let Some(m) = site_pos_map(s.site, "arg_types", pos) {
                         for (t, c) in m.fields() {
                             *votes.entry(t.clone()).or_insert(0) +=
                                 c.as_i64().unwrap_or(0);
@@ -3199,22 +3221,43 @@ pub fn infer_signatures_with_stats(
     } else {
         (analyses_in.to_vec(), BTreeSet::new())
     };
-    let mut by_dll_key: HashMap<(String, String), Json> = HashMap::new();
-    let mut by_dll_ord: HashMap<(String, i64), Json> = HashMap::new();
-    for a in &analyses {
+    infer_signatures_renamed(&analyses, &renamed, resolutions, ce_version)
+}
+
+/// As `infer_signatures_with_stats`, for analyses the caller has
+/// already run through `apply_forwarder_rename_owned` (with its
+/// renamed set).  Avoids a second full analyses copy at peak RSS.
+pub fn infer_signatures_with_stats_prerenamed(
+    analyses: &[Json],
+    renamed: &BTreeSet<(String, String)>,
+    resolutions: &BTreeMap<(String, String), Json>,
+    ce_version: Option<(i64, i64)>,
+) -> (Json, Json) {
+    infer_signatures_renamed(analyses, renamed, resolutions, ce_version)
+}
+
+fn infer_signatures_renamed(
+    analyses: &[Json],
+    renamed: &BTreeSet<(String, String)>,
+    resolutions: &BTreeMap<(String, String), Json>,
+    ce_version: Option<(i64, i64)>,
+) -> (Json, Json) {
+    let mut by_dll_key: HashMap<(String, String), &Json> = HashMap::new();
+    let mut by_dll_ord: HashMap<(String, i64), &Json> = HashMap::new();
+    for a in analyses {
         let mod_name = fs(a, "module").unwrap_or("").to_string();
         for e in farr(a, "exports") {
             by_dll_key.insert(
                 (mod_name.clone(), fs(e, "key").unwrap_or("").to_string()),
-                e.clone(),
+                e,
             );
             if let Some(ord) = fi(e, "ordinal") {
-                by_dll_ord.insert((mod_name.clone(), ord), e.clone());
+                by_dll_ord.insert((mod_name.clone(), ord), e);
             }
         }
     }
-    let mut sites_by_target: HashMap<(String, String), Vec<Json>> = HashMap::new();
-    for a in &analyses {
+    let mut sites_by_target: HashMap<(String, String), Vec<SiteRef>> = HashMap::new();
+    for a in analyses {
         for cs in farr(a, "callsites") {
             let dll = fs(cs, "target_dll").unwrap_or("").to_string();
             let key = fs(cs, "target_key").unwrap_or("").to_string();
@@ -3222,36 +3265,32 @@ pub fn infer_signatures_with_stats(
                 continue;
             }
             let key = resolve_ordinal_key(&dll, &key, &by_dll_ord);
-            let mut site = cs.clone();
-            site.set(
-                "_caller_origin",
-                Json::str(caller_origin(fs(a, "module").unwrap_or(""))),
-            );
-            site.set("_caller_module", Json::str(fs(a, "module").unwrap_or("")));
-            site.set(
-                "_caller_nand",
-                Json::Bool(is_nand_caller(fs(a, "module").unwrap_or(""))),
-            );
-            sites_by_target.entry((dll, key)).or_default().push(site);
+            let caller_module = fs(a, "module").unwrap_or("");
+            sites_by_target.entry((dll, key)).or_default().push(SiteRef {
+                site: cs,
+                caller_origin: caller_origin(caller_module),
+                caller_module,
+                caller_nand: is_nand_caller(caller_module),
+            });
         }
     }
     let mut results_fields: Vec<(String, Json)> = Vec::new();
-    for a in &analyses {
+    for a in analyses {
         let mod_name = fs(a, "module").unwrap_or("").to_string();
         let pdb = fs(a, "pdb").map(|s| s.to_string());
         let mut mod_out: Vec<(String, Json)> = Vec::new();
         for e in farr(a, "exports") {
             let key = fs(e, "key").unwrap_or("").to_string();
+            let empty_own = Json::Obj(Vec::new());
             let own = a
                 .get("owncode")
                 .and_then(|oc| oc.get(&key))
-                .cloned()
-                .unwrap_or(Json::Obj(Vec::new()));
-            let sites = sites_by_target
+                .unwrap_or(&empty_own);
+            let sites: &[SiteRef] = sites_by_target
                 .get(&(mod_name.clone(), key.clone()))
-                .cloned()
-                .unwrap_or_default();
-            let mut entry = infer_one(&mod_name, &key, e, &own, &sites, pdb.as_deref());
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+            let mut entry = infer_one(&mod_name, &key, e, own, sites, pdb.as_deref());
             if renamed.contains(&(mod_name.clone(), key.clone())) {
                 let mut ev = evidence_of(&entry);
                 ev.push("name-from-fwd".to_string());
@@ -3272,7 +3311,7 @@ pub fn infer_signatures_with_stats(
     apply_twin_anchored_wrapper_rule(&mut results, &analyses);
     apply_mode_correct_twin_propagation(&mut results, &analyses);
     // Forwarder pass.
-    for a in &analyses {
+    for a in analyses {
         let mod_name = fs(a, "module").unwrap_or("").to_string();
         for e in farr(a, "exports") {
             let fwd = match fs(e, "forwarder") {
@@ -3326,7 +3365,7 @@ pub fn infer_signatures_with_stats(
     }
     apply_twin_transfer_rule(&mut results, None, None, None);
     let (_joint_changes, joint_stats) =
-        crate::joint::apply_joint_fixpoint_pass(&analyses, &mut results);
+        crate::joint::apply_joint_fixpoint_pass_prerenamed(analyses, &mut results);
     apply_single_site_strong_promotion(&mut results);
     apply_dyninv_static_rule(&mut results, &analyses);
     apply_alias_prefix_rule(&mut results, &analyses);

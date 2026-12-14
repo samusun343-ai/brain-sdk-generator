@@ -985,12 +985,177 @@ fn ghidra_batch(
 }
 
 /// `derive_ghidra_argc(modules, cache_dir, progress, mode)`.
+/// Distinct `param_N` tokens in a decompiled body: the targeted
+/// `argc_used` definition, shared by the Java script and the
+/// in-process Rust decompiler.
+#[cfg(feature = "ghidra-rust")]
+fn param_used(body: &str) -> i64 {
+    let mut seen: BTreeSet<i64> = BTreeSet::new();
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while i + 6 < bytes.len() {
+        if &bytes[i..i + 6] == b"param_" {
+            let mut j = i + 6;
+            let mut n: i64 = 0;
+            let mut any = false;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                n = n * 10 + (bytes[j] - b'0') as i64;
+                any = true;
+                j += 1;
+            }
+            if any
+                && (j >= bytes.len()
+                    || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_'))
+            {
+                seen.insert(n);
+            }
+            i = j.max(i + 6);
+        } else {
+            i += 1;
+        }
+    }
+    seen.len() as i64
+}
+
+/// Targeted derivation with the pure-Rust ghidra-decompiler
+/// crate (feature `ghidra-rust`, Apache-2.0; see NOTICE), in
+/// process instead of the Java analyzeHeadless subprocess.
+/// Entries match the Java targeted shape (`argc_sig` 0,
+/// `sig_source` DEFAULT); `body_size` is the .pdata function
+/// extent, as the crate API does not expose Ghidra's body
+/// address count.  Cache namespace `ghidra-rust` keeps these
+/// entries distinct from Java-derived ones.  Full mode
+/// (auto-analysis signatures) is not reproducible this way;
+/// the own-engine signature gate covers its absence.
+#[cfg(feature = "ghidra-rust")]
+fn derive_ghidra_argc_rust(
+    modules: &[(String, Vec<u8>)],
+    cache_dir: Option<&Path>,
+    progress: &mut dyn FnMut(&str),
+) -> (Json, Json) {
+    let t0 = Instant::now();
+    let mut summary = obj(vec![
+        ("applied", Json::Bool(false)),
+        ("source", Json::str("internal-execution")),
+        ("engine", Json::str("ghidra-decompiler-rust")),
+        ("mode", Json::str("targeted")),
+        ("modules", Json::int(0)),
+        ("cached", Json::int(0)),
+        ("failed", Json::Arr(vec![])),
+        ("seconds", float_json(0.0)),
+    ]);
+    let mut argc_fields: Vec<(String, Json)> = Vec::new();
+    for module in modules {
+        let cpath = cache_path(cache_dir, "ghidra-rust", &module.1);
+        if let Some(cached) = cache_read(&cpath) {
+            let entries = cached.get("entries").cloned().unwrap_or(obj(vec![]));
+            argc_fields.push((module.0.to_lowercase(), entries));
+            summary_bump(&mut summary, "cached");
+            continue;
+        }
+        let entries = (|| -> Option<Json> {
+            let pe = parse_pe(&module.1).ok()?;
+            let pd = parse_pdata(&pe, &module.1);
+            let mut program = ghidra_decompiler::program::Program::from_image(
+                &module.0,
+                module.1.clone(),
+                Some("ARM:LE:32:v5t:default"),
+            )
+            .ok()?;
+            let mut fields: Vec<(String, Json)> = Vec::new();
+            for e in &pe.exports {
+                if e.forwarder.is_some() {
+                    continue;
+                }
+                let key = export_key(e);
+                let rva = e.rva & !1;
+                let va = pe.image_base.wrapping_add(rva) as u64;
+                let (end, _thumb) = pd.scan_bounds(rva, 0);
+                let body_size: i64 = if end > rva { (end - rva) as i64 } else { 0 };
+                let mangled =
+                    e.name.as_deref().map(|n| n.starts_with('?')).unwrap_or(false);
+                let entry = match program.decompile(va) {
+                    Ok(text) => {
+                        let body = match text.find('{') {
+                            Some(i) => &text[i..],
+                            None => &text[..],
+                        };
+                        obj(vec![
+                            ("argc_used", Json::int(param_used(body))),
+                            ("argc_sig", Json::int(0)),
+                            ("decompile_ok", Json::Bool(true)),
+                            ("body_size", Json::int(body_size)),
+                            ("mangled", Json::Bool(mangled)),
+                            ("created", Json::Bool(true)),
+                            ("sig_source", Json::str("DEFAULT")),
+                            ("ghidra_mode", Json::str("targeted")),
+                        ])
+                    }
+                    Err(_) => obj(vec![
+                        ("argc_used", Json::Null),
+                        ("argc_sig", Json::int(0)),
+                        ("decompile_ok", Json::Bool(false)),
+                        ("body_size", Json::int(body_size)),
+                        ("mangled", Json::Bool(mangled)),
+                        ("created", Json::Bool(true)),
+                        ("sig_source", Json::str("DEFAULT")),
+                        ("ghidra_mode", Json::str("targeted")),
+                    ]),
+                };
+                fields.push((key, entry));
+            }
+            Some(Json::Obj(fields))
+        })();
+        match entries {
+            Some(entries) => {
+                cache_write(
+                    &cpath,
+                    &obj(vec![
+                        ("module", Json::str(&module.0.to_lowercase())),
+                        ("entries", entries.clone()),
+                    ]),
+                );
+                progress(&format!(
+                    "ghidra-rust-internal: {} {} exports",
+                    module.0,
+                    entries.fields().len()
+                ));
+                argc_fields.push((module.0.to_lowercase(), entries));
+            }
+            None => summary_push(
+                &mut summary,
+                "failed",
+                obj(vec![
+                    ("module", Json::str(&module.0.to_lowercase())),
+                    ("error", Json::str("rust decompiler failed")),
+                ]),
+            ),
+        }
+    }
+    let exports: i64 = argc_fields
+        .iter()
+        .map(|(_, v)| v.fields().len() as i64)
+        .sum();
+    summary.set("applied", Json::Bool(true));
+    summary.set("modules", Json::int(argc_fields.len() as i64));
+    summary.set("exports", Json::int(exports));
+    summary.set(
+        "seconds",
+        float_json((t0.elapsed().as_secs_f64() * 10.0).round() / 10.0),
+    );
+    (Json::Obj(argc_fields), summary)
+}
+
 pub fn derive_ghidra_argc(
     modules: &[(String, Vec<u8>)],
     cache_dir: Option<&Path>,
     mode: &str,
     progress: &mut dyn FnMut(&str),
 ) -> (Json, Json) {
+    #[cfg(feature = "ghidra-rust")]
+    if mode == "targeted" {
+        return derive_ghidra_argc_rust(modules, cache_dir, progress);
+    }
     let binary = find_ghidra();
     let mut summary = obj(vec![
         ("applied", Json::Bool(false)),

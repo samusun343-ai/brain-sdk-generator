@@ -2565,6 +2565,25 @@ pub(crate) fn stats_for(mechanism: &str, changes: &[Json], held: &[Json]) -> Jso
     ])
 }
 
+
+/// Own-engine zero-signature witness (WINCE_OWN_SIG_GATE):
+/// targeted decompiler used no argument in a real-sized body.
+/// Substitutes for the full-mode void-sig tag where a rule
+/// already carries its own body/pseudo witnesses.
+fn own_zero_witness(inputs: &FwInputs, mlow: &str, key: &str) -> bool {
+    if !crate::layers_agree::own_sig_gate_enabled() {
+        return false;
+    }
+    match ghidra_row(inputs, mlow, key) {
+        Some(g) => {
+            g.get("argc_used").and_then(|v| v.as_i64()) == Some(0)
+                && g.get("decompile_ok").map(|v| json_truthy(v)).unwrap_or(false)
+                && g.get("body_size").and_then(|v| v.as_i64()).unwrap_or(0) >= 16
+        }
+        None => false,
+    }
+}
+
 pub fn apply_placeholder_body_witness_noargc(
     results: &mut Results,
     inputs: &FwInputs,
@@ -2602,9 +2621,10 @@ pub fn apply_placeholder_body_witness_noargc(
             if !matches!(confidence.as_deref(), Some("low") | Some("none"))
                 || export_kind.as_deref() == Some("data")
                 || proto.as_deref() != Some(&format!("void *{key}(void);"))
-                || !evidence
+                || (!evidence
                     .iter()
                     .any(|t| t == "layers:ghidra-analyzer:void-sig")
+                    && !own_zero_witness(inputs, &mlow, &key))
                 || tag_n(&evidence, "callsites:", "-agree") != 0
                 || blocked(&evidence, None)
                 || stream_entry_verb(&key).is_some()
@@ -2628,6 +2648,19 @@ pub fn apply_placeholder_body_witness_noargc(
                 Some(o) if obs_str(o, "verdict").as_deref() == Some("observed") => *o,
                 _ => continue,
             };
+            // Own-zero substitute only: zero consumption on a
+            // trivial early-exit path that never reaches a call
+            // is weak evidence (the body may simply not have
+            // touched its arguments yet).  Require the executed
+            // body to have reached at least one stubbed call,
+            // as the ANALYSIS-signature cases all do.
+            if !evidence
+                .iter()
+                .any(|t| t == "layers:ghidra-analyzer:void-sig")
+                && obs.get("stubbed").and_then(|v| v.as_i64()).unwrap_or(0) < 1
+            {
+                continue;
+            }
             if !obs_ints(obs, "rbw_a").is_empty() || !obs_ints(obs, "stack_a").is_empty() {
                 continue;
             }
@@ -4306,6 +4339,7 @@ pub fn apply_setup_tailcall_target_witness(
                     .evidence
                     .iter()
                     .any(|t| t == "layers:ghidra-analyzer:void-sig")
+                && !own_zero_witness(inputs, &module.to_lowercase(), &key)
             {
                 reason = Some("no-empty-consumption-witness");
             } else if agree_n(&s.evidence) != 0 {
@@ -4605,7 +4639,13 @@ fn ghidra_zero_rule(
             if !low_none(&s) || !is_placeholder_proto(s.proto.as_deref(), &key) {
                 continue;
             }
+            // Own-signature gate: the void-sig tag (full-mode
+            // ANALYSIS/IMPORTED zero signature) is replaced by
+            // targeted argc_used == 0 plus an empty owncode
+            // read-before-write set, checked below.
+            let own_gate = cycle && crate::layers_agree::own_sig_gate_enabled();
             if cycle
+                && !own_gate
                 && !s
                     .evidence
                     .iter()
@@ -4650,8 +4690,17 @@ fn ghidra_zero_rule(
             let Some(g) = ghidra_row(inputs, &mlow, &key) else {
                 continue;
             };
+            if own_gate && own.map(|o| !o.rbw_regs.is_empty()).unwrap_or(true) {
+                continue;
+            }
             if !matches!(g, Json::Obj(_))
-                || g.get("sig_source").and_then(|v| v.as_str()) != Some(sig_source)
+                || (!own_gate
+                    && g.get("sig_source").and_then(|v| v.as_str()) != Some(sig_source))
+                || (own_gate
+                    && !matches!(
+                        g.get("sig_source").and_then(|v| v.as_str()),
+                        Some("DEFAULT") | Some("ANALYSIS")
+                    ))
                 || g.get("argc_used").and_then(|v| v.as_i64()) != Some(0)
                 || !g.get("decompile_ok").map(|v| json_truthy(v)).unwrap_or(false)
                 || g.get("body_size").and_then(|v| v.as_i64()).unwrap_or(0) < 16
@@ -4993,12 +5042,22 @@ pub fn apply_jump_entry_alias(
             {
                 reason = Some("executed-prefix-disagrees");
             } else if !matches!(g, Some(Json::Obj(_)))
-                || g.unwrap().get("argc_used").and_then(|v| v.as_i64())
-                    != Some(k)
                 || !matches!(
                     g.unwrap().get("sig_source").and_then(|v| v.as_str()),
                     Some("DEFAULT") | Some("ANALYSIS")
                 )
+                || match g.unwrap().get("argc_used").and_then(|v| v.as_i64()) {
+                    // Own-signature gate: the targeted decompiler
+                    // cannot see arguments passed through to the
+                    // branch target, so its used count is a lower
+                    // bound here; the exact-prefix witnesses are
+                    // target rbw + pseudo execution (checked
+                    // above).  Veto only if it sees an argument
+                    // at or beyond k.
+                    Some(u) if crate::layers_agree::own_sig_gate_enabled() => u > k,
+                    Some(u) => u != k,
+                    None => true,
+                }
             {
                 reason = Some("ghidra-used-disagrees");
             } else if agree_n(&s.evidence) != 0 || noargc_n(&s.evidence) != 0 {
