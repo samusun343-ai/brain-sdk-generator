@@ -8,15 +8,22 @@
 //! later stages; the final form is a single binary with no Python
 //! dependency.
 
+pub mod analyze_module;
+pub mod infer;
+pub mod joint;
 pub mod arm;
 pub mod b000ff;
+pub mod callsites;
 pub mod json;
 pub mod model;
+pub mod module_scan;
 pub mod romimage;
 pub mod round30;
 pub mod dispatch;
 pub mod final_witness;
 pub mod dynreg;
+pub mod extras;
+pub mod fat;
 pub mod opstr;
 pub mod owncode;
 pub mod scan;

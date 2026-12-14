@@ -270,6 +270,11 @@ fn main() {
             args.get(6).expect("rules csv"),
             args.get(7).map(|s| s.as_str()).unwrap_or("fresh"),
         ),
+        Some("modscan") => modscan(args.get(2).expect("emmc")),
+        Some("analyze") => analyze(args.get(2).expect("emmc")),
+        Some("analyze-all") => analyze_all(args.get(2).expect("emmc")),
+        Some("infer-sig") => infer_sig(args.get(2).expect("emmc")),
+        Some("callsites") => callsites(args.get(2).expect("emmc")),
         Some("stub") => stub(
             args.get(2).expect("emmc"),
             args.get(3).expect("inference.json"),
@@ -641,7 +646,7 @@ fn owncode_json(oc: &wince_core::scan::OwnCode) -> String {
             .collect::<Vec<_>>()
             .join(",")
     );
-    format!(
+    let base = format!(
         concat!(
             "{{\"argc_reg\":{},\"argc_stack\":{},\"argc\":{},\"is_thunk\":{},",
             "\"thunk_kind\":{},\"returns_value\":{},\"returns_boolish\":{},",
@@ -650,12 +655,12 @@ fn owncode_json(oc: &wince_core::scan::OwnCode) -> String {
             "\"body_hash2\":{},\"body_n_insns2\":{},\"dispatch_code\":{},",
             "\"arg_deref\":{},\"stack_ptr\":{},\"stack_sources\":{},",
             "\"rbw_regs\":{},\"is_tailcall_alias\":{},\"alias_target_va\":{},",
-            "\"alias_target_rva\":null,\"alias_target_key\":null,",
-            "\"alias_argc\":null,\"alias_argc_reg\":null,\"alias_argc_stack\":null,",
-            "\"alias_target_rbw\":null,\"alias_returns_value\":null,",
-            "\"alias_returns_boolish\":null,\"alias_returns_ptr\":null,",
-            "\"alias_saw_return\":null,\"alias_arg_deref\":null,",
-            "\"alias_stack_ptr\":null,\"is_stub\":{},\"wrapper_shape\":{},",
+            "\"alias_target_rva\":{},\"alias_target_key\":{},",
+            "\"alias_argc\":{},\"alias_argc_reg\":{},\"alias_argc_stack\":{},",
+            "\"alias_target_rbw\":{},\"alias_returns_value\":{},",
+            "\"alias_returns_boolish\":{},\"alias_returns_ptr\":{},",
+            "\"alias_saw_return\":{},\"alias_arg_deref\":{},",
+            "\"alias_stack_ptr\":{},\"is_stub\":{},\"wrapper_shape\":{},",
             "\"sealed_zero\":{},\"live_at_call\":{},\"indirect_call_live\":{},",
             "\"indirect_call_targets\":{},\"indirect_call_target_origins\":{},",
             "\"jumpthrough_call_live\":{},\"call_live\":{},",
@@ -667,11 +672,11 @@ fn owncode_json(oc: &wince_core::scan::OwnCode) -> String {
             "\"call_targets\":{},\"unresolved_calls\":{},",
             "\"sealed_via_callee\":{},\"marshal_shape\":{},",
             "\"spill_addrtake_slots\":{},\"saw_tailcall\":{},",
-            "\"passthrough_argc\":{},\"passthrough_target_rva\":null,",
-            "\"passthrough_forwarded\":null,\"passthrough_consumed\":null,",
-            "\"passthrough_calls\":null,\"internal_callee\":{},",
-            "\"setup_tailcall\":{},\"returns_field\":null,\"jumpthrough_targets\":{},",
-            "\"returns_count_field\":null}}"
+            "\"passthrough_argc\":{},\"passthrough_target_rva\":{},",
+            "\"passthrough_forwarded\":{},\"passthrough_consumed\":{},",
+            "\"passthrough_calls\":{},\"internal_callee\":{},",
+            "\"setup_tailcall\":{},\"returns_field\":{},\"jumpthrough_targets\":{},",
+            "\"returns_count_field\":{},\"__extra__\":0}}"
         ),
         jopt_i64(oc.argc_reg),
         oc.argc_stack,
@@ -695,6 +700,18 @@ fn owncode_json(oc: &wince_core::scan::OwnCode) -> String {
         jarr_u8(&oc.rbw_regs),
         oc.is_tailcall_alias,
         jopt_i64(oc.alias_target_va),
+        jopt_i64(oc.alias_target_rva),
+        jopt_str(&oc.alias_target_key),
+        jopt_i64(oc.alias_argc),
+        jopt_i64(oc.alias_argc_reg),
+        jopt_i64(oc.alias_argc_stack),
+        oc.alias_target_rbw.as_ref().map(|v| jarr_u8(v)).unwrap_or_else(|| "null".into()),
+        oc.alias_returns_value.map(|b| b.to_string()).unwrap_or_else(|| "null".into()),
+        oc.alias_returns_boolish.map(|b| b.to_string()).unwrap_or_else(|| "null".into()),
+        oc.alias_returns_ptr.map(|b| b.to_string()).unwrap_or_else(|| "null".into()),
+        oc.alias_saw_return.map(|b| b.to_string()).unwrap_or_else(|| "null".into()),
+        oc.alias_arg_deref.as_ref().map(|v| jarr_u8(v)).unwrap_or_else(|| "null".into()),
+        oc.alias_stack_ptr.as_ref().map(|v| jarr_i64(v)).unwrap_or_else(|| "null".into()),
         oc.is_stub,
         esc(&oc.wrapper_shape),
         oc.sealed_zero,
@@ -721,10 +738,23 @@ fn owncode_json(oc: &wince_core::scan::OwnCode) -> String {
         jarr_u8(&oc.spill_addrtake_slots),
         oc.saw_tailcall,
         jopt_i64(oc.passthrough_argc),
+        jopt_i64(oc.passthrough_target_rva),
+        oc.passthrough_forwarded.as_ref().map(|v| jarr_u8(v)).unwrap_or_else(|| "null".into()),
+        oc.passthrough_consumed.as_ref().map(|v| jarr_u8(v)).unwrap_or_else(|| "null".into()),
+        oc.passthrough_calls.as_ref().map(|cs| format!("[{}]", cs.iter().map(|(r, lv)| format!("[{},{}]", r, jarr_u8(lv))).collect::<Vec<_>>().join(","))).unwrap_or_else(|| "null".into()),
         oc.internal_callee.as_ref().map(|v| v.to_compact()).unwrap_or_else(|| "null".into()),
         oc.setup_tailcall.as_ref().map(|v| v.to_compact()).unwrap_or_else(|| "null".into()),
+        oc.returns_field.map(|(a, b)| format!("[{a},{b}]")).unwrap_or_else(|| "null".into()),
         format!("[{}]", oc.jumpthrough_targets.iter().map(|(va,m,k)| format!("[{},{},{}]", va, esc(m), esc(k))).collect::<Vec<_>>().join(",")),
-    )
+        oc.returns_count_field.map(|(a, b)| format!("[{a},{b}]")).unwrap_or_else(|| "null".into()),
+    );
+    let mut extra = String::new();
+    if let Some(v) = oc.passthrough_direct { extra += &format!(",\"passthrough_direct\":{v}"); }
+    if let Some(v) = oc.passthrough_single_caller { extra += &format!(",\"passthrough_single_caller\":{v}"); }
+    if let Some(v) = oc.passthrough_gapped_direct { extra += &format!(",\"passthrough_gapped_direct\":{v}"); }
+    if let Some(v) = oc.passthrough_shared_unanimous { extra += &format!(",\"passthrough_shared_unanimous\":{v}"); }
+    if let Some(v) = oc.passthrough_shared_k { extra += &format!(",\"passthrough_shared_k\":{v}"); }
+    base.replace(",\"__extra__\":0", &extra)
 }
 
 fn own(dir: &str) {
@@ -1265,4 +1295,289 @@ fn fw(emmc: &str, inference: &str, detail_path: &str, owncode_out: &str, rules_c
     }
     eprintln!("fw total {:.1}ms", t0.elapsed().as_secs_f64()*1000.0);
     println!("{{{}}}", out.join(","));
+}
+
+
+fn callsites(emmc: &str) {
+    let t0 = std::time::Instant::now();
+    let rom = wince_core::romimage::parse_emmc(emmc, None).expect("parse_emmc");
+    let mut mods: Vec<(String, Vec<u8>, wince_core::pe::PEFile)> = Vec::new();
+    for m in rom.modules {
+        if let Ok(pe) = parse_pe(&m.pe) {
+            mods.push((m.name, m.pe, pe));
+        }
+    }
+    let gmap = wince_core::callsites::global_va_map(
+        &mods.iter().map(|(n, _, pe)| (n.clone(), pe.clone())).collect::<Vec<_>>(),
+    );
+    let mut total = 0usize;
+    let mut out: Vec<String> = Vec::new();
+    for (name, data, pe) in &mods {
+        let (exports_by_rva, func_starts, iat) =
+            wince_core::callsites::module_inputs(pe, data);
+        let sites = wince_core::callsites::scan_callsites(
+            pe, data, &name.to_lowercase(), &exports_by_rva, &iat, &func_starts, &gmap,
+        );
+        total += sites.len();
+        let counts = |m: &std::collections::BTreeMap<i64, std::collections::BTreeMap<String, i64>>| {
+            let parts: Vec<String> = m.iter().map(|(k, v)| {
+                let inner: Vec<String> = v.iter().map(|(h, n)| format!("{}:{}", esc(h), n)).collect();
+                format!("{}:{{{}}}", esc(&k.to_string()), inner.join(","))
+            }).collect();
+            format!("{{{}}}", parts.join(","))
+        };
+        let rows: Vec<String> = sites.iter().map(|cs| {
+            let strong: Vec<String> = cs.arg_strong.iter().map(|(k, v)| {
+                let inner: Vec<String> = v.iter().map(|h| esc(h)).collect();
+                format!("{}:[{}]", esc(&k.to_string()), inner.join(","))
+            }).collect();
+            format!(
+                "{{\"target_dll\":{},\"target_key\":{},\"argc\":{},\"arg_types\":{},\"arg_strong\":{{{}}},\"arg_consts\":{},\"retval_checked_null\":{},\"retval_used_ptr\":{},\"retval_stored\":{},\"retval_returned\":{},\"retval_ignored\":{},\"strings\":{}}}",
+                esc(&cs.target_dll), esc(&cs.target_key),
+                cs.argc.map(|a| a.to_string()).unwrap_or("null".into()),
+                counts(&cs.arg_types), strong.join(","), counts(&cs.arg_consts),
+                cs.retval_checked_null, cs.retval_used_ptr, cs.retval_stored,
+                cs.retval_returned, cs.retval_ignored, cs.strings,
+            )
+        }).collect();
+        out.push(format!("{}:[{}]", esc(&name.to_lowercase()), rows.join(",")));
+    }
+    eprintln!("callsites {} modules {} sites {:.1}ms", mods.len(), total, t0.elapsed().as_secs_f64()*1000.0);
+    println!("{{{}}}", out.join(","));
+}
+
+
+fn modscan(emmc: &str) {
+    let t0 = std::time::Instant::now();
+    let rom = wince_core::romimage::parse_emmc(emmc, None).expect("parse_emmc");
+    let pair = |p: &Option<(i64, i64)>| match p {
+        Some((a, b)) => format!("[{a},{b}]"),
+        None => "null".into(),
+    };
+    let mut out: Vec<String> = Vec::new();
+    let (mut n_cf, mut n_alias, mut n_thunk) = (0usize, 0usize, 0usize);
+    for m in rom.modules {
+        let pe = match parse_pe(&m.pe) { Ok(p) => p, Err(_) => continue };
+        let (exports_by_rva, func_starts, iat) =
+            wince_core::callsites::module_inputs(&pe, &m.pe);
+        let sorted: Vec<i64> = func_starts.iter().copied().collect();
+        let pdata = wince_core::pdata::parse_pdata(&pe, &m.pe);
+        let cf = wince_core::module_scan::apply_count_field_rule(
+            &pe, &m.pe, &pdata, &sorted, &pe.exports, &std::collections::HashSet::new());
+        let cf_rows: Vec<String> = cf.iter().map(|(k, (rf, rcf))| {
+            if rf.is_some() { n_cf += 1; }
+            format!("{}:[{},{}]", esc(k), pair(rf), pair(rcf))
+        }).collect();
+        let mut alias_rows: Vec<String> = Vec::new();
+        for e in &pe.exports {
+            if e.forwarder.is_some() { continue; }
+            let va = pe.image_base as i64 + (e.rva & !1) as i64;
+            let r = wince_core::module_scan::resolve_alias_chain(
+                &pe, &m.pe, va, &sorted, &exports_by_rva, e.rva & 1 == 1);
+            if r.is_some() { n_alias += 1; }
+            alias_rows.push(match r {
+                Some((rva, key)) => format!("[{rva},{}]", opt_str(&key)),
+                None => "null".into(),
+            });
+        }
+        let mut thunk_rows: Vec<String> = Vec::new();
+        for s in &sorted {
+            let r = wince_core::module_scan::resolve_iat_thunk_target(&pe, &m.pe, *s, &iat);
+            if r.is_some() { n_thunk += 1; }
+            thunk_rows.push(match r {
+                Some((d, k)) => format!("[{},{}]", esc(&d), esc(&k)),
+                None => "null".into(),
+            });
+        }
+        out.push(format!("{}:{{\"cf\":{{{}}},\"alias\":[{}],\"thunk\":[{}]}}",
+            esc(&m.name.to_lowercase()), cf_rows.join(","), alias_rows.join(","), thunk_rows.join(",")));
+    }
+    eprintln!("modscan cf={} alias={} thunk={} {:.1}ms", n_cf, n_alias, n_thunk, t0.elapsed().as_secs_f64()*1000.0);
+    println!("{{{}}}", out.join(","));
+}
+
+
+/// Differential harness: analyze_module over every ROM module
+/// (global_va_map ROM-only, as in the stage-4a callsites golden).
+fn analyze(emmc: &str) {
+    let t0 = std::time::Instant::now();
+    let rom = wince_core::romimage::parse_emmc(emmc, None).expect("parse_emmc");
+    let mut mods: Vec<(String, Vec<u8>, wince_core::pe::PEFile)> = Vec::new();
+    for m in rom.modules {
+        if let Ok(pe) = parse_pe(&m.pe) {
+            mods.push((m.name, m.pe, pe));
+        }
+    }
+    let gmap = wince_core::callsites::global_va_map(
+        &mods.iter().map(|(n, _, pe)| (n.clone(), pe.clone())).collect::<Vec<_>>(),
+    );
+    let counts = |m: &std::collections::BTreeMap<i64, std::collections::BTreeMap<String, i64>>| {
+        let parts: Vec<String> = m.iter().map(|(k, v)| {
+            let inner: Vec<String> = v.iter().map(|(h, n)| format!("{}:{}", esc(h), n)).collect();
+            format!("{}:{{{}}}", esc(&k.to_string()), inner.join(","))
+        }).collect();
+        format!("{{{}}}", parts.join(","))
+    };
+    let (mut n_own, mut n_sites, mut n_thunk) = (0usize, 0usize, 0usize);
+    let mut out: Vec<String> = Vec::new();
+    for (name, data, pe) in &mods {
+        let a = wince_core::analyze_module::analyze_module_pe(name, pe, data, &gmap);
+        n_own += a.owncode.len();
+        n_sites += a.callsites.len();
+        n_thunk += a.thunk_map.len();
+        let exports: Vec<String> = a.exports.iter().map(|e| format!(
+            "{{\"key\":{},\"ordinal\":{},\"rva\":{},\"name\":{},\"forwarder\":{}}}",
+            esc(&e.key), e.ordinal, e.rva, opt_str(&e.name), opt_str(&e.forwarder))).collect();
+        let own: Vec<String> = a.owncode.iter().map(|(k, oc)| {
+            format!("{}:{}", esc(k), owncode_json(oc))
+        }).collect();
+        let sites: Vec<String> = a.callsites.iter().map(|cs| {
+            let strong: Vec<String> = cs.arg_strong.iter().map(|(k, v)| {
+                let inner: Vec<String> = v.iter().map(|h| esc(h)).collect();
+                format!("{}:[{}]", esc(&k.to_string()), inner.join(","))
+            }).collect();
+            format!(
+                "{{\"target_dll\":{},\"target_key\":{},\"argc\":{},\"arg_types\":{},\"arg_strong\":{{{}}},\"arg_consts\":{},\"retval_checked_null\":{},\"retval_used_ptr\":{},\"retval_stored\":{},\"retval_returned\":{},\"retval_ignored\":{},\"strings\":{}}}",
+                esc(&cs.target_dll), esc(&cs.target_key),
+                cs.argc.map(|x| x.to_string()).unwrap_or("null".into()),
+                counts(&cs.arg_types), strong.join(","), counts(&cs.arg_consts),
+                cs.retval_checked_null, cs.retval_used_ptr, cs.retval_stored,
+                cs.retval_returned, cs.retval_ignored, cs.strings,
+            )
+        }).collect();
+        let thunk: Vec<String> = a.thunk_map.iter().map(|(k, (d, key))| {
+            format!("{}:[{},{}]", esc(&k.to_string()), esc(d), esc(key))
+        }).collect();
+        out.push(format!(
+            "{}:{{\"module\":{},\"exports\":[{}],\"owncode\":{{{}}},\"callsites\":[{}],\"thunk_map\":{{{}}},\"pdb\":{},\"n_funcs\":{}}}",
+            esc(&a.module), esc(&a.module), exports.join(","), own.join(","),
+            sites.join(","), thunk.join(","), opt_str(&a.pdb), a.n_funcs,
+        ));
+    }
+    eprintln!("analyze {} modules owncode={} sites={} thunk={} {:.1}ms",
+        mods.len(), n_own, n_sites, n_thunk, t0.elapsed().as_secs_f64() * 1000.0);
+    println!("{{{}}}", out.join(","));
+}
+
+
+/// Differential harness: extras collection + analyze_module over
+/// ROM + shipped record extras + shipped caller extras with the
+/// production global VA map (extras setdefault).
+fn analyze_all(emmc: &str) {
+    let t0 = std::time::Instant::now();
+    let rom = wince_core::romimage::parse_emmc(emmc, None).expect("parse_emmc");
+    let all_extras = wince_core::extras::collect_extra_modules(emmc, &rom);
+    let extras: Vec<_> = all_extras.iter().filter(|e| e.exports > 0 && e.shipped).collect();
+    let caller: Vec<_> = all_extras.iter().filter(|e| e.exports == 0 && e.shipped).collect();
+    eprintln!("extras total={} record={} caller={} unshipped={} {:.1}ms",
+        all_extras.len(), extras.len(), caller.len(),
+        all_extras.iter().filter(|e| !e.shipped).count(),
+        t0.elapsed().as_secs_f64() * 1000.0);
+    for e in &all_extras {
+        eprintln!("extra {} origin={} shipped={} exports={} bytes={}",
+            e.name, e.origin, e.shipped, e.exports, e.pe.len());
+    }
+    let (gmap, ce) = wince_core::extras::global_va_map_and_ce_version(&rom, &all_extras);
+    eprintln!("gmap={} ce={:?}", gmap.len(), ce);
+    let counts = |m: &std::collections::BTreeMap<i64, std::collections::BTreeMap<String, i64>>| {
+        let parts: Vec<String> = m.iter().map(|(k, v)| {
+            let inner: Vec<String> = v.iter().map(|(h, n)| format!("{}:{}", esc(h), n)).collect();
+            format!("{}:{{{}}}", esc(&k.to_string()), inner.join(","))
+        }).collect();
+        format!("{{{}}}", parts.join(","))
+    };
+    let dump = |a: &wince_core::analyze_module::ModuleAnalysis| -> String {
+        let exports: Vec<String> = a.exports.iter().map(|e| format!(
+            "{{\"key\":{},\"ordinal\":{},\"rva\":{},\"name\":{},\"forwarder\":{}}}",
+            esc(&e.key), e.ordinal, e.rva, opt_str(&e.name), opt_str(&e.forwarder))).collect();
+        let own: Vec<String> = a.owncode.iter().map(|(k, oc)| {
+            format!("{}:{}", esc(k), owncode_json(oc))
+        }).collect();
+        let sites: Vec<String> = a.callsites.iter().map(|cs| {
+            let strong: Vec<String> = cs.arg_strong.iter().map(|(k, v)| {
+                let inner: Vec<String> = v.iter().map(|h| esc(h)).collect();
+                format!("{}:[{}]", esc(&k.to_string()), inner.join(","))
+            }).collect();
+            format!(
+                "{{\"target_dll\":{},\"target_key\":{},\"argc\":{},\"arg_types\":{},\"arg_strong\":{{{}}},\"arg_consts\":{},\"retval_checked_null\":{},\"retval_used_ptr\":{},\"retval_stored\":{},\"retval_returned\":{},\"retval_ignored\":{},\"strings\":{}}}",
+                esc(&cs.target_dll), esc(&cs.target_key),
+                cs.argc.map(|x| x.to_string()).unwrap_or("null".into()),
+                counts(&cs.arg_types), strong.join(","), counts(&cs.arg_consts),
+                cs.retval_checked_null, cs.retval_used_ptr, cs.retval_stored,
+                cs.retval_returned, cs.retval_ignored, cs.strings,
+            )
+        }).collect();
+        let thunk: Vec<String> = a.thunk_map.iter().map(|(k, (d, key))| {
+            format!("{}:[{},{}]", esc(&k.to_string()), esc(d), esc(key))
+        }).collect();
+        format!(
+            "{{\"module\":{},\"exports\":[{}],\"owncode\":{{{}}},\"callsites\":[{}],\"thunk_map\":{{{}}},\"pdb\":{},\"n_funcs\":{}}}",
+            esc(&a.module), exports.join(","), own.join(","),
+            sites.join(","), thunk.join(","), opt_str(&a.pdb), a.n_funcs,
+        )
+    };
+    let mut out: Vec<String> = Vec::new();
+    let (mut n_own, mut n_sites) = (0usize, 0usize);
+    for m in &rom.modules {
+        if let Ok(a) = wince_core::analyze_module::analyze_module(&m.name, &m.pe, &gmap) {
+            n_own += a.owncode.len(); n_sites += a.callsites.len();
+            out.push(format!("{}:{}", esc(&a.module), dump(&a)));
+        }
+    }
+    for e in extras.iter().chain(caller.iter()) {
+        if let Ok(a) = wince_core::analyze_module::analyze_module(&e.name, &e.pe, &gmap) {
+            n_own += a.owncode.len(); n_sites += a.callsites.len();
+            out.push(format!("{}:{}", esc(&a.module), dump(&a)));
+        }
+    }
+    eprintln!("analyze-all {} analyses owncode={} sites={} {:.1}ms",
+        out.len(), n_own, n_sites, t0.elapsed().as_secs_f64() * 1000.0);
+    println!("{{{}}}", out.join(","));
+}
+
+/// Stage-5 harness: analyze ROM + shipped extras (185 analyses,
+/// in production order), then infer_signatures with the image
+/// CE version.
+fn infer_sig(emmc: &str) {
+    let t0 = std::time::Instant::now();
+    let rom = wince_core::romimage::parse_emmc(emmc, None).expect("parse_emmc");
+    let all_extras = wince_core::extras::collect_extra_modules(emmc, &rom);
+    let (gmap, ce) = wince_core::extras::global_va_map_and_ce_version(&rom, &all_extras);
+    let mut analyses: Vec<wince_core::model::Json> = Vec::new();
+    for m in &rom.modules {
+        if let Ok(a) = wince_core::analyze_module::analyze_module(&m.name, &m.pe, &gmap) {
+            analyses.push(wince_core::infer::analysis_json(&a));
+        }
+    }
+    // Production order (infer_run): ROM TOC, record extras, caller extras.
+    for e in all_extras.iter().filter(|e| e.shipped && e.exports > 0) {
+        if let Ok(a) = wince_core::analyze_module::analyze_module(&e.name, &e.pe, &gmap) {
+            analyses.push(wince_core::infer::analysis_json(&a));
+        }
+    }
+    for e in all_extras.iter().filter(|e| e.shipped && e.exports == 0) {
+        if let Ok(a) = wince_core::analyze_module::analyze_module(&e.name, &e.pe, &gmap) {
+            analyses.push(wince_core::infer::analysis_json(&a));
+        }
+    }
+    let t_analyze = t0.elapsed().as_secs_f64();
+    let ce_version = ce.map(|(maj, min)| (maj as i64, min as i64));
+    let results = wince_core::infer::infer_signatures(
+        &analyses,
+        &std::collections::BTreeMap::new(),
+        ce_version,
+    );
+    let (mut total, mut usable) = (0usize, 0usize);
+    for (_, entries) in results.fields() {
+        for (_, e) in entries.fields() {
+            total += 1;
+            if matches!(e.get("sig_confidence").and_then(|v| v.as_str()), Some("medium") | Some("high")) {
+                usable += 1;
+            }
+        }
+    }
+    eprintln!("infer-sig analyses={} total={} usable={} ce={:?} analyze={:.2}s infer={:.2}s",
+        analyses.len(), total, usable, ce_version, t_analyze,
+        t0.elapsed().as_secs_f64() - t_analyze);
+    println!("{}", results.to_compact());
 }

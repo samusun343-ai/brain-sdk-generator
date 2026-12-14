@@ -102,6 +102,60 @@ impl Json {
         }
     }
 
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut Json> {
+        match self {
+            Json::Obj(fields) => fields
+                .iter_mut()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    /// Python `d[key] = value`: replace in place, else append.
+    pub fn set(&mut self, key: &str, value: Json) {
+        if let Json::Obj(fields) = self {
+            match fields.iter_mut().find(|(k, _)| k == key) {
+                Some((_, v)) => *v = value,
+                None => fields.push((key.to_string(), value)),
+            }
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Json::Num(n) => n.parse().ok(),
+            Json::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+            _ => None,
+        }
+    }
+
+    /// Python truthiness.
+    pub fn truthy(&self) -> bool {
+        match self {
+            Json::Null => false,
+            Json::Bool(b) => *b,
+            Json::Num(n) => n.parse::<f64>().map(|v| v != 0.0).unwrap_or(false),
+            Json::Str(s) => !s.is_empty(),
+            Json::Arr(a) => !a.is_empty(),
+            Json::Obj(o) => !o.is_empty(),
+        }
+    }
+
+    pub fn fields(&self) -> &[(String, Json)] {
+        match self {
+            Json::Obj(f) => f,
+            _ => &[],
+        }
+    }
+
     pub fn str(s: &str) -> Json {
         Json::Str(s.to_string())
     }

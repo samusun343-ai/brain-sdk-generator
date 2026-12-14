@@ -61,6 +61,27 @@ PASS, tests pass) before it replaces the Python path.
   1.87s+11.64s); whole sequence 7.9s incl. owncode map build vs
   Python 34s wall. Golden outputs are generated once, saved, and
   reused; Python is not re-run for unchanged inputs.
+- Stage 4a (`callsites.rs` + `module_scan.rs`): call-site scan
+  (`_scan_callsites`/`_callsite_evidence`, tuple-window setup
+  classification, argument-setup hints, IAT map) and the remaining
+  per-module scan helpers (count-field getter scan/corroboration,
+  alias-chain resolution, IAT thunk target). Differential golden
+  on the 151 ROM modules (global VA map ROM-only): 97,352 call
+  sites exactly equal, 4.5s vs Python 26.3s; count-field
+  (46 returns_field / 3 corroborated), alias chains (7,311) and
+  thunk targets diff 0, 1.26s vs Python 11.4s. This supplies the
+  real callsites input final-witness previously ran without.
+- Stage 4b (`analyze_module.rs` + `fat.rs` + `extras.rs`): the
+  per-module analysis driver (P8 consumed-set and transfer-deref
+  fixpoints, alias fixpoint, P6 sealing, P8/P8b pass-through,
+  shared-callee unanimity, internal-callee/setup-tailcall with stub
+  chains, jump-through targets, thunk map, PDB), a FAT12/16/32
+  reader, and extra-module collection (ROM-file + NAND FAT PEs,
+  shipped rule, global VA map). Differential golden: 151 ROM
+  modules differ only in fingerprint/n_insns of 54 exports (known
+  decoder-garbage class), all post-fields exact, 15.6s vs Python
+  182.8s; 34 extras (4 record + 30 caller) exact diff 0 including
+  65,984 call sites; 185 analyses / 163,336 sites in 35.1s.
 - Later: inference core, pseudo-dynamic, generate/verify, CLI;
   Ghidra/RetDec stay internal subprocesses until the
   ghidra-decompiler experiment decides otherwise (see

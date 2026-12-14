@@ -1,0 +1,47 @@
+// Stage 5 (inference body) unit tests. The full-image golden
+// comparison against py-infer-sig.json (diff 0, usable 3,648)
+// is the stage gate; these pin the small pure helpers.
+use std::collections::BTreeMap;
+use wince_core::infer::{dword_count, infer_signatures, norm_type};
+use wince_core::joint::r6c_parse_prototype;
+use wince_core::model::{parse_prototype, Json};
+
+#[test]
+fn prototype_parsing_forms() {
+    let (ret, types, argc) = parse_prototype("DWORD Foo(LPVOID a0, DWORD a1)");
+    assert_eq!(ret.as_deref(), Some("DWORD"));
+    assert_eq!(types, vec!["LPVOID", "DWORD"]);
+    assert_eq!(argc, Some(2));
+    let (_, types, argc) = parse_prototype("void Bar(...)");
+    assert_eq!(types, vec!["..."]);
+    assert_eq!(argc, Some(1)); // filed_argc maps variadic to None
+    let (ret, types, name) = r6c_parse_prototype(Some("void * Baz(DWORD a0);")).unwrap();
+    assert_eq!(ret, "void *");
+    assert_eq!(types, vec!["DWORD"]);
+    assert_eq!(name, "Baz");
+    assert!(r6c_parse_prototype(None).is_none());
+    assert!(r6c_parse_prototype(Some("not a prototype")).is_none());
+}
+
+#[test]
+fn type_normalization() {
+    assert_eq!(norm_type("const DWORD *"), "DWORD");
+    assert_eq!(norm_type("LPVOID"), "LPVOID");
+    assert_eq!(dword_count(&["DWORD".into(), "double".into()]), 3);
+}
+
+#[test]
+fn infer_signatures_empty_and_stub() {
+    let analysis = Json::parse(
+        r#"{"module":"x.dll","exports":[{"key":"Foo","name":"Foo","ordinal":1,"rva":4096,"forwarder":null}],
+            "owncode":{"Foo":{"is_stub":true,"argc":null,"returns_value":false}},
+            "callsites":[],"thunk_map":{},"pdb":null,"n_funcs":1}"#,
+    )
+    .unwrap();
+    let results = infer_signatures(&[analysis], &BTreeMap::new(), Some((6, 0)));
+    let entry = results
+        .get("x.dll")
+        .and_then(|m| m.get("Foo"))
+        .expect("Foo entry");
+    assert!(entry.get("prototype").and_then(|v| v.as_str()).is_some());
+}

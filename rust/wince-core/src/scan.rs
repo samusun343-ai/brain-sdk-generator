@@ -50,8 +50,16 @@ pub struct OwnCode {
     /// None until the module-analysis stage fills it.
     pub alias_target_key: Option<String>,
     pub alias_argc: Option<i64>,
+    pub alias_target_rva: Option<i64>,
+    pub alias_argc_reg: Option<i64>,
+    pub alias_argc_stack: Option<i64>,
     pub alias_target_rbw: Option<Vec<u8>>,
     pub alias_returns_value: Option<bool>,
+    pub alias_returns_boolish: Option<bool>,
+    pub alias_returns_ptr: Option<bool>,
+    pub alias_saw_return: Option<bool>,
+    pub alias_arg_deref: Option<Vec<u8>>,
+    pub alias_stack_ptr: Option<Vec<i64>>,
     pub is_stub: bool,
     pub wrapper_shape: String,
     pub sealed_zero: bool,
@@ -80,7 +88,20 @@ pub struct OwnCode {
     pub jumpthrough_targets: Vec<(i64, String, String)>,
     pub arg_deref_transfer: Vec<u8>,
     pub passthrough_argc: Option<i64>,
+    pub passthrough_target_rva: Option<i64>,
+    pub passthrough_forwarded: Option<Vec<u8>>,
+    pub passthrough_consumed: Option<Vec<u8>>,
+    pub passthrough_calls: Option<Vec<(i64, Vec<u8>)>>,
+    /// Conditionally-present keys in the Python dict: None means
+    /// the key is absent, not null.
+    pub passthrough_direct: Option<bool>,
+    pub passthrough_single_caller: Option<bool>,
+    pub passthrough_gapped_direct: Option<bool>,
+    pub passthrough_shared_unanimous: Option<bool>,
+    pub passthrough_shared_k: Option<i64>,
     pub setup_tailcall: Option<Json>,
+    pub returns_field: Option<(i64, i64)>,
+    pub returns_count_field: Option<(i64, i64)>,
 }
 
 fn image_end_va(pe: &PEFile) -> i64 {
