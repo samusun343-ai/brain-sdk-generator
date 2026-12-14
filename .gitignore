@@ -1,0 +1,28 @@
+# Per-device data and measurement output: never publish.
+# The tool source is clean; generated include/def kits, evidence
+# files and image-derived artifacts belong to one device only.
+remeasure/
+emmc-copy/
+qemu/
+.wince-info/
+*.img
+static*.err
+
+# Per-image measured-evidence files (regenerated per image,
+# supplied by the user; the tool derives everything else from
+# the image itself and skips these lanes when absent).
+work/wince_analyzer/extract/*_evidence.json
+work/wince_analyzer/extract/layers/*_evidence.json
+
+# Derived-evidence caches and run output.
+work/inference/cache/
+**/cache/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+
+# Rust build output
+rust/**/target/

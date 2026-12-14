@@ -1,0 +1,12 @@
+[package]
+name = "wince-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Windows CE Firmware / ROM Analyzer core (Rust migration stage 1: PE, .pdata, ARM/Thumb decode)"
+
+# No external dependencies: the final form is a single binary built
+# from this tree alone, and stage 1 must build offline.
+
+[profile.release]
+opt-level = 3

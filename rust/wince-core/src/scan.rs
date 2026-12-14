@@ -1,0 +1,1576 @@
+//! Per-function own-code scan: Rust port of
+//! `_scan_function_owncode` in `extract/infer_scan.py`.
+//!
+//! The logic is translated literally over (mnemonic, op_str) text,
+//! including its documented corrections (prologue spill saves,
+//! APCS clobber, predicated-epilogue frame guard, internal-branch
+//! and early-return resume, frame-base/synth-pointer tracking,
+//! copy-deref, per-call live/const/origin/store snapshots).
+//! Golden: `_owncode_dict` over every function start of the
+//! 151-module image.
+
+use crate::arm::{base_mnemonic, disasm_arm};
+use crate::opstr::format_operands;
+use crate::owncode::{
+    all_dest_regs, apcs_total_argc, body_fingerprint, body_fingerprint2, dest_reg, dest_regs,
+    dispatcher_code, effective_imm, parse_imm, parse_reg_list, read_regs, reg_num, sp_offset,
+    spill_arg_for, TextInsn,
+};
+use crate::pe::PEFile;
+use crate::thumb::disasm_thumb;
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+#[derive(Debug, Clone, Default)]
+pub struct OwnCode {
+    pub argc_reg: Option<i64>,
+    pub argc_stack: i64,
+    pub argc: Option<i64>,
+    pub is_thunk: bool,
+    pub thunk_kind: String,
+    pub returns_value: bool,
+    pub returns_boolish: bool,
+    pub returns_ptr: bool,
+    pub saw_return: bool,
+    pub frame_bytes: i64,
+    pub n_insns: usize,
+    pub body_hash: Option<String>,
+    pub body_n_insns: usize,
+    pub body_hash2: Option<String>,
+    pub body_n_insns2: usize,
+    pub dispatch_code: Option<[i64; 2]>,
+    pub arg_deref: Vec<u8>,
+    pub arg_deref_subidx: Vec<u8>,
+    pub stack_ptr: Vec<i64>,
+    pub stack_sources: Vec<String>,
+    pub rbw_regs: Vec<u8>,
+    pub is_tailcall_alias: bool,
+    pub alias_target_va: Option<i64>,
+    pub is_stub: bool,
+    pub wrapper_shape: String,
+    pub sealed_zero: bool,
+    pub live_at_call: Vec<u8>,
+    pub indirect_call_live: Vec<u8>,
+    pub indirect_call_targets: Vec<(Option<u8>, Option<i64>, bool)>,
+    pub indirect_call_target_origins: Vec<String>,
+    pub jumpthrough_call_live: Vec<u8>,
+    pub call_live: Vec<(Option<i64>, Vec<u8>)>,
+    pub call_const_regs: Vec<(Option<i64>, Vec<u8>)>,
+    pub call_synth_addr_regs: Vec<(Option<i64>, Vec<u8>)>,
+    pub call_arg_origin: Vec<(Option<i64>, Vec<Option<u8>>)>,
+    pub call_synth_addr_bases: Vec<(Option<i64>, Vec<(u8, i64)>)>,
+    pub call_stack_stores: Vec<(Option<i64>, Vec<(i64, String, Option<i64>)>)>,
+    pub tail_b_target_va: Option<i64>,
+    pub tail_b_setup_const: Vec<u8>,
+    pub tail_b_setup_written: Vec<u8>,
+    pub call_targets: Vec<i64>,
+    pub unresolved_calls: i64,
+    pub sealed_via_callee: bool,
+    pub marshal_shape: bool,
+    pub spill_addrtake_slots: Vec<u8>,
+    pub saw_tailcall: bool,
+}
+
+fn image_end_va(pe: &PEFile) -> i64 {
+    let mut end = 0u32;
+    for s in &pe.sections {
+        end = end.max(s.virtual_address.wrapping_add(s.virtual_size));
+    }
+    pe.image_base as i64 + end as i64
+}
+
+fn read_u32(pe: &PEFile, data: &[u8], rva: i64) -> Option<u32> {
+    if rva < 0 {
+        return None;
+    }
+    let off = pe.rva_to_offset(rva as u32)?;
+    if off + 4 > data.len() {
+        return None;
+    }
+    Some(u32::from_le_bytes(data[off..off + 4].try_into().unwrap()))
+}
+
+fn s32(w: u32) -> i64 {
+    w as i32 as i64
+}
+
+fn branch_target(pe: &PEFile, rva: i64, op_str: &str) -> Option<i64> {
+    let imm = parse_imm(op_str)?;
+    if pe.image_base as i64 <= imm && imm < image_end_va(pe) {
+        return Some(imm);
+    }
+    Some(pe.image_base as i64 + rva + 8 + imm)
+}
+
+fn literal_target_rva(
+    pe: &PEFile,
+    data: &[u8],
+    insn_rva: i64,
+    op_str: &str,
+    is_thumb: bool,
+) -> (Option<i64>, Option<i64>) {
+    let imm = match parse_imm(op_str) {
+        Some(v) => v,
+        None => return (None, None),
+    };
+    let lit_rva = insn_rva + if is_thumb { 4 } else { 8 } + imm;
+    match read_u32(pe, data, lit_rva) {
+        None => (Some(lit_rva), None),
+        Some(val) => (Some(lit_rva), Some(val as i64 - pe.image_base as i64)),
+    }
+}
+
+fn literal_word(
+    pe: &PEFile,
+    data: &[u8],
+    insn_rva: i64,
+    op_str: &str,
+    is_thumb: bool,
+) -> Option<u32> {
+    let imm = parse_imm(op_str)?;
+    let lit_rva = insn_rva + if is_thumb { 4 } else { 8 } + imm;
+    read_u32(pe, data, lit_rva)
+}
+
+/// Python `int(token, 0)` for the immediate shapes capstone prints.
+fn parse_int_token(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if let Some(rest) = s.strip_prefix("-0x").or_else(|| s.strip_prefix("-0X")) {
+        i64::from_str_radix(rest, 16).ok().map(|v| -v)
+    } else if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        i64::from_str_radix(rest, 16).ok()
+    } else {
+        s.parse::<i64>().ok()
+    }
+}
+
+/// Register name token at the start of `s` (after whitespace):
+/// `[a-z]+\d*` or a named register. Returns (name, rest).
+fn reg_token(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    let end = s
+        .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit()))
+        .unwrap_or(s.len());
+    if end == 0 {
+        return None;
+    }
+    let name = &s[..end];
+    if reg_num(name).is_none() && !name.bytes().next().unwrap().is_ascii_lowercase() {
+        return None;
+    }
+    Some((name, &s[end..]))
+}
+
+/// `^\s*(r\d+)\s*,\s*(r\d+)\s*,` -> (dst, src)
+fn reg_reg_comma(op: &str) -> Option<(u8, u8)> {
+    let (a, rest) = reg_token(op)?;
+    if !a.starts_with('r') || reg_num(a).is_none() {
+        return None;
+    }
+    let rest = rest.trim_start().strip_prefix(',')?;
+    let (b, rest) = reg_token(rest)?;
+    if !b.starts_with('r') || reg_num(b).is_none() {
+        return None;
+    }
+    rest.trim_start().strip_prefix(',')?;
+    Some((reg_num(a)?, reg_num(b)?))
+}
+
+/// `^\s*(r\d+)\s*,\s*(r\d+)\s*,\s*#` -> (dst, src): the
+/// synth-pointer / copy-deref patterns, unlike constant synthesis
+/// whose regex stops at the second comma (so a shifted register
+/// operand's shift amount is read as the immediate -- bug-compatible
+/// with the Python original).
+fn reg_reg_hash(op: &str) -> Option<(u8, u8)> {
+    let (a, rest) = reg_token(op)?;
+    if !a.starts_with('r') || reg_num(a).is_none() {
+        return None;
+    }
+    let rest = rest.trim_start().strip_prefix(',')?;
+    let (b, rest) = reg_token(rest)?;
+    if !b.starts_with('r') || reg_num(b).is_none() {
+        return None;
+    }
+    let rest = rest.trim_start().strip_prefix(',')?.trim_start();
+    if !rest.starts_with('#') {
+        return None;
+    }
+    Some((reg_num(a)?, reg_num(b)?))
+}
+
+/// `^\s*(r\d+)\s*,\s*(r\d+)\s*$` -> (dst, src)
+fn reg_reg_exact(op: &str) -> Option<(u8, u8)> {
+    let (a, rest) = reg_token(op)?;
+    if !a.starts_with('r') {
+        return None;
+    }
+    let rest = rest.trim_start().strip_prefix(',')?;
+    let (b, rest) = reg_token(rest)?;
+    if !b.starts_with('r') || !rest.trim().is_empty() {
+        return None;
+    }
+    Some((reg_num(a)?, reg_num(b)?))
+}
+
+/// First `[reg` base in operand text.
+fn bracket_base(op: &str) -> Option<u8> {
+    let i = op.find('[')?;
+    let (name, _) = reg_token(&op[i + 1..])?;
+    reg_num(name)
+}
+
+/// `\[reg\s*,\s*reg\b` two-register memory operand.
+fn two_reg_bracket(op: &str) -> bool {
+    let i = match op.find('[') {
+        Some(i) => i,
+        None => return false,
+    };
+    let rest = &op[i + 1..];
+    let (_, rest) = match reg_token(rest) {
+        Some(v) => v,
+        None => return false,
+    };
+    let rest = match rest.trim_start().strip_prefix(',') {
+        Some(r) => r,
+        None => return false,
+    };
+    match reg_token(rest) {
+        Some((name, _)) => reg_num(name).is_some(),
+        None => false,
+    }
+}
+
+/// `[sp, #imm]!` / `[sp], #imm` at end of op_str -> imm.
+fn sp_writeback_imm(op: &str) -> Option<i64> {
+    let t = op.trim_end();
+    for pat in ["[sp, #", "[sp], #"] {
+        if let Some(i) = t.rfind(pat) {
+            let tail = &t[i + pat.len()..];
+            let (num, suffix) = if pat.ends_with(", #") {
+                match tail.strip_suffix("]!") {
+                    Some(n) => (n, true),
+                    None => continue,
+                }
+            } else {
+                (tail, true)
+            };
+            if suffix {
+                if let Some(v) = parse_int_token(num) {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `str src, [sp{, #imm}]` outgoing-store shape -> (src, imm).
+fn str_sp_store(op: &str) -> Option<(u8, i64)> {
+    let (src, rest) = reg_token(op)?;
+    let src = reg_num(src)?;
+    let rest = rest.trim_start().strip_prefix(',')?.trim_start();
+    let rest = rest.strip_prefix("[sp")?;
+    let (imm, rest) = if let Some(r) = rest.trim_start().strip_prefix(", #") {
+        let end = r.find(']')?;
+        (parse_int_token(&r[..end])?, &r[end..])
+    } else {
+        (0, rest)
+    };
+    let rest = rest.trim_start().strip_prefix(']')?;
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return Some((src, imm));
+    }
+    // post-indexed immediate tail `, #imm`
+    let tail = rest.strip_prefix(", #")?;
+    parse_int_token(tail)?;
+    Some((src, imm))
+}
+
+/// V2 frame-base load bracket: `[reg{, #imm}]` -> (reg, off).
+fn bracket_reg_imm(op: &str) -> Option<(u8, i64)> {
+    let i = op.find('[')?;
+    let (name, rest) = reg_token(&op[i + 1..])?;
+    let reg = reg_num(name)?;
+    let rest = rest.trim_start();
+    if let Some(r) = rest.strip_prefix(", #") {
+        let end = r.find(']')?;
+        // the regex requires `]` right after the immediate
+        let num = r[..end].trim();
+        if num.contains(char::is_whitespace) {
+            return None;
+        }
+        return Some((reg, parse_int_token(num)?));
+    }
+    if rest.starts_with(']') {
+        return Some((reg, 0));
+    }
+    None
+}
+
+fn sp_reg_operand(op_str: &str) -> Option<u8> {
+    // `sp, sp, (r\d+|ip|sl|sb|fp|lr)\s*$`
+    let rest = op_str.strip_prefix("sp, sp, ")?;
+    let name = rest.trim();
+    if name.contains(|c: char| c.is_whitespace() || c == ',') {
+        return None;
+    }
+    reg_num(name)
+}
+
+#[derive(Clone, Default)]
+struct Snap {
+    sp_delta: i64,
+    written: HashSet<u8>,
+    known_const: HashMap<u8, i64>,
+    spill_loaded: HashMap<u8, u8>,
+    stack_loaded: HashMap<u8, i64>,
+    written_all: HashSet<u8>,
+    copy_of: HashMap<u8, u8>,
+    synth_ptr_regs: HashSet<u8>,
+    frame_base: HashMap<u8, i64>,
+    stores_len: usize,
+    synth_ptr_base: HashMap<u8, i64>,
+    copy_sub: HashSet<u8>,
+}
+
+pub fn scan_function_owncode(
+    pe: &PEFile,
+    data: &[u8],
+    start_rva: u32,
+    end_rva: u32,
+    is_thumb: bool,
+) -> OwnCode {
+    let mut oc = OwnCode {
+        wrapper_shape: "none".into(),
+        ..Default::default()
+    };
+    let start = (start_rva & !1) as i64;
+    let off = match pe.rva_to_offset(start as u32) {
+        Some(o) => o,
+        None => return oc,
+    };
+    let size = (end_rva as i64 - start).min(8192);
+    if size <= 0 {
+        return oc;
+    }
+    let code = if off >= data.len() {
+        &[][..]
+    } else {
+        &data[off..(off + size as usize).min(data.len())]
+    };
+    let base_va = pe.image_base.wrapping_add(start as u32);
+    let decoded = if is_thumb {
+        disasm_thumb(code, base_va)
+    } else {
+        disasm_arm(code, base_va)
+    };
+    let insns: Vec<TextInsn> = decoded
+        .iter()
+        .map(|ins| {
+            (
+                ins.addr.wrapping_sub(base_va),
+                ins.mnemonic.clone(),
+                format_operands(ins),
+                ins.size,
+            )
+        })
+        .collect();
+    oc.n_insns = insns.len();
+    let (h, n) = body_fingerprint(&insns);
+    oc.body_hash = h;
+    oc.body_n_insns = n;
+    let (h2, n2) = body_fingerprint2(&insns);
+    oc.body_hash2 = h2;
+    oc.body_n_insns2 = n2;
+    oc.dispatch_code = dispatcher_code(&insns);
+    if insns.is_empty() {
+        return oc;
+    }
+    // Thunk head check.
+    let head = &insns[..insns.len().min(6)];
+    let mut bx_idx = None;
+    for (i, (_o, m, s, _z)) in head.iter().enumerate() {
+        if base_mnemonic(m) == "bx" && s.trim() != "lr" {
+            bx_idx = Some(i);
+            break;
+        }
+    }
+    if let Some(bx_idx) = bx_idx {
+        if bx_idx <= 4 {
+            let prior = &head[..bx_idx];
+            if prior
+                .iter()
+                .any(|(_o, m, s, _z)| base_mnemonic(m) == "ldr" && s.contains("[pc"))
+                && prior.iter().all(|(_o, m, s, _z)| {
+                    matches!(
+                        base_mnemonic(m),
+                        "str" | "push" | "stmfd" | "stmdb" | "ldr" | "mov"
+                    ) && !(m == "mov" && !s.contains("lr, pc"))
+                })
+                && !prior
+                    .iter()
+                    .any(|(_o, m, _s, _z)| matches!(base_mnemonic(m), "bl" | "blx"))
+            {
+                oc.is_thunk = true;
+                oc.wrapper_shape = "thunk".into();
+                for (rva_off, m, op, _z) in prior {
+                    if base_mnemonic(m) == "ldr" && op.contains("[pc") {
+                        let (_lit, val_rva) =
+                            literal_target_rva(pe, data, start + *rva_off as i64, op, is_thumb);
+                        oc.thunk_kind = match val_rva {
+                            Some(v) if (0..0x1000000).contains(&v) => "iat".into(),
+                            _ => "kernel".into(),
+                        };
+                        break;
+                    }
+                }
+                return oc;
+            }
+        }
+    }
+    if !head.is_empty()
+        && base_mnemonic(&head[0].1) == "ldr"
+        && head[0].2.starts_with("pc,")
+    {
+        oc.is_thunk = true;
+        oc.thunk_kind = "iat".into();
+        oc.wrapper_shape = "thunk".into();
+        return oc;
+    }
+    if base_mnemonic(&insns[0].1) == "b" && insns[0].1 == "b" {
+        let tgt = branch_target(pe, start, &insns[0].2);
+        if let Some(tgt) = tgt {
+            if !(pe.image_base as i64 + start <= tgt
+                && tgt < pe.image_base as i64 + end_rva as i64)
+            {
+                oc.is_tailcall_alias = true;
+                oc.alias_target_va = Some(tgt);
+                oc.wrapper_shape = "tailcall-alias".into();
+                return oc;
+            }
+        }
+    }
+    scan_body(pe, data, start, end_rva as i64, is_thumb, &insns, &mut oc);
+    oc
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_body(
+    pe: &PEFile,
+    data: &[u8],
+    start: i64,
+    end_rva: i64,
+    is_thumb: bool,
+    insns: &[TextInsn],
+    oc: &mut OwnCode,
+) {
+    let mut sp_delta: i64 = 0;
+    let mut written: HashSet<u8> = HashSet::new();
+    let mut written_all: HashSet<u8> = HashSet::new();
+    let mut read_before_write: BTreeSet<u8> = BTreeSet::new();
+    let mut max_stack_arg: i64 = -1;
+    let mut live_at_call: BTreeSet<u8> = BTreeSet::new();
+    let mut indirect_call_live: BTreeSet<u8> = BTreeSet::new();
+    let mut indirect_call_targets: Vec<(Option<u8>, Option<i64>, bool)> = Vec::new();
+    let mut indirect_call_target_origins: Vec<String> = Vec::new();
+    let mut call_live: Vec<(Option<i64>, Vec<u8>)> = Vec::new();
+    let mut call_targets: Vec<i64> = Vec::new();
+    let mut call_const_regs: Vec<(Option<i64>, Vec<u8>)> = Vec::new();
+    let mut call_synth_addr_regs: Vec<(Option<i64>, Vec<u8>)> = Vec::new();
+    let mut call_arg_origin: Vec<(Option<i64>, Vec<Option<u8>>)> = Vec::new();
+    let mut call_synth_addr_bases: Vec<(Option<i64>, Vec<(u8, i64)>)> = Vec::new();
+    let mut call_stack_stores: Vec<(Option<i64>, Vec<(i64, String, Option<i64>)>)> = Vec::new();
+    let mut synth_ptr_base: HashMap<u8, i64> = HashMap::new();
+    let mut synth_ptr_regs: HashSet<u8> = HashSet::new();
+    let mut stack_stores_raw: Vec<(i64, i64, String, Option<i64>)> = Vec::new();
+    let mut tail_b_target_va: Option<i64> = None;
+    let mut tail_b_setup_const: Vec<u8> = Vec::new();
+    let mut tail_b_setup_written: Vec<u8> = Vec::new();
+    let mut unresolved_calls: i64 = 0;
+    let mut scanned: usize = 0;
+    let mut marshal_shape = false;
+    let mut spill_addrtake_slots: BTreeSet<u8> = BTreeSet::new();
+    let mut saw_tailcall = false;
+    let mut known_const: HashMap<u8, i64> = HashMap::new();
+    let mut reg_origin: HashMap<u8, String> = HashMap::new();
+    let mut spill_slots: HashMap<i64, u8> = HashMap::new();
+    let mut spill_insn_idx: Option<usize> = None;
+    let mut fp_base: Option<i64> = None;
+    let mut r7fp_base: Option<i64> = None;
+    let mut frame_base: HashMap<u8, i64> = HashMap::new();
+    let mut stack_sources: BTreeSet<String> = BTreeSet::new();
+    let mut r0_last_kind = "other";
+    let mut r0_written_any = false;
+    let mut return_kinds: Vec<&str> = Vec::new();
+    let mut arg_deref: BTreeSet<u8> = BTreeSet::new();
+    let mut arg_deref_subidx: BTreeSet<u8> = BTreeSet::new();
+    let mut stack_ptr: BTreeSet<i64> = BTreeSet::new();
+    let mut stack_loaded: HashMap<u8, i64> = HashMap::new();
+    let mut spill_loaded: HashMap<u8, u8> = HashMap::new();
+    let mut copy_of: HashMap<u8, u8> = HashMap::new();
+    let mut copy_sub: HashSet<u8> = HashSet::new();
+    let mut prev_raw_mnemonic: Option<String> = None;
+    let mut prev_op_str: Option<String> = None;
+    let insn_vas: HashSet<i64> = insns
+        .iter()
+        .map(|(o, _m, _s, _z)| pe.image_base as i64 + start + *o as i64)
+        .collect();
+    let mut cond_targets: HashSet<i64> = HashSet::new();
+    let mut resume_snap: Option<Snap> = None;
+    let mut branch_snaps: HashMap<i64, Vec<Snap>> = HashMap::new();
+
+    'outer: for idx in 0..insns.len() {
+        let (rva_off, raw_mnemonic, op_str, _sz) = &insns[idx];
+        let rva_off = *rva_off as i64;
+        let raw_mnemonic: &str = raw_mnemonic;
+        let op_str: &str = op_str;
+        let mnemonic = base_mnemonic(raw_mnemonic);
+        if mnemonic != ".byte" && mnemonic != "data" {
+            scanned += 1;
+        }
+        let rva = start + rva_off;
+        // Conditional-branch-target join.
+        let va_here = pe.image_base as i64 + rva;
+        if idx > 0 {
+            if let Some(snaps) = branch_snaps.get(&va_here).cloned() {
+                let mut prev = None;
+                for j in (0..idx).rev() {
+                    let bm = base_mnemonic(&insns[j].1);
+                    if bm != ".byte" && bm != "data" {
+                        prev = Some(&insns[j]);
+                        break;
+                    }
+                }
+                let mut away = false;
+                if let Some(prev) = prev {
+                    let (praw, pop) = (prev.1.as_str(), prev.2.as_str());
+                    let pm = base_mnemonic(praw);
+                    if praw == "b" && pm == "b" {
+                        let ptgt = branch_target(pe, start + prev.0 as i64, pop);
+                        if let Some(ptgt) = ptgt {
+                            if ptgt != va_here {
+                                away = true;
+                            }
+                        }
+                    } else if praw == pm && pm == "bx" && pop.trim() == "lr" {
+                        away = true;
+                    } else if praw == pm
+                        && matches!(pm, "pop" | "ldm" | "ldmia" | "ldmfd" | "ldmib" | "ldmda" | "ldmdb")
+                        && parse_reg_list(pop).contains(&15)
+                    {
+                        away = true;
+                    } else if praw == pm && pm == "mov" && pop.trim() == "pc, lr" {
+                        away = true;
+                    }
+                }
+                if away {
+                    fn join_set<T: Clone + Eq + std::hash::Hash>(
+                        snaps: &[Snap],
+                        f: impl Fn(&Snap) -> &HashSet<T>,
+                    ) -> HashSet<T> {
+                        let mut s = f(&snaps[0]).clone();
+                        for t in &snaps[1..] {
+                            s.retain(|x| f(t).contains(x));
+                        }
+                        s
+                    }
+                    fn join_map<K: Clone + Eq + std::hash::Hash, V: Clone + PartialEq>(
+                        snaps: &[Snap],
+                        f: impl Fn(&Snap) -> &HashMap<K, V>,
+                    ) -> HashMap<K, V> {
+                        let mut m = f(&snaps[0]).clone();
+                        for t in &snaps[1..] {
+                            m.retain(|k, v| f(t).get(k) == Some(v));
+                        }
+                        m
+                    }
+                    written = join_set(&snaps, |s| &s.written);
+                    known_const = join_map(&snaps, |s| &s.known_const);
+                    spill_loaded = join_map(&snaps, |s| &s.spill_loaded);
+                    stack_loaded = join_map(&snaps, |s| &s.stack_loaded);
+                    written_all = join_set(&snaps, |s| &s.written_all);
+                    copy_of = join_map(&snaps, |s| &s.copy_of);
+                    synth_ptr_regs = join_set(&snaps, |s| &s.synth_ptr_regs);
+                    frame_base = join_map(&snaps, |s| &s.frame_base);
+                    synth_ptr_base = join_map(&snaps, |s| &s.synth_ptr_base);
+                    copy_sub = join_set(&snaps, |s| &s.copy_sub);
+                    if snaps.iter().all(|t| t.sp_delta == snaps[0].sp_delta) {
+                        sp_delta = snaps[0].sp_delta;
+                    }
+                    let min_stores = snaps.iter().map(|t| t.stores_len).min().unwrap_or(0);
+                    if stack_stores_raw.len() > min_stores {
+                        stack_stores_raw.truncate(min_stores);
+                    }
+                }
+            }
+        }
+        let sp_delta_before = sp_delta;
+        let written_before = written.clone();
+        let mut just_loaded: HashSet<u8> = HashSet::new();
+        if raw_mnemonic != mnemonic && mnemonic == "b" {
+            let btgt = branch_target(pe, rva, op_str);
+            if let Some(btgt) = btgt {
+                cond_targets.insert(btgt);
+            }
+            let snap = Snap {
+                sp_delta,
+                written: written.clone(),
+                known_const: known_const.clone(),
+                spill_loaded: spill_loaded.clone(),
+                stack_loaded: stack_loaded.clone(),
+                written_all: written_all.clone(),
+                copy_of: copy_of.clone(),
+                synth_ptr_regs: synth_ptr_regs.clone(),
+                frame_base: frame_base.clone(),
+                stores_len: stack_stores_raw.len(),
+                synth_ptr_base: synth_ptr_base.clone(),
+                copy_sub: copy_sub.clone(),
+            };
+            if let Some(btgt) = btgt {
+                branch_snaps.entry(btgt).or_default().push(snap.clone());
+            }
+            resume_snap = Some(snap);
+        }
+        // Prologue spill.
+        if idx < 3
+            && spill_insn_idx.is_none()
+            && matches!(mnemonic, "push" | "stmfd" | "stmdb" | "stmia" | "stmib" | "stmda")
+        {
+            let regs = parse_reg_list(op_str);
+            let wb = mnemonic == "push" || op_str.contains('!');
+            if !regs.is_empty() && wb {
+                let spill_size = 4 * regs.len() as i64;
+                let mut sorted = regs.clone();
+                sorted.sort_unstable();
+                for (rank, r) in sorted.iter().enumerate() {
+                    if *r <= 3 {
+                        spill_slots.insert(-spill_size + 4 * rank as i64, *r);
+                    }
+                }
+                spill_insn_idx = Some(idx);
+            }
+        }
+        // Frame tracking (unconditional only).
+        if raw_mnemonic == mnemonic {
+            if matches!(mnemonic, "push" | "stmfd" | "stmdb" | "stmia" | "stmib" | "stmda") {
+                let regs = parse_reg_list(op_str);
+                let wb = mnemonic == "push" || op_str.contains('!');
+                if !regs.is_empty() && wb {
+                    sp_delta += 4 * regs.len() as i64;
+                }
+            } else if matches!(mnemonic, "pop" | "ldm" | "ldmia" | "ldmfd" | "ldmib" | "ldmda" | "ldmdb") {
+                let regs = parse_reg_list(op_str);
+                let wb = mnemonic == "pop" || op_str.contains('!');
+                if !regs.is_empty() && wb {
+                    sp_delta -= 4 * regs.len() as i64;
+                }
+            } else if mnemonic == "sub" && op_str.starts_with("sp, sp, #") {
+                if let Some(imm) = parse_imm(op_str) {
+                    sp_delta += imm;
+                }
+            } else if mnemonic == "add" && op_str.starts_with("sp, sp, #") {
+                if let Some(imm) = parse_imm(op_str) {
+                    sp_delta -= imm;
+                }
+            } else if mnemonic == "sub" && op_str.starts_with("sp, #") {
+                if let Some(imm) = parse_imm(op_str) {
+                    sp_delta += imm;
+                }
+            } else if mnemonic == "add" && op_str.starts_with("sp, #") {
+                if let Some(imm) = parse_imm(op_str) {
+                    sp_delta -= imm;
+                }
+            } else if matches!(mnemonic, "add" | "sub") && op_str.starts_with("sp, sp, ") {
+                if let Some(reg) = sp_reg_operand(op_str) {
+                    if let Some(v) = known_const.get(&reg) {
+                        sp_delta += if mnemonic == "sub" { *v } else { -*v };
+                    }
+                }
+            } else if matches!(mnemonic, "str" | "ldr") {
+                if let Some(imm) = sp_writeback_imm(op_str) {
+                    sp_delta -= imm;
+                }
+            }
+        }
+        // Known constants / origins.
+        let mut const_set: HashSet<u8> = HashSet::new();
+        let mut origin_set: HashSet<u8> = HashSet::new();
+        if mnemonic == "ldr" && op_str.contains("[pc") {
+            let dnum = dest_reg("ldr", op_str).and_then(reg_num);
+            if let Some(dnum) = dnum {
+                reg_origin.insert(dnum, "pc_literal".into());
+                origin_set.insert(dnum);
+                if let Some(w) = literal_word(pe, data, rva, op_str, is_thumb) {
+                    known_const.insert(dnum, s32(w));
+                    const_set.insert(dnum);
+                }
+            }
+        } else if matches!(mnemonic, "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh")
+            && op_str.contains('[')
+        {
+            let od = dest_reg(mnemonic, op_str).and_then(reg_num);
+            let obn = bracket_base(op_str);
+            if let Some(od) = od {
+                let ob_origin = obn.and_then(|b| reg_origin.get(&b)).cloned();
+                match ob_origin.as_deref() {
+                    Some(o @ ("pc_literal_deref" | "pc_literal_deref_outside")) => {
+                        reg_origin.insert(od, o.into());
+                    }
+                    Some("pc_literal" | "const") => {
+                        let bv = obn.and_then(|b| known_const.get(&b)).copied();
+                        match bv {
+                            Some(bv) => {
+                                let bv = bv & 0xFFFFFFFF;
+                                reg_origin.insert(
+                                    od,
+                                    if pe.image_base as i64 <= bv && bv < image_end_va(pe) {
+                                        "pc_literal_deref".into()
+                                    } else {
+                                        "pc_literal_deref_outside".into()
+                                    },
+                                );
+                            }
+                            None => {
+                                reg_origin.insert(od, "other".into());
+                            }
+                        }
+                    }
+                    _ => {
+                        reg_origin.insert(od, "other".into());
+                    }
+                }
+                origin_set.insert(od);
+            }
+        } else if mnemonic == "mov" && op_str.contains('#') {
+            let d = dest_reg(mnemonic, op_str).and_then(reg_num);
+            if let (Some(d), Some(imm0)) = (d, parse_imm(op_str)) {
+                known_const.insert(d, imm0);
+                const_set.insert(d);
+            }
+        } else if mnemonic == "mov" {
+            if let Some((md, ms)) = reg_reg_exact(op_str) {
+                if let Some(o) = reg_origin.get(&ms).cloned() {
+                    reg_origin.insert(md, o);
+                } else if !written.contains(&ms) {
+                    reg_origin.insert(md, "incoming".into());
+                } else {
+                    reg_origin.insert(md, "other".into());
+                }
+                origin_set.insert(md);
+            }
+        } else if matches!(mnemonic, "movw" | "movt") && op_str.contains('#') {
+            let d = dest_reg(mnemonic, op_str).and_then(reg_num);
+            if let (Some(d), Some(imm0)) = (d, parse_imm(op_str)) {
+                if mnemonic == "movw" {
+                    known_const.insert(d, imm0 & 0xFFFF);
+                } else {
+                    let lo = known_const.get(&d).copied().unwrap_or(0) & 0xFFFF;
+                    known_const.insert(d, lo | ((imm0 & 0xFFFF) << 16));
+                }
+                const_set.insert(d);
+            }
+        } else if mnemonic == "mvn" && op_str.contains('#') {
+            let d = dest_reg(mnemonic, op_str).and_then(reg_num);
+            if let (Some(d), Some(imm0)) = (d, parse_imm(op_str)) {
+                known_const.insert(d, s32((!imm0 as u32) as u32));
+                const_set.insert(d);
+            }
+        } else if mnemonic == "orr" && op_str.contains('#') {
+            if let Some((d, s)) = reg_reg_comma(op_str) {
+                if let (Some(sv), Some(imm)) =
+                    (known_const.get(&s).copied(), effective_imm(op_str))
+                {
+                    known_const.insert(d, s32(((sv | imm) & 0xFFFFFFFF) as u32));
+                    const_set.insert(d);
+                }
+            }
+        } else if matches!(mnemonic, "add" | "sub") && op_str.contains('#') {
+            if let Some((d, s)) = reg_reg_comma(op_str) {
+                if let (Some(sv), Some(imm)) =
+                    (known_const.get(&s).copied(), effective_imm(op_str))
+                {
+                    let v = if mnemonic == "add" { sv + imm } else { sv - imm };
+                    known_const.insert(d, s32((v & 0xFFFFFFFF) as u32));
+                    const_set.insert(d);
+                }
+            }
+        }
+        // Frame pointer establishment.
+        if mnemonic == "add"
+            && (op_str.starts_with("fp, sp, #") || op_str.starts_with("r11, sp, #"))
+        {
+            if let Some(imm) = parse_imm(op_str) {
+                fp_base = Some(imm - sp_delta);
+            }
+        } else if mnemonic == "mov" && matches!(op_str.trim(), "fp, sp" | "r11, sp") {
+            fp_base = Some(-sp_delta);
+        }
+        if mnemonic == "add" && op_str.starts_with("r7, sp, #") {
+            if let Some(imm) = parse_imm(op_str) {
+                r7fp_base = Some(imm - sp_delta);
+            }
+        } else if mnemonic == "mov" && op_str.trim() == "r7, sp" {
+            r7fp_base = Some(-sp_delta);
+        }
+        if mnemonic == "mov" && matches!(op_str.trim(), "sp, fp" | "sp, r11") {
+            if let Some(fb) = fp_base {
+                sp_delta = -fb;
+            }
+        } else if mnemonic == "mov" && op_str.trim() == "sp, r7" {
+            if let Some(rb) = r7fp_base {
+                sp_delta = -rb;
+            }
+        }
+        // frame_base tracking.
+        let mut frame_base_set: HashSet<u8> = HashSet::new();
+        if mnemonic == "mov" {
+            if let Some((dst, base)) = mov_frame_base(op_str) {
+                match base {
+                    13 => {
+                        frame_base.insert(dst, -sp_delta);
+                    }
+                    11 => {
+                        if let Some(fb) = fp_base {
+                            frame_base.insert(dst, fb);
+                        }
+                    }
+                    7 => {
+                        if let Some(rb) = r7fp_base {
+                            frame_base.insert(dst, rb);
+                        }
+                    }
+                    _ => {}
+                }
+                frame_base_set.insert(dst);
+            }
+        } else if mnemonic == "add" {
+            if let Some((dst, base)) = add_frame_base(op_str) {
+                if let Some(imm) = parse_imm(op_str) {
+                    if dst != 11 {
+                        match base {
+                            13 => {
+                                frame_base.insert(dst, imm - sp_delta);
+                            }
+                            11 => {
+                                if let Some(fb) = fp_base {
+                                    frame_base.insert(dst, fb + imm);
+                                }
+                            }
+                            7 => {
+                                if let Some(rb) = r7fp_base {
+                                    frame_base.insert(dst, rb + imm);
+                                }
+                            }
+                            _ => {}
+                        }
+                        frame_base_set.insert(dst);
+                    }
+                }
+            }
+        }
+        // Synth-pointer tracking.
+        let mut synth_ptr_set: HashSet<u8> = HashSet::new();
+        if mnemonic == "add" {
+            if let Some(dst) = add_sp_dest(op_str) {
+                synth_ptr_regs.insert(dst);
+                synth_ptr_set.insert(dst);
+                match effective_imm(op_str) {
+                    Some(simm) => {
+                        synth_ptr_base.insert(dst, simm - sp_delta);
+                    }
+                    None => {
+                        synth_ptr_base.remove(&dst);
+                    }
+                }
+            } else if let Some((dst2, src2)) = reg_reg_hash(op_str) {
+                if synth_ptr_regs.contains(&src2) {
+                    synth_ptr_regs.insert(dst2);
+                    synth_ptr_set.insert(dst2);
+                    match (synth_ptr_base.get(&src2).copied(), effective_imm(op_str)) {
+                        (Some(b), Some(simm2)) => {
+                            synth_ptr_base.insert(dst2, b + simm2);
+                        }
+                        _ => {
+                            synth_ptr_base.remove(&dst2);
+                        }
+                    }
+                }
+            }
+        } else if mnemonic == "sub" {
+            if let Some((dst2, src2)) = reg_reg_hash(op_str) {
+                if synth_ptr_regs.contains(&src2) {
+                    synth_ptr_regs.insert(dst2);
+                    synth_ptr_set.insert(dst2);
+                    match (synth_ptr_base.get(&src2).copied(), effective_imm(op_str)) {
+                        (Some(b), Some(simm2)) => {
+                            synth_ptr_base.insert(dst2, b - simm2);
+                        }
+                        _ => {
+                            synth_ptr_base.remove(&dst2);
+                        }
+                    }
+                }
+            }
+        } else if mnemonic == "mov" {
+            if let Some(dst) = mov_sp_dest(op_str) {
+                synth_ptr_regs.insert(dst);
+                synth_ptr_set.insert(dst);
+                synth_ptr_base.insert(dst, -sp_delta);
+            } else if let Some((dst2, src2)) = reg_reg_exact(op_str) {
+                if synth_ptr_regs.contains(&src2) {
+                    synth_ptr_regs.insert(dst2);
+                    synth_ptr_set.insert(dst2);
+                    match synth_ptr_base.get(&src2).copied() {
+                        Some(b) => {
+                            synth_ptr_base.insert(dst2, b);
+                        }
+                        None => {
+                            synth_ptr_base.remove(&dst2);
+                        }
+                    }
+                }
+            }
+        }
+        // Register reads / writes.
+        let dests = dest_regs(mnemonic, op_str);
+        let reads = read_regs(mnemonic, op_str);
+        if Some(idx) != spill_insn_idx {
+            for r in &reads {
+                if !written.contains(r) {
+                    read_before_write.insert(*r);
+                }
+            }
+        }
+        // Spill-slot and stack-argument reads.
+        if matches!(mnemonic, "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" | "ldrd") {
+            let dreg = dest_reg(mnemonic, op_str).and_then(reg_num);
+            let subword = matches!(mnemonic, "ldrb" | "ldrh" | "ldrsb" | "ldrsh");
+            let mut slot_read = |incoming: i64,
+                                 source: Option<&str>,
+                                 max_stack_arg: &mut i64,
+                                 stack_sources: &mut BTreeSet<String>,
+                                 read_before_write: &mut BTreeSet<u8>,
+                                 spill_loaded: &mut HashMap<u8, u8>,
+                                 stack_loaded: &mut HashMap<u8, i64>,
+                                 just_loaded: &mut HashSet<u8>| {
+                if let Some(spill) = spill_arg_for(incoming, &spill_slots, subword) {
+                    read_before_write.insert(spill);
+                    if let Some(dreg) = dreg {
+                        spill_loaded.insert(dreg, spill);
+                        just_loaded.insert(dreg);
+                    }
+                } else if (0..256).contains(&incoming) && incoming % 4 == 0 {
+                    *max_stack_arg = (*max_stack_arg).max(incoming / 4);
+                    if let Some(s) = source {
+                        stack_sources.insert(s.into());
+                    }
+                    if mnemonic == "ldrd" {
+                        *max_stack_arg = (*max_stack_arg).max(incoming / 4 + 1);
+                        stack_sources.insert("V3-ldrd".into());
+                    }
+                    if let Some(dreg) = dreg {
+                        stack_loaded.insert(dreg, incoming / 4);
+                        just_loaded.insert(dreg);
+                    }
+                }
+            };
+            if op_str.contains("[sp") {
+                if let Some(imm) = sp_offset(op_str) {
+                    let incoming = imm - sp_delta;
+                    slot_read(
+                        incoming,
+                        None,
+                        &mut max_stack_arg,
+                        &mut stack_sources,
+                        &mut read_before_write,
+                        &mut spill_loaded,
+                        &mut stack_loaded,
+                        &mut just_loaded,
+                    );
+                }
+            } else if (op_str.contains("[fp") || op_str.contains("[r11")) && fp_base.is_some() {
+                if let Some(imm) = sp_offset(op_str) {
+                    if imm >= 0 {
+                        let incoming = fp_base.unwrap() + imm;
+                        slot_read(
+                            incoming,
+                            None,
+                            &mut max_stack_arg,
+                            &mut stack_sources,
+                            &mut read_before_write,
+                            &mut spill_loaded,
+                            &mut stack_loaded,
+                            &mut just_loaded,
+                        );
+                    }
+                }
+            } else if op_str.contains("[r7") && r7fp_base.is_some() {
+                if let Some(imm) = sp_offset(op_str) {
+                    if imm >= 0 {
+                        let incoming = r7fp_base.unwrap() + imm;
+                        slot_read(
+                            incoming,
+                            Some("r7fp-load"),
+                            &mut max_stack_arg,
+                            &mut stack_sources,
+                            &mut read_before_write,
+                            &mut spill_loaded,
+                            &mut stack_loaded,
+                            &mut just_loaded,
+                        );
+                    }
+                }
+            } else if let Some((breg, off2)) = bracket_reg_imm(op_str) {
+                if let Some(fb) = frame_base.get(&breg).copied() {
+                    let incoming = fb + off2;
+                    slot_read(
+                        incoming,
+                        Some("V2-base-load"),
+                        &mut max_stack_arg,
+                        &mut stack_sources,
+                        &mut read_before_write,
+                        &mut spill_loaded,
+                        &mut stack_loaded,
+                        &mut just_loaded,
+                    );
+                }
+            }
+        } else if matches!(mnemonic, "add" | "sub") && op_str.contains(", sp, #") {
+            let dest_name = reg_token(op_str).map(|(n, _)| n);
+            if !matches!(dest_name, Some("sp" | "r13")) {
+                if let Some(imm) = parse_imm(op_str) {
+                    let incoming = (if mnemonic == "add" { imm } else { -imm }) - sp_delta;
+                    if let Some(slot) = spill_slots.get(&incoming).copied() {
+                        read_before_write.insert(slot);
+                        marshal_shape = true;
+                        spill_addrtake_slots.insert(slot);
+                    } else if (0..256).contains(&incoming) && incoming % 4 == 0 {
+                        if !matches!(dest_name, Some("sp" | "r13" | "fp" | "r11" | "r7")) {
+                            max_stack_arg = max_stack_arg.max(incoming / 4);
+                            stack_sources.insert("V1-add-sp".into());
+                        }
+                    }
+                }
+            }
+        } else if matches!(mnemonic, "ldm" | "ldmia" | "ldmfd" | "ldmib" | "ldmda" | "ldmdb" | "pop") {
+            let base = if mnemonic == "pop" {
+                "sp".to_string()
+            } else {
+                op_str
+                    .split('{')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches(',')
+                    .trim()
+                    .trim_end_matches('!')
+                    .to_string()
+            };
+            if base == "sp" || base == "r13" {
+                let mut regs = parse_reg_list(op_str);
+                regs.sort_unstable();
+                for (i, r) in regs.iter().enumerate() {
+                    let slot = 4 * i as i64 - sp_delta_before;
+                    if let Some(s) = spill_slots.get(&slot).copied() {
+                        read_before_write.insert(s);
+                        spill_loaded.insert(*r, s);
+                        just_loaded.insert(*r);
+                    }
+                }
+            }
+            if mnemonic != "pop" && op_str.contains('!') {
+                if let Some(wb) = reg_num(&base) {
+                    frame_base.remove(&wb);
+                }
+            }
+        }
+        // Outgoing stack stores.
+        if mnemonic == "str" && op_str.contains("[sp") && !op_str.contains("]!") {
+            if let Some((src, simm)) = str_sp_store(op_str) {
+                let (sk, sd): (&str, Option<i64>) = if let Some(v) = stack_loaded.get(&src) {
+                    ("stack", Some(*v))
+                } else if let Some(v) = spill_loaded.get(&src) {
+                    ("spill", Some(*v as i64))
+                } else if src <= 3 && !written.contains(&src) {
+                    ("arg", Some(src as i64))
+                } else if known_const.contains_key(&src) {
+                    ("const", None)
+                } else if written_all.contains(&src) {
+                    ("other", None)
+                } else {
+                    ("unexplained", None)
+                };
+                stack_stores_raw.push((simm, sp_delta_before, sk.into(), sd));
+            }
+        }
+        let all_dests = all_dest_regs(mnemonic, op_str);
+        for r in dests.union(&all_dests) {
+            if !const_set.contains(r) {
+                known_const.remove(r);
+            }
+        }
+        for r in dests.union(&all_dests) {
+            if !origin_set.contains(r) {
+                reg_origin.insert(
+                    *r,
+                    if const_set.contains(r) { "const" } else { "other" }.into(),
+                );
+            }
+        }
+        written.extend(dests.iter().copied());
+        written_all.extend(all_dests.iter().copied());
+        // R2b base-register dereference.
+        if matches!(
+            mnemonic,
+            "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" | "str" | "strb" | "strh" | "ldrd" | "strd"
+        ) {
+            if let Some(base) = bracket_base(op_str) {
+                if !written_before.contains(&base) && base <= 3 {
+                    arg_deref.insert(base);
+                }
+                if let Some(v) = stack_loaded.get(&base) {
+                    stack_ptr.insert(*v);
+                }
+                if let Some(v) = spill_loaded.get(&base) {
+                    arg_deref.insert(*v);
+                }
+                if let Some(v) = copy_of.get(&base).copied() {
+                    arg_deref.insert(v);
+                    if two_reg_bracket(op_str) && copy_sub.contains(&base) {
+                        arg_deref_subidx.insert(v);
+                    }
+                }
+            }
+        } else if matches!(
+            mnemonic,
+            "stm" | "stmfd" | "stmia" | "stmdb" | "stmib" | "stmda" | "ldm" | "ldmia" | "ldmfd"
+                | "ldmib" | "ldmda" | "ldmdb"
+        ) {
+            if let Some((name, _)) = reg_token(op_str) {
+                if let Some(base) = reg_num(name) {
+                    if !written_before.contains(&base) && base <= 3 {
+                        arg_deref.insert(base);
+                    }
+                    if let Some(v) = stack_loaded.get(&base) {
+                        stack_ptr.insert(*v);
+                    }
+                    if let Some(v) = spill_loaded.get(&base) {
+                        arg_deref.insert(*v);
+                    }
+                    if let Some(v) = copy_of.get(&base).copied() {
+                        arg_deref.insert(v);
+                    }
+                }
+            }
+        }
+        let mut copy_set: HashSet<u8> = HashSet::new();
+        if matches!(mnemonic, "mov" | "movs") {
+            if let Some((dst_r, src_r)) = reg_reg_exact(op_str) {
+                if let Some(v) = stack_loaded.get(&src_r).copied() {
+                    stack_loaded.insert(dst_r, v);
+                    just_loaded.insert(dst_r);
+                }
+                if let Some(v) = spill_loaded.get(&src_r).copied() {
+                    spill_loaded.insert(dst_r, v);
+                    just_loaded.insert(dst_r);
+                }
+                if let Some(v) = frame_base.get(&src_r).copied() {
+                    frame_base.insert(dst_r, v);
+                    frame_base_set.insert(dst_r);
+                }
+                if src_r <= 3 && !written_before.contains(&src_r) {
+                    copy_of.insert(dst_r, src_r);
+                    copy_set.insert(dst_r);
+                } else if let Some(v) = copy_of.get(&src_r).copied() {
+                    copy_of.insert(dst_r, v);
+                    copy_set.insert(dst_r);
+                    if copy_sub.contains(&src_r) {
+                        copy_sub.insert(dst_r);
+                    }
+                }
+            }
+        }
+        if matches!(mnemonic, "add" | "sub") {
+            if let Some((dst_r, src_r)) = reg_reg_hash(op_str) {
+                {
+                    if mnemonic == "sub" {
+                        let imm = effective_imm(op_str);
+                        if imm.map(|v| v.abs() >= 0x1000).unwrap_or(true) {
+                            // rebasing: no copy evidence
+                        } else if src_r <= 3 && !written_before.contains(&src_r) {
+                            copy_of.insert(dst_r, src_r);
+                            copy_set.insert(dst_r);
+                            copy_sub.insert(dst_r);
+                        } else if let Some(v) = copy_of.get(&src_r).copied() {
+                            copy_of.insert(dst_r, v);
+                            copy_set.insert(dst_r);
+                            copy_sub.insert(dst_r);
+                        } else if let Some(v) = spill_loaded.get(&src_r).copied() {
+                            copy_of.insert(dst_r, v);
+                            copy_set.insert(dst_r);
+                            copy_sub.insert(dst_r);
+                        }
+                    } else if src_r <= 3 && !written_before.contains(&src_r) {
+                        copy_of.insert(dst_r, src_r);
+                        copy_set.insert(dst_r);
+                    } else if let Some(v) = copy_of.get(&src_r).copied() {
+                        copy_of.insert(dst_r, v);
+                        copy_set.insert(dst_r);
+                        if copy_sub.contains(&src_r) {
+                            copy_sub.insert(dst_r);
+                        }
+                    } else if let Some(v) = spill_loaded.get(&src_r).copied() {
+                        copy_of.insert(dst_r, v);
+                        copy_set.insert(dst_r);
+                    }
+                }
+            }
+        }
+        for r in &all_dests {
+            if !just_loaded.contains(r) {
+                stack_loaded.remove(r);
+                spill_loaded.remove(r);
+            }
+            if !copy_set.contains(r) {
+                copy_of.remove(r);
+                copy_sub.remove(r);
+            }
+            if !frame_base_set.contains(r) {
+                frame_base.remove(r);
+            }
+            if !synth_ptr_set.contains(r) {
+                synth_ptr_regs.remove(r);
+                synth_ptr_base.remove(r);
+            }
+        }
+        // Return-value tracking.
+        if dests.contains(&0) {
+            r0_written_any = true;
+            if mnemonic == "mov" && op_str.contains('#') {
+                let imm = parse_imm(op_str);
+                r0_last_kind = if matches!(imm, Some(0 | 1)) { "const01" } else { "other" };
+            } else if mnemonic == "adr" {
+                r0_last_kind = "ptr";
+            } else if mnemonic == "add" && (op_str.contains(", sp") || op_str.contains(", pc")) {
+                r0_last_kind = "ptr";
+            } else {
+                r0_last_kind = "other";
+            }
+        }
+        // Calls.
+        let mut is_call = false;
+        if matches!(mnemonic, "bl" | "blx") {
+            is_call = true;
+        } else if mnemonic == "bx" && op_str.trim() != "lr" {
+            let prev_is_mov_lr_pc = prev_raw_mnemonic
+                .as_deref()
+                .map(|m| base_mnemonic(m) == "mov")
+                .unwrap_or(false)
+                && prev_op_str.as_deref().map(|s| s.trim() == "lr, pc").unwrap_or(false);
+            if prev_is_mov_lr_pc {
+                is_call = true;
+            } else {
+                saw_tailcall = true;
+                for r in 0..=3u8 {
+                    if !written.contains(&r) {
+                        live_at_call.insert(r);
+                    }
+                }
+                break 'outer;
+            }
+        }
+        if is_call {
+            let live_here: Vec<u8> = (0..=3u8).filter(|r| !written.contains(r)).collect();
+            for r in &live_here {
+                live_at_call.insert(*r);
+            }
+            let is_indirect =
+                mnemonic == "bx" || (mnemonic == "blx" && parse_imm(op_str).is_none());
+            if is_indirect {
+                for r in &live_here {
+                    indirect_call_live.insert(*r);
+                }
+                let tgt_reg = reg_num(op_str.trim().split(',').next().unwrap_or("").trim());
+                let tgt_const = tgt_reg
+                    .and_then(|r| known_const.get(&r).copied())
+                    .map(|v| v & 0xFFFFFFFF);
+                let tgt_out = tgt_const
+                    .map(|v| {
+                        v >= 0x10000
+                            && !(pe.image_base as i64 <= v && v < image_end_va(pe))
+                    })
+                    .unwrap_or(false);
+                indirect_call_targets.push((tgt_reg, tgt_const, tgt_out));
+                let tgt_origin = match tgt_reg {
+                    None => "other".to_string(),
+                    Some(r) => {
+                        if let Some(o) = reg_origin.get(&r) {
+                            o.clone()
+                        } else if !written.contains(&r) {
+                            "incoming".into()
+                        } else {
+                            "other".into()
+                        }
+                    }
+                };
+                indirect_call_target_origins.push(tgt_origin);
+            }
+            let mut tgt_here: Option<i64> = None;
+            if matches!(mnemonic, "bl" | "blx") {
+                let tgt_imm = parse_imm(op_str);
+                match tgt_imm {
+                    Some(t) if pe.image_base as i64 <= t && t < image_end_va(pe) => {
+                        tgt_here = Some(t);
+                        call_targets.push(t);
+                    }
+                    _ => {
+                        unresolved_calls += 1;
+                    }
+                }
+            } else if mnemonic == "bx" {
+                unresolved_calls += 1;
+            }
+            call_live.push((tgt_here, live_here));
+            call_const_regs.push((
+                tgt_here,
+                (0..=3u8).filter(|r| known_const.contains_key(r)).collect(),
+            ));
+            call_synth_addr_regs.push((
+                tgt_here,
+                (0..=3u8).filter(|r| synth_ptr_regs.contains(r)).collect(),
+            ));
+            let mut origin_here: Vec<Option<u8>> = Vec::new();
+            for r in 0..=3u8 {
+                if let Some(v) = copy_of.get(&r) {
+                    origin_here.push(Some(*v));
+                } else if let Some(v) = spill_loaded.get(&r) {
+                    origin_here.push(Some(*v));
+                } else if !written.contains(&r) {
+                    origin_here.push(Some(r));
+                } else {
+                    origin_here.push(None);
+                }
+            }
+            call_arg_origin.push((tgt_here, origin_here));
+            let mut bases_here: Vec<(u8, i64)> = Vec::new();
+            let mut synth_sorted: Vec<u8> = synth_ptr_regs.iter().copied().collect();
+            synth_sorted.sort_unstable();
+            for r in synth_sorted {
+                if let Some(b) = synth_ptr_base.get(&r).copied() {
+                    let num = b + sp_delta;
+                    if num < 0 || num % 4 != 0 {
+                        continue;
+                    }
+                    bases_here.push((r, num / 4));
+                }
+            }
+            call_synth_addr_bases.push((tgt_here, bases_here));
+            let mut stores_here: Vec<(i64, String, Option<i64>)> = Vec::new();
+            for (simm, sdelta, sk, sd) in &stack_stores_raw {
+                let off = simm - sdelta + sp_delta;
+                if off >= 0 && off % 4 == 0 {
+                    stores_here.push((off / 4, sk.clone(), *sd));
+                }
+            }
+            call_stack_stores.push((tgt_here, stores_here));
+            written.extend(0..=3u8);
+            for r in 0..=3u8 {
+                known_const.remove(&r);
+                frame_base.remove(&r);
+                copy_of.remove(&r);
+                copy_sub.remove(&r);
+                synth_ptr_regs.remove(&r);
+                synth_ptr_base.remove(&r);
+            }
+            r0_last_kind = "other";
+            r0_written_any = true;
+        }
+        // Returns.
+        let mut is_return = false;
+        if mnemonic == "bx" && op_str.trim() == "lr" {
+            is_return = true;
+        } else if matches!(mnemonic, "pop" | "ldm" | "ldmia" | "ldmfd" | "ldmib" | "ldmda" | "ldmdb")
+            && parse_reg_list(op_str).contains(&15)
+        {
+            is_return = true;
+        } else if mnemonic == "mov" && op_str.trim() == "pc, lr" {
+            is_return = true;
+        }
+        if is_return {
+            oc.saw_return = true;
+            return_kinds.push(r0_last_kind);
+            if matches!(
+                raw_mnemonic,
+                "bx" | "pop" | "ldm" | "ldmia" | "ldmfd" | "ldmib" | "ldmda" | "ldmdb" | "mov"
+            ) {
+                if let Some(snap) = &resume_snap {
+                    let resume = cond_targets.iter().any(|t| {
+                        pe.image_base as i64 + rva < *t
+                            && *t < pe.image_base as i64 + end_rva
+                            && insn_vas.contains(t)
+                    });
+                    if resume {
+                        sp_delta = snap.sp_delta;
+                        written = snap.written.clone();
+                        known_const = snap.known_const.clone();
+                        spill_loaded = snap.spill_loaded.clone();
+                        stack_loaded = snap.stack_loaded.clone();
+                        written_all = snap.written_all.clone();
+                        copy_of = snap.copy_of.clone();
+                        synth_ptr_regs = snap.synth_ptr_regs.clone();
+                        synth_ptr_base = snap.synth_ptr_base.clone();
+                        copy_sub = snap.copy_sub.clone();
+                        prev_raw_mnemonic = Some(raw_mnemonic.to_string());
+                        prev_op_str = Some(op_str.to_string());
+                        continue 'outer;
+                    }
+                }
+                break 'outer;
+            }
+            prev_raw_mnemonic = Some(raw_mnemonic.to_string());
+            prev_op_str = Some(op_str.to_string());
+            continue 'outer;
+        }
+        if raw_mnemonic == "b" && rva_off > 0 {
+            let tgt = branch_target(pe, rva, op_str);
+            let inside = tgt
+                .map(|t| {
+                    pe.image_base as i64 + start <= t && t < pe.image_base as i64 + end_rva
+                })
+                .unwrap_or(false);
+            if !inside {
+                tail_b_target_va = tgt;
+                tail_b_setup_const =
+                    (0..=3u8).filter(|r| known_const.contains_key(r)).collect();
+                tail_b_setup_written =
+                    (0..=3u8).filter(|r| written.contains(r)).collect();
+                break 'outer;
+            }
+        }
+        prev_raw_mnemonic = Some(raw_mnemonic.to_string());
+        prev_op_str = Some(op_str.to_string());
+    }
+
+    oc.frame_bytes = sp_delta;
+    oc.arg_deref = arg_deref.into_iter().collect();
+    oc.arg_deref_subidx = arg_deref_subidx.into_iter().collect();
+    oc.stack_ptr = stack_ptr.into_iter().collect();
+    oc.stack_sources = stack_sources.into_iter().collect();
+    if let Some(m) = read_before_write.iter().max() {
+        oc.argc_reg = Some(*m as i64 + 1);
+    }
+    oc.argc_stack = if max_stack_arg >= 0 { max_stack_arg + 1 } else { 0 };
+    if oc.argc_reg.is_some() || oc.argc_stack != 0 {
+        oc.argc = Some(apcs_total_argc(oc.argc_reg, oc.argc_stack));
+    }
+    oc.rbw_regs = read_before_write.iter().copied().collect();
+    oc.live_at_call = live_at_call.into_iter().collect();
+    oc.indirect_call_live = indirect_call_live.into_iter().collect();
+    oc.indirect_call_targets = indirect_call_targets;
+    oc.indirect_call_target_origins = indirect_call_target_origins;
+    oc.call_live = call_live;
+    oc.call_const_regs = call_const_regs;
+    oc.call_synth_addr_regs = call_synth_addr_regs;
+    oc.call_arg_origin = call_arg_origin;
+    oc.call_synth_addr_bases = call_synth_addr_bases;
+    oc.call_stack_stores = call_stack_stores;
+    oc.tail_b_target_va = tail_b_target_va;
+    oc.tail_b_setup_const = tail_b_setup_const;
+    oc.tail_b_setup_written = tail_b_setup_written;
+    call_targets.sort_unstable();
+    call_targets.dedup();
+    oc.call_targets = call_targets;
+    oc.unresolved_calls = unresolved_calls;
+    oc.marshal_shape = marshal_shape;
+    oc.spill_addrtake_slots = spill_addrtake_slots.into_iter().collect();
+    oc.saw_tailcall = saw_tailcall;
+    oc.n_insns = scanned;
+    oc.sealed_zero = read_before_write.is_empty()
+        && max_stack_arg < 0
+        && !oc.is_thunk
+        && !oc.is_tailcall_alias
+        && oc.live_at_call.is_empty()
+        && !saw_tailcall
+        && oc.saw_return;
+    oc.is_stub = !oc.is_thunk
+        && !oc.is_tailcall_alias
+        && read_before_write.is_empty()
+        && max_stack_arg < 0
+        && oc.saw_return
+        && oc.n_insns <= 8;
+    oc.wrapper_shape = if oc.is_thunk {
+        "thunk".into()
+    } else if oc.is_tailcall_alias {
+        "tailcall-alias".into()
+    } else if oc.is_stub {
+        "stub".into()
+    } else {
+        "none".into()
+    };
+    oc.returns_value = r0_written_any;
+    if !return_kinds.is_empty() {
+        oc.returns_boolish = return_kinds.iter().all(|k| *k == "const01");
+        oc.returns_ptr = return_kinds.iter().all(|k| *k == "ptr");
+    }
+}
+
+/// `mov rD, (sp|r13|fp|r11|r7)` exact -> (dst, base reg num).
+fn mov_frame_base(op: &str) -> Option<(u8, u8)> {
+    let (a, rest) = reg_token(op)?;
+    if !a.starts_with('r') {
+        return None;
+    }
+    let rest = rest.trim_start().strip_prefix(',')?;
+    let (b, rest) = reg_token(rest)?;
+    if !rest.trim().is_empty() {
+        return None;
+    }
+    let base = match b {
+        "sp" | "r13" => 13,
+        "fp" | "r11" => 11,
+        "r7" => 7,
+        _ => return None,
+    };
+    Some((reg_num(a)?, base))
+}
+
+/// `add rD, (sp|r13|fp|r11|r7), #` -> (dst, base reg num).
+fn add_frame_base(op: &str) -> Option<(u8, u8)> {
+    let (a, rest) = reg_token(op)?;
+    if !a.starts_with('r') {
+        return None;
+    }
+    let rest = rest.trim_start().strip_prefix(',')?;
+    let (b, rest) = reg_token(rest)?;
+    let base = match b {
+        "sp" | "r13" => 13,
+        "fp" | "r11" => 11,
+        "r7" => 7,
+        _ => return None,
+    };
+    let rest = rest.trim_start().strip_prefix(',')?.trim_start();
+    if !rest.starts_with('#') {
+        return None;
+    }
+    Some((reg_num(a)?, base))
+}
+
+/// `add rD, (sp|r13), #` -> dst.
+fn add_sp_dest(op: &str) -> Option<u8> {
+    let (dst, base) = add_frame_base(op)?;
+    if base == 13 {
+        Some(dst)
+    } else {
+        None
+    }
+}
+
+/// `mov rD, (sp|r13)` exact -> dst.
+fn mov_sp_dest(op: &str) -> Option<u8> {
+    let (dst, base) = mov_frame_base(op)?;
+    if base == 13 {
+        Some(dst)
+    } else {
+        None
+    }
+}
