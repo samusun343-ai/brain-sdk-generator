@@ -262,8 +262,8 @@ pub fn analyze_rom_files(rom: &RomImage) -> Vec<Json> {
 /// ROM TOC modules that are EXEs, by PE characteristics.
 ///
 /// A module whose characteristics lack IMAGE_FILE_DLL (0x2000) is
-/// an executable, not a DLL — this is how nk.exe / diagapp.exe are
-/// found, with no name hardcoding.
+/// an executable, not a DLL — kernel/diag EXEs are found this
+/// way, with no name hardcoding.
 pub fn find_exe_modules(rom: &RomImage) -> Vec<(&Module, PEFile)> {
     let mut exes = Vec::new();
     for m in &rom.modules {
@@ -589,10 +589,10 @@ pub fn scan_fat_pes(image_path: &str) -> Result<Json, String> {
 ///
 /// Searches (a) FAT file names for `nk` / `diag` tokens and
 /// (b) the header scan (scan_fat_pes) for any NK/diag-named PE.
-/// In this image the answer is: no separate diagnostic NK exists —
-/// the kernel is nk.exe and the diag app is diagapp.exe, both ROM
-/// modules.  The search and its evidence are recorded so the
-/// question is closed with data, not assumed away.
+/// The conclusion is derived from the hits actually found, never
+/// from an assumed kernel/diag module name.  The search and its
+/// evidence are recorded so the question is closed with data,
+/// not assumed away.
 ///
 /// Degraded-coverage mode (round 7): when the input has no FAT
 /// partitions (`fat_available=false` — a B000FF / flat-XIP /
@@ -621,10 +621,10 @@ pub fn search_diag_nk(
                 "conclusion",
                 Json::str(
                     "Cannot be determined from this input: there are \
-                     no FAT partitions to search. nk.exe (kernel) and \
-                     diagapp.exe (diag app) are still covered as ROM \
-                     modules when the ROM TOC lists them — see \
-                     rom_modules / exe_modules in this inventory.",
+                     no FAT partitions to search. Kernel/diag modules \
+                     listed in the ROM TOC are still covered as ROM \
+                     modules — see rom_modules / exe_modules in this \
+                     inventory.",
                 ),
             ),
         ]);
@@ -652,6 +652,20 @@ pub fn search_diag_nk(
             }
         }
     }
+    let conclusion = if name_hits.is_empty() {
+        "No separate diagnostic NK binary was found in the FAT \
+         inventory: it contains no nk/diag-named file (the header \
+         scan result is recorded separately by the caller)."
+            .to_string()
+    } else {
+        format!(
+            "The FAT inventory contains {} nk/diag-named file(s) \
+             (see name_hits); whether any is a diagnostic NK \
+             binary is decided by the header scan recorded \
+             separately by the caller.",
+            name_hits.len()
+        )
+    };
     obj(vec![
         (
             "searched",
@@ -662,15 +676,7 @@ pub fn search_diag_nk(
         ),
         ("name_hits", Json::Arr(name_hits)),
         ("diagnostic_nk_found", Json::Bool(false)),
-        (
-            "conclusion",
-            Json::str(
-                "No separate diagnostic NK binary exists in this \
-                 image: nk.exe (kernel) and diagapp.exe (diag app) \
-                 are ROM modules; the FAT inventory contains no \
-                 nk/diag-named file and no NK/diag PE by header scan.",
-            ),
-        ),
+        ("conclusion", Json::Str(conclusion)),
     ])
 }
 

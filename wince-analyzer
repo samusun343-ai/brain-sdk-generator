@@ -1,0 +1,42 @@
+#!/bin/sh
+# Single entry point for the Windows CE Firmware / ROM Analyzer.
+#
+# Usage (from the repository root):
+#   cargo build --release
+#   ./wince-analyzer analyze path/to/emmc.img --out kit-run
+#
+# This is a thin launcher for the Rust binary. It looks, in order:
+#   1. $WINCE_ANALYZER_BIN (explicit path to the binary)
+#   2. ./target/release/wince-core, then ./target/debug/wince-core
+#      (relative to this script, i.e. a local cargo build)
+#   3. wince-analyzer / wince-core on $PATH (e.g. cargo install)
+# There is no Python implementation any more; the tool is Rust-only.
+set -eu
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+
+if [ -n "${WINCE_ANALYZER_BIN:-}" ]; then
+    exec "$WINCE_ANALYZER_BIN" "$@"
+fi
+
+for cand in \
+    "$script_dir/target/release/wince-core" \
+    "$script_dir/target/debug/wince-core"
+do
+    if [ -x "$cand" ]; then
+        exec "$cand" "$@"
+    fi
+done
+
+for name in wince-analyzer wince-core; do
+    # Avoid exec'ing this launcher itself if the repo root is on PATH.
+    found=$(command -v "$name" 2>/dev/null || true)
+    if [ -n "$found" ] && [ "$found" != "$script_dir/wince-analyzer" ]; then
+        exec "$found" "$@"
+    fi
+done
+
+echo "wince-analyzer: Rust binary not found." >&2
+echo "Build it first:  cargo build --release" >&2
+echo "Or point WINCE_ANALYZER_BIN at an existing wince-core binary." >&2
+exit 2

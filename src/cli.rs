@@ -436,7 +436,7 @@ fn detailed_parse_error(image: &Path, exc: &str) -> String {
             lines.push(
                 "nand probe: geometry is not stored in a raw NAND dump \
                  and a probe alone cannot be trusted; raw NAND dumps \
-                 are refused (see formats/nand.py)"
+                 are refused (use strip-nand with known geometry)"
                     .into(),
             );
         }
@@ -444,7 +444,8 @@ fn detailed_parse_error(image: &Path, exc: &str) -> String {
     lines.push(
         "this tool handles: an eMMC dump (MBR, type-0x10 OS \
          partition), a B000FF .bin, a flat .nb0 / XIP ROM (ECEC \
-         marker in the first 64 MiB); a WM6+ image's XIP part up \
+         marker or structural ROMHDR in the first 64 MiB); a \
+         WM6+ image's XIP part up \
          front is parsed, and its IMGFS filesystem is walked by the \
          coverage stage (scan_imgfs) once the XIP part parses"
             .into(),
@@ -1979,7 +1980,7 @@ fn cmd_analyze(rest: &[String]) -> i32 {
                 "--qemu-pass-evidence",
                 "analyze",
                 "pass the measured-QEMU evidence file, or omit \
-                 --qemu-pass-evidence to use the bundled file",
+                 --qemu-pass-evidence to skip that evidence lane",
             )?;
         }
         if let Some(p) = args.get("qemu-strong-proof") {
@@ -1988,7 +1989,7 @@ fn cmd_analyze(rest: &[String]) -> i32 {
                 "--qemu-strong-proof",
                 "analyze",
                 "pass the measured-QEMU strong-proof file, or omit \
-                 --qemu-strong-proof to use the bundled file",
+                 --qemu-strong-proof to skip that evidence lane",
             )?;
         }
         if let Some(p) = args.get("qemu-split-adjudication") {
@@ -2007,7 +2008,7 @@ fn cmd_analyze(rest: &[String]) -> i32 {
                 "--qemu-arity-evidence",
                 "analyze",
                 "pass the measured-arity evidence file, or omit \
-                 --qemu-arity-evidence to use the bundled file",
+                 --qemu-arity-evidence to skip that evidence lane",
             )?;
         }
         if let Some(p) = args.get("retdec-argc") {
@@ -2169,8 +2170,8 @@ fn cmd_infer(rest: &[String]) -> i32 {
         bool_flag("no-dynamic-registration"),
         bool_flag("no-wrapper-forward-argc"),
         bool_flag("no-zeroarg-twin"),
-        // Rust-only evidence lanes (no Python CLI flag; the Python
-        // engine loaded these from bundled files when present).
+        // Additional evidence lanes (explicit per-image files only;
+        // nothing is bundled).
         flag("resolutions"),
         flag("qemu-slot-passthrough"),
         flag("qemu-suspend-enum"),
@@ -2192,7 +2193,7 @@ fn cmd_infer(rest: &[String]) -> i32 {
                 "--qemu-pass-evidence",
                 "infer",
                 "pass the measured-QEMU evidence file, or omit \
-                 --qemu-pass-evidence to use the bundled file",
+                 --qemu-pass-evidence to skip that evidence lane",
             )?;
         }
         if let Some(p) = args.get("qemu-arity-evidence") {
@@ -2201,7 +2202,7 @@ fn cmd_infer(rest: &[String]) -> i32 {
                 "--qemu-arity-evidence",
                 "infer",
                 "pass the measured-arity evidence file, or omit \
-                 --qemu-arity-evidence to use the bundled file",
+                 --qemu-arity-evidence to skip that evidence lane",
             )?;
         }
         if let Some(p) = args.get("qemu-strong-proof") {
@@ -2210,7 +2211,7 @@ fn cmd_infer(rest: &[String]) -> i32 {
                 "--qemu-strong-proof",
                 "infer",
                 "pass the measured-QEMU strong-proof file, or omit \
-                 --qemu-strong-proof to use the bundled file",
+                 --qemu-strong-proof to skip that evidence lane",
             )?;
         }
         if let Some(p) = args.get("qemu-split-adjudication") {

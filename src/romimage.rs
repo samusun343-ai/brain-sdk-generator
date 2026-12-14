@@ -384,7 +384,9 @@ fn parse_romhdr(data: &[u8], off: i64) -> Option<RomHeader> {
 /// Primary path: the ECEC marker's own fields close the loop
 /// (`physfirst + (romhdr_off - region_start) == pTOC`). Fallback: a
 /// structural scan for a ROMHDR whose TOC resolves printable module
-/// names including `nk.exe` (pre-CE3 images carry no ECEC marker).
+/// names, a majority of them executable (`.dll` / `.exe`) names
+/// (pre-CE3 images carry no ECEC marker). No specific module name
+/// is required: a kernel image need not be called `nk.exe`.
 pub fn resolve_regions(data: &[u8]) -> Vec<(RomHeader, usize, u64)> {
     let mut regions = Vec::new();
     for (ecec_off, ptoc_va, roff_field) in find_ecec(data) {
@@ -435,7 +437,10 @@ pub fn resolve_regions(data: &[u8]) -> Vec<(RomHeader, usize, u64)> {
     regions
 }
 
-fn find_romhdr_structural(data: &[u8]) -> Option<(usize, u64, u32)> {
+/// Structural ROMHDR scan (ECEC-less / pre-CE3 images). Also used
+/// by input-kind detection so such a flat ROM is classified
+/// `flat-xip`, not `unknown`.
+pub fn find_romhdr_structural(data: &[u8]) -> Option<(usize, u64, u32)> {
     let n = data.len();
     if n <= ROMHDR_SIZE {
         return None;
@@ -451,7 +456,8 @@ fn find_romhdr_structural(data: &[u8]) -> Option<(usize, u64, u32)> {
                         let load_base = hdr.physfirst as i64;
                         let toc_start = off + ROMHDR_SIZE;
                         let mut names_ok = true;
-                        let mut have_nk = false;
+                        let mut checked = 0usize;
+                        let mut executable_names = 0usize;
                         for i in 0..hdr.nummods.min(32) as usize {
                             let e = toc_start + i * TOCENTRY_SIZE;
                             if e + TOCENTRY_SIZE > n {
@@ -471,11 +477,22 @@ fn find_romhdr_structural(data: &[u8]) -> Option<(usize, u64, u32)> {
                                 names_ok = false;
                                 break;
                             }
-                            if name.to_lowercase() == "nk.exe" {
-                                have_nk = true;
+                            checked += 1;
+                            let lower = name.to_lowercase();
+                            if lower.ends_with(".dll") || lower.ends_with(".exe") {
+                                executable_names += 1;
                             }
                         }
-                        if names_ok && have_nk {
+                        // Structural acceptance, no module-name
+                        // literal: every checked TOC name resolved
+                        // to printable ASCII and a majority are
+                        // executable module names. Random data
+                        // satisfying the ROMHDR field checks plus
+                        // up to 32 in-range filename VAs resolving
+                        // to such names is not a plausible false
+                        // positive; an image whose kernel module
+                        // has some other name is still found.
+                        if names_ok && checked > 0 && executable_names * 2 > checked {
                             return Some((
                                 off,
                                 load_base as u64,
@@ -1593,7 +1610,7 @@ fn parse_extensions(
 
 /// Model identification string from the ROM's own header record.
 ///
-/// The Brain XIP ROM family carries a fixed-width ASCII record in
+/// Some XIP ROM families carry a fixed-width ASCII record in
 /// the ROM header area holding manufacturer, model, version and
 /// platform. Found by SCAN, never by a hardcoded offset or model
 /// name: the first run of uppercase/digits/spaces/dashes (>= 32
@@ -1901,6 +1918,45 @@ mod tests {
             put32(&mut data, pad + 8, 0x1000);
             assert_eq!(find_ecec(&data), vec![(pad, 0x8020_0000, 0x1000)], "pad {pad}");
         }
+    }
+
+    /// Synthetic pre-CE3-style image: ROMHDR + TOC, no ECEC marker.
+    fn structural_image(names: &[&str]) -> Vec<u8> {
+        let physfirst: u32 = 0x8000_0000;
+        let mut data = vec![0u8; 0x4000];
+        let hdr_off = 0x1000usize;
+        put32(&mut data, hdr_off + 8, physfirst);
+        put32(&mut data, hdr_off + 12, physfirst + 0x4000);
+        put32(&mut data, hdr_off + 16, names.len() as u32);
+        let mut name_off = 0x2000usize;
+        for (i, name) in names.iter().enumerate() {
+            let e = hdr_off + ROMHDR_SIZE + i * TOCENTRY_SIZE;
+            put32(&mut data, e + 0x10, physfirst + name_off as u32);
+            data[name_off..name_off + name.len()].copy_from_slice(name.as_bytes());
+            name_off += name.len() + 1;
+        }
+        data
+    }
+
+    #[test]
+    fn structural_scan_needs_no_specific_kernel_name() {
+        // No nk.exe anywhere: executable-name majority suffices.
+        let data = structural_image(&["kernel.dll", "coredll.dll", "gwes.exe"]);
+        let regions = resolve_regions(&data);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].1, 0x1000);
+        // The historical shape still resolves.
+        let data = structural_image(&["nk.exe", "coredll.dll"]);
+        assert_eq!(resolve_regions(&data).len(), 1);
+    }
+
+    #[test]
+    fn structural_scan_rejects_non_executable_names() {
+        let data = structural_image(&["readme.txt", "data.bin", "notes.txt"]);
+        assert!(resolve_regions(&data).is_empty());
+        // A minority of executable names is not enough either.
+        let data = structural_image(&["a.dll", "b.txt", "c.txt"]);
+        assert!(resolve_regions(&data).is_empty());
     }
 
     #[test]

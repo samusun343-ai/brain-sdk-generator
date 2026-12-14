@@ -1,13 +1,13 @@
-//! Golden-comparison / census driver for stage 1.
+//! Binary entry point.
 //!
-//! Usage:
-//!   wince-core dump <dir>    JSON per module file in <dir>
-//!                            (PE fields, exports, imports, pdata)
-//!   wince-core census <dir>  mnemonic counts over all .pdata
-//!                            function bodies (ARM state)
-//!
-//! Output shape matches the Python golden dump used to verify the
-//! port; this binary is a measurement harness, not the final CLI.
+//! The product subcommands (analyze / extract / infer / generate /
+//! verify / coverage / info / strip-nand) dispatch to
+//! `wince_core::cli`. The remaining subcommands (dump, census,
+//! trap, dyn, fp, own, tr, rom, proto, dispatch, round30, fw,
+//! modscan, analyze-harness, analyze-all, infer-sig, callsites,
+//! stub, words, link, naming, pseudo-one) are measurement /
+//! differential harnesses kept from development; they are not
+//! part of the documented CLI surface (see docs/usage.md).
 
 use std::collections::BTreeMap;
 use std::io::Write;

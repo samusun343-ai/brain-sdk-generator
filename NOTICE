@@ -1,0 +1,72 @@
+Third-party components
+======================
+
+This tool is licensed under the MIT License (see LICENSE).
+It uses the third-party components below. No third-party
+source code is copied into this tree.
+
+1. ghidra-decompiler 2.1.0 (build-time dependency, default feature)
+--------------------------------------------------------------------
+The default build includes feature `ghidra-rust`, which links
+the pure-Rust ghidra-decompiler crate for in-process targeted
+decompilation.
+
+  License: Apache License 2.0
+  Source:  https://crates.io/crates/ghidra-decompiler
+
+The crate and its transitive dependencies are fetched by Cargo
+at build time; their license texts ship with the crate sources
+in the Cargo registry cache / vendored directory. The crate's
+own NOTICE states:
+
+  ghidra-decompiler
+
+  This crate is a Rust port of the Ghidra decompiler and embeds
+  SLEIGH language files from Ghidra (commit d6192cb3f9,
+  https://github.com/NationalSecurityAgency/ghidra).
+
+  Ghidra
+
+  This product includes software developed at National
+  Security Agency (https://www.nsa.gov)
+
+  Portions of this product were created by the U.S. Government
+  and not subject to U.S. copyright protections under
+  17 U.S.C.
+
+  The remaining portions are copyright their respective authors
+  and have been contributed under the terms of one or more open
+  source licenses, and made available to you under the terms of
+  those licenses. (See the crate's LICENSE file.)
+
+Building with `--no-default-features` removes this dependency
+entirely (the decompiler agreement lane is then inert).
+
+2. RetDec (optional, run-time subprocess only)
+----------------------------------------------
+RetDec is not a build dependency, is not bundled with this
+tool, and no RetDec code is included in this tree. When a
+`retdec-decompiler` executable is present on the host (found
+via $WINCE_RETDEC, $PATH, ~/opt/retdec/bin, or /opt/retdec/bin)
+the tool runs it as a separate subprocess on modules extracted
+from the input image itself, and reads its output as one
+agreement witness. When it is absent, that lane simply does
+not fire; use `--no-internal-retdec` to disable it explicitly.
+
+  RetDec license: MIT License, Copyright (c) 2017 Avast Software
+  Source: https://github.com/avast/retdec
+
+Anyone redistributing RetDec itself must comply with its
+license and its bundled third-party notices; this tool does
+not redistribute it.
+
+3. Optional host tools (subprocess only, not bundled)
+----------------------------------------------------
+- clang (default `clang-18`, `--clang` to change): used by the
+  verify stage to syntax-check generated headers. Absent clang
+  is reported as `skipped`, never as a pass.
+- mdir (mtools): used only for the opt-in `--cross-check` of
+  FAT totals.
+
+Everything else in this tree is original work under the
+license in LICENSE.

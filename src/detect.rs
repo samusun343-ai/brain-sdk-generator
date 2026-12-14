@@ -4,7 +4,7 @@
 
 use crate::b000ff::B000FF_MAGIC;
 use crate::model::Json;
-use crate::romimage::{find_ecec, parse_mbr};
+use crate::romimage::{find_ecec, find_romhdr_structural, parse_mbr};
 use std::io::{Read, Seek, SeekFrom, Write};
 
 pub const ECEC_SCAN_LIMIT: u64 = 64 << 20;
@@ -152,6 +152,17 @@ fn scan_ecec(path: &str, size: u64) -> Result<bool, String> {
         pos += (data.len() - overlap) as u64;
     }
     Ok(false)
+}
+
+/// ECEC-less (pre-CE3) flat ROM: structural ROMHDR scan over the
+/// first ECEC_SCAN_LIMIT bytes, same bound as the ECEC scan.
+fn scan_structural_romhdr(path: &str, size: u64) -> Result<bool, String> {
+    let limit = size.min(ECEC_SCAN_LIMIT) as usize;
+    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut data = vec![0u8; limit];
+    let n = f.read(&mut data).map_err(|e| e.to_string())?;
+    data.truncate(n);
+    Ok(find_romhdr_structural(&data).is_some())
 }
 
 fn str_arr(items: &[String]) -> Json {
@@ -308,6 +319,29 @@ pub fn detect_input(path: &str) -> Result<Json, String> {
             "plausible ECEC marker (pTOC VA in the CE kernel range) within the first {} MiB",
             ECEC_SCAN_LIMIT >> 20
         ));
+        result.set("kind", Json::str("flat-xip"));
+        result.set("degraded", Json::Bool(true));
+        result.set("mbr_partitions", Json::Null);
+        result.set("imgfs", Json::Null);
+        result.set("nand_probe", Json::Null);
+        result.set(
+            "not_examined",
+            Json::Arr(vec![fat_not_examined(), boot_not_examined()]),
+        );
+        finish(&mut result, &tried, &evidence);
+        return Ok(result);
+    }
+    tried.push(format!(
+        "structural ROMHDR scan (ECEC-less ROM) in the first {} MiB",
+        ECEC_SCAN_LIMIT >> 20
+    ));
+    if scan_structural_romhdr(path, size)? {
+        evidence.push(
+            "ROMHDR whose TOC resolves printable module names, a \
+             majority of them executable (.dll/.exe) names; no ECEC \
+             marker (pre-CE3-style flat ROM)"
+                .into(),
+        );
         result.set("kind", Json::str("flat-xip"));
         result.set("degraded", Json::Bool(true));
         result.set("mbr_partitions", Json::Null);
@@ -862,4 +896,38 @@ pub fn probe_nand_geometry(path: &str) -> Result<Json, String> {
             Json::str("A probe is not an identification: geometry is not stored in a NAND dump, several geometries can divide one size, and this probe cannot distinguish a dump with OOB stripped from one with OOB present, identify the ECC algorithm, or find the bad-block / FTL remap tables.  Parsing a raw NAND dump from a probe alone would silently mis-align everything after the first page on a wrong guess, so this tool refuses to parse raw NAND dumps.  What parsing would need: caller-supplied geometry, an OOB strip + bad-block skip, and a real dump with known geometry to verify against."),
         ),
     ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_structural_rom_without_ecec_or_nk() {
+        // Synthetic pre-CE3-style flat ROM: ROMHDR + TOC, no ECEC
+        // marker, no nk.exe. Must classify flat-xip, not unknown.
+        let physfirst: u32 = 0x8000_0000;
+        let names: [&[u8]; 3] = [b"kernel.dll", b"coredll.dll", b"gwes.exe"];
+        let mut data = vec![0u8; 0x4000];
+        let hdr = 0x1000usize;
+        data[hdr + 8..hdr + 12].copy_from_slice(&physfirst.to_le_bytes());
+        data[hdr + 12..hdr + 16]
+            .copy_from_slice(&(physfirst + 0x4000).to_le_bytes());
+        data[hdr + 16..hdr + 20]
+            .copy_from_slice(&(names.len() as u32).to_le_bytes());
+        let mut name_off = 0x2000usize;
+        for (i, name) in names.iter().enumerate() {
+            let e = hdr + 84 + i * 32;
+            data[e + 0x10..e + 0x14]
+                .copy_from_slice(&(physfirst + name_off as u32).to_le_bytes());
+            data[name_off..name_off + name.len()].copy_from_slice(name);
+            name_off += name.len() + 1;
+        }
+        let path = std::env::temp_dir()
+            .join(format!("wince-detect-synth-{}.bin", std::process::id()));
+        std::fs::write(&path, &data).unwrap();
+        let det = detect_input(&path.to_string_lossy()).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(det.get("kind").and_then(|v| v.as_str()), Some("flat-xip"));
+    }
 }

@@ -1,5 +1,13 @@
 //! SD additional-app builders.
 //!
+//! Scope note: this module implements one device family's
+//! SD additional-app folder format (the layout its shell
+//! scans for). It is a library helper only — no CLI subcommand
+//! reaches it and the analyze/infer/generate pipeline does not
+//! depend on it — so other devices simply do not use it. The
+//! screen size is a caller parameter, never a baked-in model
+//! property.
+//!
 //! An additional app on SD is a folder containing four files:
 //!
 //! ```text

@@ -1,12 +1,13 @@
-//! wince-core: Rust migration stage 1 foundation for the Windows
-//! CE Firmware / ROM Analyzer.
+//! wince-core: the Windows CE Firmware / ROM Analyzer.
 //!
-//! Contains the PE32 parser, the WinCE .pdata reader and pure-Rust
-//! ARMv5TEJ/Thumb-1 decoders, ported from the Python formats layer
-//! with identical semantics and golden-checked against it on the
-//! input image. Hot inference layers migrate onto this crate in
-//! later stages; the final form is a single binary with no Python
-//! dependency.
+//! A single Rust crate (library + `wince-analyzer`/`wince-core`
+//! binary) with no Python dependency: image formats (MBR, XIP
+//! ROM, B000FF, FAT, IMGFS, PE32, WinCE .pdata), pure-Rust
+//! ARM/Thumb decoders, the export-signature inference engine,
+//! kit generation and verification, and the CLI. The engine was
+//! originally developed in Python and ported module by module
+//! with golden-checked identical semantics; comments naming the
+//! Python original are provenance for that port.
 
 pub mod analyze_module;
 pub mod infer;

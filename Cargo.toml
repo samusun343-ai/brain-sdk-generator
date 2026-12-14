@@ -1,0 +1,49 @@
+[package]
+name = "wince-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Windows CE Firmware / ROM Analyzer: turns a Windows CE device firmware dump into a per-device SDK kit (headers and .def files) inferred from the image itself"
+
+# The product CLI. `cargo install --path .` installs this name;
+# the same binary is also built as `wince-core` (the crate name),
+# which the ./wince-analyzer launcher script in the repo root
+# execs from a local target/ build.
+[[bin]]
+name = "wince-analyzer"
+path = "src/main.rs"
+
+[[bin]]
+name = "wince-core"
+path = "src/main.rs"
+
+# The default build includes the `ghidra-rust` feature: the
+# pure-Rust ghidra-decompiler crate (Apache-2.0, see NOTICE)
+# for in-process targeted decompilation.  There is no Java
+# Ghidra subprocess; the own-engine signature gate covers what
+# Ghidra full mode used to supply.  Building the default
+# configuration therefore needs the crate (and its transitive
+# dependencies) from crates.io at build time, or a vendored
+# copy (`cargo vendor`); the resulting binary is ~19MB and
+# needs no network or Java at run time.
+# `--no-default-features` builds offline from this tree alone
+# with no external dependencies, but then the decompiler
+# agreement lane is inert (summary reason
+# "ghidra-rust-feature-disabled") and usable counts drop;
+# see README.md for the measured difference.
+#
+# RetDec is NOT a build dependency and no RetDec code is in
+# this tree: when a retdec-decompiler executable is present on
+# the host it is run as a subprocess on modules extracted from
+# the input image (see NOTICE).  Without it that agreement
+# lane simply does not fire.
+
+[features]
+default = ["ghidra-rust"]
+ghidra-rust = ["dep:ghidra-decompiler"]
+
+[dependencies]
+ghidra-decompiler = { version = "=2.1.0", optional = true, default-features = false, features = ["arm"] }
+
+[profile.release]
+opt-level = 3
