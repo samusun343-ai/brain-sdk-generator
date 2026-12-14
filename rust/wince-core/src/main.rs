@@ -242,6 +242,15 @@ fn fp(dir: &str) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(|s| s.as_str()) {
+        Some(
+            "analyze" | "extract" | "infer" | "generate" | "verify"
+            | "coverage" | "info" | "strip-nand",
+        ) => {
+            std::process::exit(wince_core::cli::main(&args[1..]));
+        }
+        Some("link") => link_cli(&args),
+        Some("naming") => naming_cli(&args),
+        Some("pseudo-one") => pseudo_one(&args),
         Some("dump") => dump(args.get(2).expect("dir")),
         Some("census") => census(args.get(2).expect("dir")),
         Some("trap") => trap(args.get(2).expect("dir"), args.get(3).expect("names")),
@@ -271,7 +280,7 @@ fn main() {
             args.get(7).map(|s| s.as_str()).unwrap_or("fresh"),
         ),
         Some("modscan") => modscan(args.get(2).expect("emmc")),
-        Some("analyze") => analyze(args.get(2).expect("emmc")),
+        Some("analyze-harness") => analyze(args.get(2).expect("emmc")),
         Some("analyze-all") => analyze_all(args.get(2).expect("emmc")),
         Some("infer-sig") => infer_sig(args.get(2).expect("emmc")),
         Some("callsites") => callsites(args.get(2).expect("emmc")),
@@ -294,8 +303,9 @@ fn main() {
             }
         }
         _ => {
-            eprintln!("usage: wince-core <dump|census> <module-dir>");
-            std::process::exit(2);
+            // Unknown / missing subcommand: the product CLI's
+            // argparse-style error (exit 2).
+            std::process::exit(wince_core::cli::main(&args[1..]));
         }
     }
 }
@@ -1580,4 +1590,271 @@ fn infer_sig(emmc: &str) {
         analyses.len(), total, usable, ce_version, t_analyze,
         t0.elapsed().as_secs_f64() - t_analyze);
     println!("{}", results.to_compact());
+}
+
+/// `infer` subcommand: run_inference CLI (mirrors
+/// `extract/infer_run.py` flags; evidence files are explicit
+/// paths only, never bundled).
+fn pseudo_one(args: &[String]) {
+    let emmc = args.get(2).expect("emmc");
+    let mlow = args.get(3).expect("module");
+    let key = args.get(4).expect("export");
+    let filed: Option<i64> = args.get(5).and_then(|s| s.parse().ok());
+    let rom = wince_core::romimage::parse_emmc(emmc, None)
+        .expect("parse_emmc");
+    let all_extras = wince_core::extras::collect_extra_modules(emmc, &rom);
+    let mut module_pe: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for m in &rom.modules {
+        if seen.insert(m.name.to_lowercase()) {
+            module_pe.push((m.name.to_lowercase(), m.pe.clone()));
+        }
+    }
+    for e in all_extras
+        .iter()
+        .filter(|e| e.shipped && e.exports > 0)
+        .chain(all_extras.iter().filter(|e| e.shipped && e.exports == 0))
+    {
+        if seen.insert(e.name.to_lowercase()) {
+            module_pe.push((e.name.to_lowercase(), e.pe.clone()));
+        }
+    }
+    let obs = wince_core::pseudo::debug_observe(&module_pe, mlow, key, filed);
+    println!("{}", obs.to_pretty(true, false));
+}
+
+/// Parse `--flag value` / `--flag=value` / boolean flags after the
+/// subcommand; returns (positionals, [(name, Option<value>)]).
+fn parse_flags(
+    args: &[String],
+    bool_flags: &[&str],
+) -> (Vec<String>, Vec<(String, Option<String>)>) {
+    let mut positionals = Vec::new();
+    let mut flags: Vec<(String, Option<String>)> = Vec::new();
+    let mut i = 2usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if let Some(flag) = arg.strip_prefix("--") {
+            let (name, inline_val) = match flag.split_once('=') {
+                Some((n, v)) => (n.to_string(), Some(v.to_string())),
+                None => (flag.to_string(), None),
+            };
+            if bool_flags.contains(&name.as_str()) {
+                flags.push((name, None));
+            } else {
+                let value = match inline_val {
+                    Some(v) => Some(v),
+                    None => {
+                        i += 1;
+                        args.get(i).cloned()
+                    }
+                };
+                flags.push((name, value));
+            }
+        } else {
+            positionals.push(arg.clone());
+        }
+        i += 1;
+    }
+    (positionals, flags)
+}
+
+fn flag_value<'a>(
+    flags: &'a [(String, Option<String>)],
+    name: &str,
+) -> Option<&'a str> {
+    flags
+        .iter()
+        .rev()
+        .find(|(n, _)| n == name)
+        .and_then(|(_, v)| v.as_deref())
+}
+
+/// `link` subcommand: mirrors `sdk/pelink.py` main.
+fn link_cli(args: &[String]) {
+    let (positionals, flags) = parse_flags(args, &["dll"]);
+    if positionals.len() < 2 {
+        eprintln!(
+            "usage: wince-core link <obj> <out> --def-dir DIR [--dll] [--entry SYM] [--exports a,b] [--base 0x10000] [--dll-override NAME=DLL.dll]... [--preferred-dll DLL.dll]"
+        );
+        std::process::exit(2);
+    }
+    let mut opts = wince_core::pelink::LinkOptions::default();
+    for (name, value) in &flags {
+        match name.as_str() {
+            "dll" => opts.dll = true,
+            "entry" => {
+                opts.entry_sym =
+                    value.clone().unwrap_or_else(|| "WinMain".into())
+            }
+            "exports" => {
+                opts.export_names = value
+                    .as_deref()
+                    .unwrap_or("")
+                    .split(',')
+                    .filter(|e| !e.is_empty())
+                    .map(|e| e.to_string())
+                    .collect()
+            }
+            "base" => {
+                let text = value.as_deref().unwrap_or("0x10000");
+                opts.base = parse_int_auto(text).unwrap_or(0x10000) as u32;
+            }
+            "def-dir" => opts.def_dir = value.clone(),
+            "dll-override" => {
+                let item = value.as_deref().unwrap_or("");
+                match item.split_once('=') {
+                    Some((name, dllname)) => {
+                        opts.dll_overrides
+                            .insert(name.to_string(), dllname.to_string());
+                    }
+                    None => {
+                        eprintln!(
+                            "--dll-override expects NAME=DLL.dll, got {item:?}"
+                        );
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "preferred-dll" => opts.preferred_dll = value.clone(),
+            other => {
+                eprintln!("unknown flag: --{other}");
+                std::process::exit(2);
+            }
+        }
+    }
+    if opts.def_dir.is_none() {
+        eprintln!("link: --def-dir is required");
+        std::process::exit(2);
+    }
+    if let Err(e) =
+        wince_core::pelink::link(&positionals[0], &positionals[1], &opts)
+    {
+        eprintln!("link failed: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn parse_int_auto(text: &str) -> Option<i64> {
+    let t = text.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        i64::from_str_radix(hex, 16).ok()
+    } else {
+        t.parse().ok()
+    }
+}
+
+/// `naming` subcommand: mirrors `naming/engine.py` main.
+fn naming_cli(args: &[String]) {
+    let (_positionals, flags) = parse_flags(args, &[]);
+    let convention = flag_value(&flags, "convention")
+        .unwrap_or(wince_core::naming::DEFAULT_CONVENTION)
+        .to_string();
+    let inference_path = match flag_value(&flags, "inference") {
+        Some(p) => p.to_string(),
+        None => {
+            eprintln!(
+                "usage: wince-core naming --inference PATH [--convention hungarian|own-dialect] [--exports module:export,...] [--out PATH]"
+            );
+            std::process::exit(2);
+        }
+    };
+    let exports_arg = flag_value(&flags, "exports").unwrap_or("");
+    let out_path = flag_value(&flags, "out").unwrap_or("");
+    let text = match std::fs::read_to_string(&inference_path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("naming failed: {e}");
+            std::process::exit(1);
+        }
+    };
+    let inference = match wince_core::model::Json::parse(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("naming failed: {e}");
+            std::process::exit(1);
+        }
+    };
+    let wanted: Option<std::collections::HashSet<(String, String)>> =
+        if exports_arg.is_empty() {
+            None
+        } else {
+            Some(
+                exports_arg
+                    .split(',')
+                    .map(|item| item.trim())
+                    .filter(|item| !item.is_empty())
+                    .filter_map(|item| {
+                        item.split_once(':')
+                            .map(|(m, e)| (m.to_string(), e.to_string()))
+                    })
+                    .collect(),
+            )
+        };
+    let mut lines: Vec<String> = Vec::new();
+    for (module, exports) in inference.fields() {
+        for (export_name, record) in exports.fields() {
+            if let Some(wanted) = &wanted {
+                if !wanted.contains(&(module.clone(), export_name.clone())) {
+                    continue;
+                }
+            }
+            let evidence: Vec<String> = record
+                .get("sig_evidence")
+                .and_then(|v| v.as_arr())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let rec = wince_core::naming::NamingRecord {
+                prototype: record
+                    .get("prototype")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                sig_confidence: record
+                    .get("sig_confidence")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("none")
+                    .to_string(),
+                sig_evidence: evidence,
+                sig_source: record
+                    .get("sig_source")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                ghidra_prototype: record
+                    .get("ghidra_prototype")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                name: String::new(),
+            };
+            match wince_core::naming::name_prototype(
+                &rec,
+                &convention,
+                module,
+                export_name,
+            ) {
+                Ok(named) => {
+                    lines.push(named.format_comment());
+                    lines.push(named.declaration());
+                    lines.push(String::new());
+                }
+                Err(e) => {
+                    eprintln!("naming failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+    let text = lines.join("\n");
+    if out_path.is_empty() {
+        print!("{text}");
+    } else if let Err(e) = std::fs::write(out_path, text) {
+        eprintln!("naming failed: {e}");
+        std::process::exit(1);
+    }
 }

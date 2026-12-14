@@ -848,7 +848,7 @@ fn trace_body(mod_: &Mod, name: &Option<String>) -> (Option<u32>, Option<i64>) {
     }
 }
 
-fn twin_of(name: &str) -> String {
+pub(crate) fn twin_of(name: &str) -> String {
     match name.strip_prefix("k.") {
         Some(rest) => rest.to_string(),
         None => format!("k.{name}"),
@@ -1078,4 +1078,607 @@ pub fn derive_from_mods(mods: &[Mod]) -> Derivation {
     }
     drv.applied = true;
     drv
+}
+
+// ---------------------------------------------------------------------------
+// apply half (apply_trap_dispatch)
+// ---------------------------------------------------------------------------
+
+use crate::infer::{fs, obj};
+use crate::model::{parse_prototype, Json};
+use crate::scan::scan_function_owncode;
+
+fn reg_name(r: u8) -> String {
+    match r {
+        12 => "ip".to_string(),
+        13 => "sp".to_string(),
+        14 => "lr".to_string(),
+        15 => "pc".to_string(),
+        n => format!("r{n}"),
+    }
+}
+
+pub(crate) fn stub_purity(mod_: &Mod, name: &str) -> (bool, String) {
+    let e = match mod_.exports.get(&Some(name.to_string())) {
+        Some(e) => e,
+        None => return (false, "no-export".into()),
+    };
+    let rva = e.rva & !1;
+    let end = mod_.func_end(rva);
+    if mod_.pe.rva_to_offset(rva).is_none() {
+        return (false, "no-off".into());
+    }
+    let mut branch_reg: Option<String> = None;
+    let mut written: HashSet<String> = HashSet::new();
+    let mut calls = 0;
+    for ins in disasm(mod_, mod_.base.wrapping_add(rva), mod_.base.wrapping_add(end)) {
+        let mn = ins.mnemonic.as_str();
+        if mn == "bx" {
+            branch_reg = ins.rm.map(reg_name);
+            break;
+        }
+        if mn == "bl" || mn == "blx" {
+            calls += 1;
+        }
+        if matches!(
+            mn,
+            "mov" | "ldr" | "add" | "sub" | "and" | "orr" | "eor" | "mvn" | "rsb"
+                | "lsl" | "lsr" | "asr" | "ror"
+        ) {
+            if let Some(rd) = ins.rd {
+                written.insert(reg_name(rd));
+            }
+        }
+    }
+    if calls != 0 {
+        return (false, format!("calls={calls}"));
+    }
+    let branch_reg = match branch_reg {
+        Some(b) => b,
+        None => return (false, "no-bx".into()),
+    };
+    let mut bad: Vec<&String> = written
+        .iter()
+        .filter(|w| matches!(w.as_str(), "r0" | "r1" | "r2" | "r3") && *w != &branch_reg)
+        .collect();
+    if !bad.is_empty() {
+        bad.sort();
+        let inner: Vec<String> = bad.iter().map(|w| format!("'{w}'")).collect();
+        return (false, format!("writes [{}]", inner.join(", ")));
+    }
+    (true, format!("branch={branch_reg}"))
+}
+
+pub(crate) fn is_const_stub(
+    mod_: &Mod,
+    va: u32,
+    is_stub: bool,
+    n_insns: usize,
+    live_at_call_empty: bool,
+) -> bool {
+    if !is_stub || n_insns > 3 {
+        return false;
+    }
+    if !live_at_call_empty {
+        return false;
+    }
+    let rva = va.wrapping_sub(mod_.base);
+    let end = mod_.func_end(rva);
+    if mod_.pe.rva_to_offset(rva).is_none() {
+        return false;
+    }
+    let mut saw_const = false;
+    for ins in disasm(mod_, mod_.base.wrapping_add(rva), mod_.base.wrapping_add(end)) {
+        let mn = ins.mnemonic.as_str();
+        if mn == "bx" {
+            break;
+        }
+        if mn == "ldr" || mn == "bl" || mn == "blx" {
+            return false;
+        }
+        if mn == "mov" && ins.rd == Some(0) && ins.imm.is_some() {
+            saw_const = true;
+        }
+    }
+    saw_const
+}
+
+pub(crate) fn solid_argc(
+    is_thunk: bool,
+    floor: Option<i64>,
+    live_at_call: &[u8],
+    stack: i64,
+    returns_value: bool,
+) -> Option<i64> {
+    if is_thunk {
+        return None;
+    }
+    if stack != 0 {
+        return None;
+    }
+    if let Some(floor) = floor {
+        if live_at_call.iter().all(|l| (*l as i64) < floor) {
+            return Some(floor);
+        }
+        return None;
+    }
+    if live_at_call.is_empty() && returns_value {
+        return Some(0);
+    }
+    None
+}
+
+fn hex(v: u32) -> String {
+    format!("{v:#x}")
+}
+
+/// The Python `drv` summary dict as Json (private `_rows` etc.
+/// already removed, as apply returns it).
+pub fn derivation_summary_json(drv: &Derivation) -> Json {
+    let mut fields: Vec<(&str, Json)> = vec![("applied", Json::Bool(drv.applied))];
+    if let Some(h) = &drv.handler {
+        fields.push(("handler_va", Json::str(&hex(h.va))));
+        fields.push(("trap_base", Json::str(&hex(h.base))));
+        fields.push(("trap_range", Json::str(&hex(h.range))));
+        fields.push(("index_off", Json::str(&hex(h.index_off))));
+        fields.push(("index_shift", Json::int(h.shift)));
+    }
+    if let Some(r) = &drv.resolver {
+        fields.push(("resolver_va", Json::str(&hex(r.va))));
+        fields.push(("u_mask", Json::str(&format!("{:#x}", r.u_mask))));
+        fields.push(("bucket_mask", Json::str(&format!("{:#x}", r.bucket_mask))));
+        fields.push(("bucket_shift", Json::str(&format!("{:#x}", r.bucket_shift))));
+        fields.push(("server_id_off", Json::str(&format!("{:#x}", r.server_id_off))));
+        fields.push(("count_off", Json::str(&format!("{:#x}", r.count_off))));
+        fields.push(("ptrtable_va", Json::str(&hex(r.ptrtable_va))));
+    }
+    if let Some(l) = &drv.loader {
+        fields.push(("loader_va", Json::str(&hex(l.va))));
+        fields.push(("info_off", Json::str(&format!("{:#x}", l.info_off))));
+        fields.push(("entry_shift", Json::str(&format!("{:#x}", l.entry_shift))));
+        fields.push(("argc_mask", Json::str(&format!("{:#x}", l.argc_mask))));
+    }
+    if let Some(v) = drv.helper_va {
+        fields.push(("helper_va", Json::str(&hex(v))));
+    }
+    if let Some(v) = drv.table_a_off {
+        fields.push(("tableA_off", Json::str(&format!("{v:#x}"))));
+    }
+    if let Some(v) = drv.table_b_off {
+        fields.push(("tableB_off", Json::str(&format!("{v:#x}"))));
+    }
+    if drv.descriptors != 0 || drv.applied {
+        fields.push(("descriptors", Json::int(drv.descriptors as i64)));
+        fields.push((
+            "registered_buckets",
+            Json::Arr(drv.registered.keys().map(|b| Json::int(*b)).collect()),
+        ));
+        fields.push((
+            "registration_conflicts",
+            Json::Arr(
+                drv.conflicts
+                    .iter()
+                    .map(|c| {
+                        let mut f: Vec<(&str, Json)> = vec![
+                            ("slot", Json::int(c.slot)),
+                            ("va", Json::str(&hex(c.va))),
+                        ];
+                        if let Some(other) = c.other_va {
+                            f.push(("other_va", Json::str(&hex(other))));
+                        }
+                        if let Some(slots) = &c.other_slots {
+                            f.push((
+                                "other_slots",
+                                Json::Arr(slots.iter().map(|s| Json::int(*s)).collect()),
+                            ));
+                        }
+                        f.push(("reason", Json::str(c.reason)));
+                        obj(f)
+                    })
+                    .collect(),
+            ),
+        ));
+        fields.push((
+            "unregistered_descriptors",
+            Json::Arr(
+                drv.unregistered
+                    .iter()
+                    .map(|(va, sid, sig)| {
+                        obj(vec![
+                            ("va", Json::str(&hex(*va))),
+                            ("server_id", Json::int(*sid as i64)),
+                            ("sig", Json::str(sig)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ));
+    }
+    if !drv.rows.is_empty() || drv.applied {
+        fields.push(("census_rows", Json::int(drv.rows.len() as i64)));
+        fields.push(("census_valid", Json::int(drv.census_valid as i64)));
+        fields.push(("census_invalid", Json::int(drv.census_invalid as i64)));
+        fields.push((
+            "census_out_of_scope",
+            Json::int(drv.census_out_of_scope as i64),
+        ));
+        fields.push((
+            "invalid_rows",
+            Json::Arr(
+                drv.invalid_rows
+                    .iter()
+                    .map(|(m, n, b, u)| {
+                        obj(vec![
+                            ("module", Json::str(m)),
+                            (
+                                "name",
+                                n.as_ref().map(|s| Json::str(s)).unwrap_or(Json::Null),
+                            ),
+                            ("bucket", Json::int(*b)),
+                            ("u", Json::int(*u)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ));
+    }
+    if let Some(reason) = &drv.reason {
+        fields.push(("reason", Json::str(reason)));
+    }
+    obj(fields)
+}
+
+pub fn apply_trap_dispatch(
+    results: &mut Json,
+    modules: &[(String, Vec<u8>)],
+) -> (Vec<Json>, Vec<Json>, Json) {
+    let mods: Vec<Mod> = modules
+        .iter()
+        .filter_map(|(name, data)| Mod::new(name.clone(), data.clone()))
+        .collect();
+    apply_trap_dispatch_with_mods(results, &mods)
+}
+
+pub fn apply_trap_dispatch_with_mods(
+    results: &mut Json,
+    mods: &[Mod],
+) -> (Vec<Json>, Vec<Json>, Json) {
+    let drv = derive_from_mods(mods);
+    apply_trap_dispatch_derived(results, mods, &drv)
+}
+
+pub fn apply_trap_dispatch_derived(
+    results: &mut Json,
+    mods: &[Mod],
+    drv: &Derivation,
+) -> (Vec<Json>, Vec<Json>, Json) {
+    let mut changes = Vec::new();
+    let mut held = Vec::new();
+    if !drv.applied {
+        let reason = drv
+            .reason
+            .clone()
+            .unwrap_or_else(|| "derivation failed".into());
+        return (
+            changes,
+            vec![obj(vec![("reason", Json::str(&reason))])],
+            derivation_summary_json(drv),
+        );
+    }
+    let loader = drv.loader.as_ref().unwrap();
+    let esz = 1u32 << loader.entry_shift;
+    let argc_mask = loader.argc_mask;
+    let mod_by_name: HashMap<&str, &Mod> =
+        mods.iter().map(|m| (m.name.as_str(), m)).collect();
+    let mut names_per_trap: HashMap<(i64, i64), HashSet<String>> = HashMap::new();
+    for r in &drv.rows {
+        if let Some(name) = &r.name {
+            names_per_trap
+                .entry((r.bucket, r.u))
+                .or_default()
+                .insert(name.clone());
+        }
+    }
+    let mut mult: HashMap<(i64, u32), Vec<i64>> = HashMap::new();
+    for (b, d) in &drv.registered {
+        let om_b = match mod_by_name.get(d.table_b_owner.as_str()) {
+            Some(m) => *m,
+            None => continue,
+        };
+        for u in 0..d.count as i64 {
+            if let Some(impl_va) = om_b.dw(d.table_b.wrapping_add((u as u32) * 4)) {
+                if impl_va != 0 {
+                    mult.entry((*b, impl_va)).or_default().push(u);
+                }
+            }
+        }
+    }
+    let res_by_lower: HashMap<String, String> = results
+        .fields()
+        .iter()
+        .map(|(k, _)| (k.to_lowercase(), k.clone()))
+        .collect();
+    for r in &drv.rows {
+        let d = match drv.registered.get(&r.bucket) {
+            Some(d) => d,
+            None => continue,
+        };
+        let mod_ = &r.module;
+        let name = match &r.name {
+            Some(n) => n,
+            None => continue,
+        };
+        let rkey = match res_by_lower.get(&mod_.to_lowercase()) {
+            Some(k) => k.clone(),
+            None => continue,
+        };
+        let ent = match results.get(&rkey).and_then(|m| m.get(name)).cloned() {
+            Some(e) => e,
+            None => continue,
+        };
+        if fs(&ent, "export_kind") == Some("data")
+            || ent.get("is_forwarder").map(|v| v.truthy()).unwrap_or(false)
+        {
+            continue;
+        }
+        let name_lower = name.to_lowercase();
+        if ["printf", "scanf", "snprintf", "wsprintf"]
+            .iter()
+            .any(|p| name_lower.contains(p))
+        {
+            held.push(obj(vec![
+                ("module", Json::str(mod_)),
+                ("export", Json::str(name)),
+                ("reason", Json::str("variadic family")),
+            ]));
+            continue;
+        }
+        let tier = fs(&ent, "sig_confidence").unwrap_or("").to_string();
+        if tier != "none" && tier != "low" {
+            continue;
+        }
+        let m = match mod_by_name.get(mod_.as_str()) {
+            Some(m) => *m,
+            None => continue,
+        };
+        let (pure, why) = stub_purity(m, name);
+        if !pure {
+            held.push(obj(vec![
+                ("module", Json::str(mod_)),
+                ("export", Json::str(name)),
+                ("reason", Json::str(&format!("impure stub: {why}"))),
+            ]));
+            continue;
+        }
+        let tw = twin_of(mod_);
+        if let Some(tmod) = mod_by_name.get(tw.as_str()) {
+            let (tpure, twhy) = stub_purity(tmod, name);
+            if !tpure {
+                held.push(obj(vec![
+                    ("module", Json::str(mod_)),
+                    ("export", Json::str(name)),
+                    ("reason", Json::str(&format!("impure twin stub: {twhy}"))),
+                ]));
+                continue;
+            }
+        }
+        let u = r.u;
+        if u >= d.count as i64 {
+            held.push(obj(vec![
+                ("module", Json::str(mod_)),
+                ("export", Json::str(name)),
+                ("reason", Json::str("u >= descriptor count")),
+            ]));
+            continue;
+        }
+        let om_b = mod_by_name.get(d.table_b_owner.as_str()).copied();
+        let om_i = mod_by_name.get(d.info_owner.as_str()).copied();
+        let impl_va = om_b.and_then(|m| m.dw(d.table_b.wrapping_add((u as u32) * 4)));
+        let impl_va = match impl_va {
+            Some(v) if v != 0 => v,
+            _ => {
+                held.push(obj(vec![
+                    ("module", Json::str(mod_)),
+                    ("export", Json::str(name)),
+                    ("reason", Json::str("no impl in table")),
+                ]));
+                continue;
+            }
+        };
+        if mult.get(&(r.bucket, impl_va)).map(|v| v.len()).unwrap_or(0) != 1 {
+            held.push(obj(vec![
+                ("module", Json::str(mod_)),
+                ("export", Json::str(name)),
+                ("reason", Json::str("impl shared in table")),
+            ]));
+            continue;
+        }
+        if names_per_trap
+            .get(&(r.bucket, u))
+            .map(|s| s.len())
+            .unwrap_or(0)
+            != 1
+        {
+            held.push(obj(vec![
+                ("module", Json::str(mod_)),
+                ("export", Json::str(name)),
+                ("reason", Json::str("trap shared by several API names")),
+            ]));
+            continue;
+        }
+        let oc = om_b.map(|m| {
+            let rva = impl_va.wrapping_sub(m.base);
+            let end = m.func_end(rva);
+            scan_function_owncode(&m.pe, &m.data, rva, end, false)
+        });
+        let (is_thunk, is_stub, n_insns, live_at_call, floor, stack, returns_value) =
+            match &oc {
+                Some(oc) => (
+                    oc.is_thunk,
+                    oc.is_stub,
+                    oc.n_insns,
+                    oc.live_at_call.clone(),
+                    oc.argc,
+                    oc.argc_stack,
+                    oc.returns_value,
+                ),
+                None => (false, false, 99, Vec::new(), None, 0, false),
+            };
+        if is_thunk {
+            held.push(obj(vec![
+                ("module", Json::str(mod_)),
+                ("export", Json::str(name)),
+                ("reason", Json::str("impl is thunk")),
+            ]));
+            continue;
+        }
+        if let Some(m) = om_b {
+            if is_const_stub(m, impl_va, is_stub, n_insns, live_at_call.is_empty()) {
+                held.push(obj(vec![
+                    ("module", Json::str(mod_)),
+                    ("export", Json::str(name)),
+                    ("reason", Json::str("impl is constant stub")),
+                ]));
+                continue;
+            }
+        }
+        let e0 = om_i.and_then(|m| m.dw(d.info.wrapping_add((u as u32) * esz)));
+        let e1 = om_i.and_then(|m| m.dw(d.info.wrapping_add((u as u32) * esz + 4)));
+        let info = e0.map(|v| (v as i64) & argc_mask);
+        let info_sane = e1 == Some(0) && info.is_some();
+        let solid = solid_argc(is_thunk, floor, &live_at_call, stack, returns_value);
+        let (adopted, source): (i64, &'static str) = if let Some(solid) = solid {
+            if info_sane && info != Some(solid) {
+                held.push(obj(vec![
+                    ("module", Json::str(mod_)),
+                    ("export", Json::str(name)),
+                    (
+                        "reason",
+                        Json::str(&format!("solid {} != info {}", solid, info.unwrap())),
+                    ),
+                ]));
+                continue;
+            }
+            if !info_sane && e1.is_some() && e1 != Some(0) {
+                held.push(obj(vec![
+                    ("module", Json::str(mod_)),
+                    ("export", Json::str(name)),
+                    ("reason", Json::str("info entry corrupt, solid held")),
+                ]));
+                continue;
+            }
+            (solid, "solid-impl")
+        } else if info_sane {
+            let info = info.unwrap();
+            if let Some(f) = floor {
+                if f > info {
+                    held.push(obj(vec![
+                        ("module", Json::str(mod_)),
+                        ("export", Json::str(name)),
+                        (
+                            "reason",
+                            Json::str(&format!("impl floor {f} > info {info}")),
+                        ),
+                    ]));
+                    continue;
+                }
+            }
+            if (info <= 4 && stack != 0) || (info > 4 && stack != info - 4) {
+                held.push(obj(vec![
+                    ("module", Json::str(mod_)),
+                    ("export", Json::str(name)),
+                    (
+                        "reason",
+                        Json::str(&format!("stack mismatch for info {info}")),
+                    ),
+                ]));
+                continue;
+            }
+            (info, "info")
+        } else {
+            held.push(obj(vec![
+                ("module", Json::str(mod_)),
+                ("export", Json::str(name)),
+                ("reason", Json::str("no solid impl argc and no sane info")),
+            ]));
+            continue;
+        };
+        let (ret, types, kargc) = parse_prototype(
+            fs(&ent, "prototype").unwrap_or("").trim_end_matches(';'),
+        );
+        if types.iter().any(|t| t == "...") {
+            held.push(obj(vec![
+                ("module", Json::str(mod_)),
+                ("export", Json::str(name)),
+                ("reason", Json::str("variadic filed prototype")),
+            ]));
+            continue;
+        }
+        if kargc.map(|k| k as i64) == Some(adopted) && tier == "medium" {
+            continue;
+        }
+        let adopted_usize = adopted.max(0) as usize;
+        let new_types: Vec<String> = if adopted_usize < types.len() {
+            types[..adopted_usize].to_vec()
+        } else {
+            let mut v = types.clone();
+            v.extend(std::iter::repeat("DWORD".to_string()).take(adopted_usize - types.len()));
+            v
+        };
+        let ret_str = ret.as_deref().unwrap_or("None");
+        let new_proto = if adopted == 0 {
+            format!("{ret_str} {name}(void);")
+        } else {
+            let args: Vec<String> = new_types
+                .iter()
+                .enumerate()
+                .map(|(i, t)| format!("{t} a{i}"))
+                .collect();
+            format!("{ret_str} {name}({});", args.join(", "))
+        };
+        let old_proto = ent.get("prototype").cloned().unwrap_or(Json::Null);
+        let new_tier = if tier == "none" || tier == "low" {
+            "medium"
+        } else {
+            tier.as_str()
+        };
+        if let Some(e) = results.get_mut(&rkey).and_then(|m| m.get_mut(name)) {
+            e.set("prototype", Json::str(&new_proto));
+            e.set("sig_confidence", Json::str(new_tier));
+            let tags: Vec<String> = e
+                .get("sig_tags")
+                .and_then(|t| t.as_arr())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !tags.iter().any(|t| t == "round27:trap-dispatch") {
+                let mut tags = tags;
+                tags.push("round27:trap-dispatch".to_string());
+                e.set(
+                    "sig_tags",
+                    Json::Arr(tags.into_iter().map(Json::Str).collect()),
+                );
+            }
+        }
+        changes.push(obj(vec![
+            ("module", Json::str(mod_)),
+            ("export", Json::str(name)),
+            ("old_prototype", old_proto),
+            ("new_prototype", Json::str(&new_proto)),
+            ("old_tier", Json::str(&tier)),
+            ("new_tier", Json::str(new_tier)),
+            ("trap", Json::str(&hex(r.trap))),
+            ("bucket", Json::int(r.bucket)),
+            ("u", Json::int(u)),
+            ("impl", Json::str(&hex(impl_va))),
+            ("adopted_argc", Json::int(adopted)),
+            ("source", Json::str(source)),
+            ("info_argc", info.map(Json::int).unwrap_or(Json::Null)),
+            ("impl_floor", floor.map(Json::int).unwrap_or(Json::Null)),
+        ]));
+    }
+    (changes, held, derivation_summary_json(drv))
 }

@@ -27,6 +27,25 @@ fn bad(fat_type: u32) -> u32 {
     }
 }
 
+/// Python `datetime(y, mo, d)` validity: month lengths + leap
+/// years (e.g. Feb 29 on a non-leap year is invalid, not a date).
+pub fn valid_ymd(y: u32, mo: u32, d: u32) -> bool {
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let month_days = match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return false,
+    };
+    d >= 1 && d <= month_days
+}
+
 /// `fat_datetime`: (year, month, day, hour, minute, second).
 pub fn fat_datetime(date_word: u16, time_word: u16) -> Option<(u32, u32, u32, u32, u32, u32)> {
     if date_word == 0 || time_word == 0 {
@@ -42,7 +61,7 @@ pub fn fat_datetime(date_word: u16, time_word: u16) -> Option<(u32, u32, u32, u3
         ((time_word >> 5) & 0x3F) as u32,
         ((time_word & 0x1F) * 2) as u32,
     );
-    if !(1..=12).contains(&mo) || d == 0 || d > 31 || h > 23 || mi > 59 || s > 59 {
+    if !valid_ymd(y, mo, d) || h > 23 || mi > 59 || s > 59 {
         return None;
     }
     Some((y, mo, d, h, mi, s))
@@ -363,7 +382,7 @@ impl FatVolume {
         Ok(chain)
     }
 
-    fn read_cluster(&mut self, cluster: u32) -> FatResult<Vec<u8>> {
+    pub fn read_cluster(&mut self, cluster: u32) -> FatResult<Vec<u8>> {
         let sec = self.boot.cluster_to_sector(cluster);
         self.read_at(
             sec * self.boot.bytes_per_sector as u64,
@@ -371,7 +390,7 @@ impl FatVolume {
         )
     }
 
-    fn read_clusters(&mut self, chain: &[u32]) -> FatResult<Vec<u8>> {
+    pub fn read_clusters(&mut self, chain: &[u32]) -> FatResult<Vec<u8>> {
         let mut out = Vec::new();
         for c in chain {
             out.extend_from_slice(&self.read_cluster(*c)?);
@@ -459,7 +478,7 @@ impl FatVolume {
                     ((adate >> 5) & 0x0F) as u32,
                     (adate & 0x1F) as u32,
                 );
-                if (1..=12).contains(&mo) && d >= 1 && d <= 31 {
+                if valid_ymd(y, mo, d) {
                     Some((y, mo, d))
                 } else {
                     None

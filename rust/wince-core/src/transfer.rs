@@ -98,6 +98,65 @@ pub struct ImageSet {
 }
 
 impl ImageSet {
+    /// `build_image_set`: ROM modules overwrite va_map entries
+    /// (later module wins); extras are skipped when the name is
+    /// already present and only setdefault into va_map.
+    pub fn build(
+        rom_modules: Vec<(String, Vec<u8>)>,
+        extras: Vec<(String, Vec<u8>)>,
+    ) -> Self {
+        let mut mods: HashMap<String, ModuleImage> = HashMap::new();
+        let mut va_map: HashMap<u32, (String, u32, String)> = HashMap::new();
+        for (name, data) in rom_modules {
+            let key = name.to_lowercase();
+            if let Some(img) = ModuleImage::new(key.clone(), data) {
+                for e in &img.pe.exports {
+                    if e.forwarder.is_none() {
+                        let va = img.pe.image_base.wrapping_add(e.rva & !1);
+                        va_map.insert(
+                            va,
+                            (
+                                key.clone(),
+                                e.rva & !1,
+                                e.name.clone().unwrap_or_else(|| {
+                                    format!("Ordinal_{}", e.ordinal)
+                                }),
+                            ),
+                        );
+                    }
+                }
+                mods.insert(key, img);
+            }
+        }
+        for (name, data) in extras {
+            let key = name.to_lowercase();
+            if mods.contains_key(&key) {
+                continue;
+            }
+            if let Some(img) = ModuleImage::new(key.clone(), data) {
+                for e in &img.pe.exports {
+                    if e.forwarder.is_none() {
+                        let va = img.pe.image_base.wrapping_add(e.rva & !1);
+                        va_map.entry(va).or_insert_with(|| {
+                            (
+                                key.clone(),
+                                e.rva & !1,
+                                e.name.clone().unwrap_or_else(|| {
+                                    format!("Ordinal_{}", e.ordinal)
+                                }),
+                            )
+                        });
+                    }
+                }
+                mods.insert(key, img);
+            }
+        }
+        ImageSet {
+            modules: mods,
+            va_map,
+        }
+    }
+
     pub fn from_modules(modules: Vec<(String, Vec<u8>)>) -> Self {
         let mut mods: HashMap<String, ModuleImage> = HashMap::new();
         let mut va_map: HashMap<u32, (String, u32, String)> = HashMap::new();

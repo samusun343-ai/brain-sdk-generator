@@ -3183,6 +3183,16 @@ pub fn infer_signatures(
     resolutions: &BTreeMap<(String, String), Json>,
     ce_version: Option<(i64, i64)>,
 ) -> Json {
+    infer_signatures_with_stats(analyses_in, resolutions, ce_version).0
+}
+
+/// As `infer_signatures`, also returning the joint-fixpoint pass
+/// stats (the Python StateStore `joint_fixpoint` pass stats).
+pub fn infer_signatures_with_stats(
+    analyses_in: &[Json],
+    resolutions: &BTreeMap<(String, String), Json>,
+    ce_version: Option<(i64, i64)>,
+) -> (Json, Json) {
     let rename_map = forwarder_rename_map(analyses_in);
     let (analyses, renamed) = if !rename_map.is_empty() {
         apply_forwarder_rename(analyses_in, &rename_map)
@@ -3315,9 +3325,10 @@ pub fn infer_signatures(
         apply_stream_driver_family_rule(&mut results, ce_version);
     }
     apply_twin_transfer_rule(&mut results, None, None, None);
-    crate::joint::apply_joint_fixpoint_pass(&analyses, &mut results);
+    let (_joint_changes, joint_stats) =
+        crate::joint::apply_joint_fixpoint_pass(&analyses, &mut results);
     apply_single_site_strong_promotion(&mut results);
     apply_dyninv_static_rule(&mut results, &analyses);
     apply_alias_prefix_rule(&mut results, &analyses);
-    results
+    (results, joint_stats)
 }

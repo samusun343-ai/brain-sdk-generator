@@ -43,6 +43,99 @@ impl Json {
         out
     }
 
+
+    /// Python `json.dumps(obj, sort_keys=True)` (compact separators
+    /// differ; cache files only need parse-equivalence).
+    pub fn to_sorted_compact(&self) -> String {
+        let mut out = String::new();
+        self.write_sorted(&mut out);
+        out
+    }
+
+    fn write_sorted(&self, out: &mut String) {
+        match self {
+            Json::Arr(items) => {
+                out.push('[');
+                for (i, v) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    v.write_sorted(out);
+                }
+                out.push(']');
+            }
+            Json::Obj(fields) => {
+                let mut sorted: Vec<&(String, Json)> = fields.iter().collect();
+                sorted.sort_by(|a, b| a.0.cmp(&b.0));
+                out.push('{');
+                for (i, (k, v)) in sorted.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&crate::json::esc(k));
+                    out.push(':');
+                    v.write_sorted(out);
+                }
+                out.push('}');
+            }
+            _ => self.write(out),
+        }
+    }
+
+    /// Python `json.dump(obj, indent=1, sort_keys=..., ensure_ascii=...)`.
+    pub fn to_pretty(&self, sort_keys: bool, ensure_ascii: bool) -> String {
+        let mut out = String::new();
+        self.write_pretty(&mut out, 0, sort_keys, ensure_ascii);
+        out
+    }
+
+    fn write_pretty(&self, out: &mut String, level: usize, sort_keys: bool, ensure_ascii: bool) {
+        match self {
+            Json::Arr(items) => {
+                if items.is_empty() {
+                    out.push_str("[]");
+                    return;
+                }
+                out.push_str("[\n");
+                for (i, v) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(",\n");
+                    }
+                    out.push_str(&" ".repeat(level + 1));
+                    v.write_pretty(out, level + 1, sort_keys, ensure_ascii);
+                }
+                out.push('\n');
+                out.push_str(&" ".repeat(level));
+                out.push(']');
+            }
+            Json::Obj(fields) => {
+                if fields.is_empty() {
+                    out.push_str("{}");
+                    return;
+                }
+                let mut ordered: Vec<&(String, Json)> = fields.iter().collect();
+                if sort_keys {
+                    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+                }
+                out.push_str("{\n");
+                for (i, (k, v)) in ordered.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(",\n");
+                    }
+                    out.push_str(&" ".repeat(level + 1));
+                    out.push_str(&esc_maybe_ascii(k, ensure_ascii));
+                    out.push_str(": ");
+                    v.write_pretty(out, level + 1, sort_keys, ensure_ascii);
+                }
+                out.push('\n');
+                out.push_str(&" ".repeat(level));
+                out.push('}');
+            }
+            Json::Str(s) => out.push_str(&esc_maybe_ascii(s, ensure_ascii)),
+            _ => self.write(out),
+        }
+    }
+
     fn write(&self, out: &mut String) {
         match self {
             Json::Null => out.push_str("null"),
@@ -656,4 +749,32 @@ mod tests {
             vec!["unsigned long".to_string(), "DWORD *".to_string()]
         );
     }
+}
+
+fn esc_maybe_ascii(s: &str, ensure_ascii: bool) -> String {
+    if !ensure_ascii {
+        return crate::json::esc(s);
+    }
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x7f => out.push(c),
+            c => {
+                let mut buf = [0u16; 2];
+                for unit in c.encode_utf16(&mut buf) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
+        }
+    }
+    out.push('"');
+    out
 }

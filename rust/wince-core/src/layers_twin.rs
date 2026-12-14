@@ -1,0 +1,1808 @@
+//! Twin / round-10 / round-11 layers: Rust port of
+//! `extract/round10_correctness.py` (M1 cap, deref guard,
+//! effective owncode argc), `extract/round11_twin.py`,
+//! `layers/twin_owncode_agreement.py`,
+//! `layers/twin_type_transfer.py`,
+//! `layers/twin_jumpthrough_adjudication.py` and
+//! `layers/twin_ceiling.py`.
+
+use crate::infer::{
+    evidence_of, farr, fb, fi, fs, is_mangled_data_export, obj, resolve_ordinal_key,
+    set_evidence, sorted_keys, stream_entry_verb,
+};
+use crate::layers_agree::owncode_map;
+use crate::model::{parse_prototype, Json};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+const BLOCK_TAGS: &[&str] = &[
+    "ghidra:disagree",
+    "sealed-vs-sites-conflict",
+    "stub-shaped-caps",
+    "round10:held",
+    "round11:held",
+    "dispute",
+    "conflict",
+];
+
+fn blocked_tags(evidence: &[String]) -> bool {
+    evidence
+        .iter()
+        .any(|t| BLOCK_TAGS.iter().any(|b| t.contains(b)))
+}
+
+pub fn effective_owncode_argc(own: Option<&Json>) -> Option<i64> {
+    let own = own.filter(|o| o.truthy())?;
+    if fb(own, "is_stub") || fb(own, "is_thunk") || fb(own, "is_tailcall_alias") {
+        return None;
+    }
+    if fb(own, "sealed_zero") {
+        return None;
+    }
+    if !farr(own, "jumpthrough_call_live").is_empty() {
+        return None;
+    }
+    let argc = fi(own, "argc");
+    if argc.is_none() {
+        if let Some(a) = fi(own, "alias_argc") {
+            return Some(a);
+        }
+        return None;
+    }
+    let argc = argc.unwrap();
+    let fwd: Vec<i64> = farr(own, "passthrough_forwarded")
+        .iter()
+        .filter_map(|v| v.as_i64())
+        .collect();
+    if !fwd.is_empty() {
+        return Some(argc.max(fwd.iter().max().unwrap() + 1));
+    }
+    Some(argc)
+}
+
+fn is_variadic(key: &str, prototype: &str) -> bool {
+    if prototype.contains("...") {
+        return true;
+    }
+    let low = key.to_lowercase();
+    ["printf", "scanf", "snprintf", "wsprintf"]
+        .iter()
+        .any(|p| low.contains(p))
+}
+
+fn build_prototype_r10(name: &str, ret: &str, types: &[String]) -> String {
+    let head = if ret.ends_with('*') {
+        format!("{ret}{name}")
+    } else {
+        format!("{ret} {name}")
+    };
+    if types.is_empty() {
+        return format!("{head}(void);");
+    }
+    let args: Vec<String> = types
+        .iter()
+        .enumerate()
+        .map(|(i, t)| format!("{t} a{i}"))
+        .collect();
+    format!("{head}({});", args.join(", "))
+}
+
+// ---------------------------------------------------------------------------
+// round10: M1 cap + deref guard
+// ---------------------------------------------------------------------------
+
+const M1_SUPPORT_PREFIXES: &[&str] = &[
+    "callsites:",
+    "layers:",
+    "proto-correct:",
+    "transfer-read:",
+    "joint:",
+    "qemu",
+    "twin",
+    "round8:p8",
+    "wrapper-forward",
+    "v5:source:",
+    "forwarder:",
+];
+
+pub fn apply_m1_cap(results: &mut Json, analyses: &[Json]) -> Vec<Json> {
+    let owncode = owncode_map(analyses);
+    let mut changes = Vec::new();
+    for mod_ in sorted_keys(results) {
+        let keys = sorted_keys(results.get(&mod_).unwrap());
+        for key in keys {
+            let entry = results.get(&mod_).unwrap().get(&key).unwrap().clone();
+            if !matches!(fs(&entry, "sig_confidence"), Some("high") | Some("medium")) {
+                continue;
+            }
+            if fs(&entry, "export_kind") == Some("data") {
+                continue;
+            }
+            let proto = fs(&entry, "prototype").unwrap_or("").trim_end_matches(';');
+            let (ret, types, argc) = parse_prototype(proto);
+            let argc = match argc {
+                Some(a) if a > 0 => a as i64,
+                _ => continue,
+            };
+            if is_variadic(&key, proto) {
+                continue;
+            }
+            let evidence = evidence_of(&entry);
+            if evidence.iter().any(|t| {
+                t.contains("forwarder") || t.contains("thunk") || t.contains("tailcall-alias")
+            }) {
+                continue;
+            }
+            if stream_entry_verb(&key).is_some() {
+                continue;
+            }
+            if evidence
+                .iter()
+                .any(|t| M1_SUPPORT_PREFIXES.iter().any(|p| t.starts_with(p)))
+            {
+                continue;
+            }
+            let eff = effective_owncode_argc(
+                owncode.get(&(mod_.to_lowercase(), key.clone())).copied(),
+            );
+            let eff = match eff {
+                Some(e) if e < argc => e,
+                _ => continue,
+            };
+            let new_types: Vec<String> = types.iter().take(eff as usize).cloned().collect();
+            let new_proto =
+                build_prototype_r10(&key, ret.as_deref().unwrap_or("DWORD"), &new_types);
+            let tag = "round10:m1-cap";
+            let mut ev = evidence.clone();
+            if !ev.iter().any(|t| t == tag) {
+                ev.push(tag.to_string());
+            }
+            changes.push(obj(vec![
+                ("module", Json::str(&mod_)),
+                ("export", Json::str(&key)),
+                ("mechanism", Json::str("m1-cap")),
+                (
+                    "old_prototype",
+                    entry.get("prototype").cloned().unwrap_or(Json::Null),
+                ),
+                ("new_prototype", Json::str(&new_proto)),
+                (
+                    "old_tier",
+                    entry.get("sig_confidence").cloned().unwrap_or(Json::Null),
+                ),
+                (
+                    "new_tier",
+                    entry.get("sig_confidence").cloned().unwrap_or(Json::Null),
+                ),
+                ("effective_owncode_argc", Json::int(eff)),
+            ]));
+            if let Some(e) = results.get_mut(&mod_).and_then(|m| m.get_mut(&key)) {
+                e.set("prototype", Json::str(&new_proto));
+                set_evidence(e, ev);
+            }
+        }
+    }
+    changes
+}
+
+fn deref_positions(own: Option<&Json>) -> BTreeSet<i64> {
+    let mut out = BTreeSet::new();
+    let own = match own.filter(|o| o.truthy()) {
+        Some(o) => o,
+        None => return out,
+    };
+    let alias_used = fi(own, "argc").is_none() && fi(own, "alias_argc").is_some();
+    let (deref_key, stack_key) = if alias_used {
+        ("alias_arg_deref", "alias_stack_ptr")
+    } else {
+        ("arg_deref", "stack_ptr")
+    };
+    for p in farr(own, deref_key) {
+        if let Some(v) = p.as_i64() {
+            out.insert(v);
+        }
+    }
+    for slot in farr(own, stack_key) {
+        if let Some(v) = slot.as_i64() {
+            out.insert(4 + v);
+        }
+    }
+    out
+}
+
+pub fn apply_deref_guard(results: &mut Json, analyses: &[Json]) -> Vec<Json> {
+    let owncode = owncode_map(analyses);
+    let mut changes = Vec::new();
+    for mod_ in sorted_keys(results) {
+        let keys = sorted_keys(results.get(&mod_).unwrap());
+        for key in keys {
+            let entry = results.get(&mod_).unwrap().get(&key).unwrap().clone();
+            if fs(&entry, "export_kind") == Some("data") {
+                continue;
+            }
+            let proto = fs(&entry, "prototype").unwrap_or("").trim_end_matches(';');
+            let (ret, types, argc) = parse_prototype(proto);
+            if argc.map(|a| a == 0).unwrap_or(true) || types.is_empty() {
+                continue;
+            }
+            let evidence = evidence_of(&entry);
+            if evidence.iter().any(|t| t == "callsites:const1-refutes-ptr") {
+                continue;
+            }
+            let positions =
+                deref_positions(owncode.get(&(mod_.to_lowercase(), key.clone())).copied());
+            if positions.is_empty() {
+                continue;
+            }
+            let fixed: Vec<i64> = positions
+                .iter()
+                .copied()
+                .filter(|p| *p >= 0 && (*p as usize) < types.len() && types[*p as usize] == "DWORD")
+                .collect();
+            if fixed.is_empty() {
+                continue;
+            }
+            let mut new_types = types.clone();
+            for p in &fixed {
+                new_types[*p as usize] = "LPVOID".to_string();
+            }
+            let new_proto =
+                build_prototype_r10(&key, ret.as_deref().unwrap_or("DWORD"), &new_types);
+            let tag = "round10:deref-guard";
+            let mut ev = evidence.clone();
+            if !ev.iter().any(|t| t == tag) {
+                ev.push(tag.to_string());
+            }
+            changes.push(obj(vec![
+                ("module", Json::str(&mod_)),
+                ("export", Json::str(&key)),
+                ("mechanism", Json::str("deref-guard")),
+                (
+                    "old_prototype",
+                    entry.get("prototype").cloned().unwrap_or(Json::Null),
+                ),
+                ("new_prototype", Json::str(&new_proto)),
+                (
+                    "old_tier",
+                    entry.get("sig_confidence").cloned().unwrap_or(Json::Null),
+                ),
+                (
+                    "new_tier",
+                    entry.get("sig_confidence").cloned().unwrap_or(Json::Null),
+                ),
+                (
+                    "positions",
+                    Json::Arr(fixed.iter().map(|p| Json::int(*p)).collect()),
+                ),
+            ]));
+            if let Some(e) = results.get_mut(&mod_).and_then(|m| m.get_mut(&key)) {
+                e.set("prototype", Json::str(&new_proto));
+                set_evidence(e, ev);
+            }
+        }
+    }
+    changes
+}
+
+// ---------------------------------------------------------------------------
+// shared twin helpers
+// ---------------------------------------------------------------------------
+
+pub fn build_site_argcs(analyses: &[Json]) -> HashMap<(String, String), Vec<i64>> {
+    let mut by_dll_ord: HashMap<(String, i64), Json> = HashMap::new();
+    for a in analyses {
+        let module = fs(a, "module").unwrap_or("").to_string();
+        for e in farr(a, "exports") {
+            if let Some(ord) = fi(e, "ordinal") {
+                by_dll_ord.insert((module.clone(), ord), e.clone());
+            }
+        }
+    }
+    let mut site_argcs: HashMap<(String, String), Vec<i64>> = HashMap::new();
+    for a in analyses {
+        for cs in farr(a, "callsites") {
+            let dll = fs(cs, "target_dll").unwrap_or("").to_lowercase();
+            if dll.is_empty() {
+                continue;
+            }
+            let key = resolve_ordinal_key(&dll, fs(cs, "target_key").unwrap_or(""), &by_dll_ord);
+            if let Some(argc) = fi(cs, "argc") {
+                site_argcs.entry((dll, key)).or_default().push(argc);
+            }
+        }
+    }
+    site_argcs
+}
+
+fn forwarder_keys(analyses: &[Json], lower_module: bool) -> HashSet<(String, String)> {
+    let mut out = HashSet::new();
+    for a in analyses {
+        let module = fs(a, "module").unwrap_or("");
+        let module = if lower_module {
+            module.to_lowercase()
+        } else {
+            module.to_string()
+        };
+        for e in farr(a, "exports") {
+            if e.get("forwarder").map(|v| !matches!(v, Json::Null)).unwrap_or(false) {
+                if let Some(k) = fs(e, "key") {
+                    out.insert((module.clone(), k.to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn pre_tiers(results: &Json) -> HashMap<(String, String), Option<String>> {
+    let mut out = HashMap::new();
+    for (mod_, mod_out) in results.fields() {
+        for (key, entry) in mod_out.fields() {
+            out.insert(
+                (mod_.clone(), key.clone()),
+                fs(entry, "sig_confidence").map(|s| s.to_string()),
+            );
+        }
+    }
+    out
+}
+
+fn promote_twin(results: &mut Json, mod_: &str, key: &str, tags: &[String]) {
+    if let Some(e) = results.get_mut(mod_).and_then(|m| m.get_mut(key)) {
+        let mut ev = evidence_of(e);
+        for tag in tags {
+            if !ev.contains(tag) {
+                ev.push(tag.clone());
+            }
+        }
+        e.set("sig_confidence", Json::str("medium"));
+        e.set("sig_source", Json::str("inferred"));
+        set_evidence(e, ev);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// round11 twin agreement
+// ---------------------------------------------------------------------------
+
+pub(crate) type Fingerprint = (
+    Option<i64>,
+    Vec<i64>,
+    Option<Json>,
+    Option<Json>,
+    Option<Json>,
+    bool,
+    bool,
+    bool,
+);
+
+pub(crate) fn twin_fingerprint(own: Option<&Json>) -> Option<Fingerprint> {
+    let own = own.filter(|o| o.truthy())?;
+    Some((
+        effective_owncode_argc(Some(own)),
+        farr(own, "arg_deref")
+            .iter()
+            .filter_map(|v| v.as_i64())
+            .collect(),
+        own.get("returns_value").cloned(),
+        own.get("returns_ptr").cloned(),
+        own.get("returns_boolish").cloned(),
+        fb(own, "is_stub"),
+        fb(own, "is_thunk"),
+        fb(own, "is_tailcall_alias"),
+    ))
+}
+
+fn is_wrapper(own: Option<&Json>) -> bool {
+    own.map(|o| fb(o, "is_stub") || fb(o, "is_thunk") || fb(o, "is_tailcall_alias"))
+        .unwrap_or(false)
+}
+
+fn is_pure_dispatch(own: Option<&Json>) -> bool {
+    let own = match own.filter(|o| o.truthy()) {
+        Some(o) => o,
+        None => return false,
+    };
+    if fb(own, "sealed_zero") {
+        return false;
+    }
+    if !farr(own, "call_targets").is_empty() {
+        return false;
+    }
+    if is_wrapper(Some(own)) {
+        return true;
+    }
+    !farr(own, "indirect_call_live").is_empty()
+}
+
+fn relaxed_fingerprint(own: Option<&Json>) -> Option<(Option<i64>, Vec<i64>)> {
+    let own = own.filter(|o| o.truthy())?;
+    Some((
+        effective_owncode_argc(Some(own)),
+        farr(own, "arg_deref")
+            .iter()
+            .filter_map(|v| v.as_i64())
+            .collect(),
+    ))
+}
+
+pub fn apply_twin_agreement_promotion(
+    results: &mut Json,
+    analyses: &[Json],
+) -> (Vec<Json>, Vec<Json>) {
+    let owncode = owncode_map(analyses);
+    let site_argcs = build_site_argcs(analyses);
+    let forwarders = forwarder_keys(analyses, false);
+    let anchor_tier = pre_tiers(results);
+    let mut changes = Vec::new();
+    let mut held = Vec::new();
+    for mod_ in sorted_keys(results) {
+        if mod_.starts_with("k.") {
+            continue;
+        }
+        let twin_mod = format!("k.{mod_}");
+        if results.get(&twin_mod).is_none() {
+            continue;
+        }
+        let keys = sorted_keys(results.get(&mod_).unwrap());
+        for key in keys {
+            for (tmod, amod) in [(mod_.clone(), twin_mod.clone()), (twin_mod.clone(), mod_.clone())]
+            {
+                let target = results
+                    .get(&tmod)
+                    .and_then(|m| m.get(&key))
+                    .cloned();
+                let anchor = results
+                    .get(&amod)
+                    .and_then(|m| m.get(&key))
+                    .cloned();
+                let (target, anchor) = match (target, anchor) {
+                    (Some(t), Some(a)) => (t, a),
+                    _ => continue,
+                };
+                if !matches!(fs(&target, "sig_confidence"), Some("low") | Some("none")) {
+                    continue;
+                }
+                let at = anchor_tier
+                    .get(&(amod.clone(), key.clone()))
+                    .cloned()
+                    .flatten();
+                if !matches!(at.as_deref(), Some("medium") | Some("high")) {
+                    continue;
+                }
+                if fs(&target, "prototype").unwrap_or("")
+                    != fs(&anchor, "prototype").unwrap_or("")
+                {
+                    continue;
+                }
+                if forwarders.contains(&(tmod.clone(), key.clone())) {
+                    held.push(obj(vec![
+                        ("module", Json::str(&tmod)),
+                        ("export", Json::str(&key)),
+                        ("reason", Json::str("forwarder")),
+                    ]));
+                    continue;
+                }
+                let ev = evidence_of(&target);
+                if blocked_tags(&ev) {
+                    held.push(obj(vec![
+                        ("module", Json::str(&tmod)),
+                        ("export", Json::str(&key)),
+                        ("reason", Json::str("blocked-tag")),
+                    ]));
+                    continue;
+                }
+                let own_t = owncode.get(&(tmod.to_lowercase(), key.clone())).copied();
+                let own_a = owncode.get(&(amod.to_lowercase(), key.clone())).copied();
+                let (fp_t, fp_a) = (twin_fingerprint(own_t), twin_fingerprint(own_a));
+                if fp_t.is_none() || fp_a.is_none() {
+                    held.push(obj(vec![
+                        ("module", Json::str(&tmod)),
+                        ("export", Json::str(&key)),
+                        ("reason", Json::str("no-owncode")),
+                    ]));
+                    continue;
+                }
+                let mut normalised = false;
+                if fp_t != fp_a {
+                    if is_pure_dispatch(own_t)
+                        && is_pure_dispatch(own_a)
+                        && relaxed_fingerprint(own_t) == relaxed_fingerprint(own_a)
+                    {
+                        normalised = true;
+                    } else {
+                        held.push(obj(vec![
+                            ("module", Json::str(&tmod)),
+                            ("export", Json::str(&key)),
+                            ("reason", Json::str("fingerprint-differs")),
+                        ]));
+                        continue;
+                    }
+                }
+                if is_wrapper(own_t) || is_wrapper(own_a) {
+                    let ct = own_t.map(|o| !farr(o, "call_targets").is_empty()).unwrap_or(false);
+                    let ca = own_a.map(|o| !farr(o, "call_targets").is_empty()).unwrap_or(false);
+                    if ct || ca {
+                        held.push(obj(vec![
+                            ("module", Json::str(&tmod)),
+                            ("export", Json::str(&key)),
+                            ("reason", Json::str("wrapper-direct-call")),
+                        ]));
+                        continue;
+                    }
+                }
+                let proto = fs(&target, "prototype").unwrap_or("");
+                let (_ret, _types, n) = parse_prototype(proto.trim_end_matches(';'));
+                let n = match n {
+                    Some(n) => n as i64,
+                    None => {
+                        held.push(obj(vec![
+                            ("module", Json::str(&tmod)),
+                            ("export", Json::str(&key)),
+                            ("reason", Json::str("unparsable-prototype")),
+                        ]));
+                        continue;
+                    }
+                };
+                let mut sites: Vec<i64> = Vec::new();
+                for m2 in [tmod.to_lowercase(), amod.to_lowercase()] {
+                    if let Some(v) = site_argcs.get(&(m2, key.clone())) {
+                        sites.extend(v.iter().copied());
+                    }
+                }
+                let agree = sites.iter().filter(|a| **a == n).count();
+                let contra = sites.iter().filter(|a| **a > n).count();
+                if contra > 0 && contra >= agree {
+                    held.push(obj(vec![
+                        ("module", Json::str(&tmod)),
+                        ("export", Json::str(&key)),
+                        ("reason", Json::str("caller-veto")),
+                    ]));
+                    continue;
+                }
+                let aproto = fs(&anchor, "prototype").unwrap_or("");
+                let (t_ret, _tt, _ta) = parse_prototype(aproto.trim_end_matches(';'));
+                let own_t_returns = own_t.map(|o| fb(o, "returns_value")).unwrap_or(false);
+                let own_t_saw = own_t.map(|o| fb(o, "saw_return")).unwrap_or(false);
+                if t_ret.as_deref() == Some("void") && own_t_returns {
+                    held.push(obj(vec![
+                        ("module", Json::str(&tmod)),
+                        ("export", Json::str(&key)),
+                        ("reason", Json::str("return-void-vs-value")),
+                    ]));
+                    continue;
+                }
+                if t_ret.is_some()
+                    && t_ret.as_deref() != Some("void")
+                    && !own_t_returns
+                    && own_t_saw
+                {
+                    held.push(obj(vec![
+                        ("module", Json::str(&tmod)),
+                        ("export", Json::str(&key)),
+                        ("reason", Json::str("return-nonvoid-vs-no-retval")),
+                    ]));
+                    continue;
+                }
+                let mut tags = vec![
+                    "v5:source:round11:twin-agreement".to_string(),
+                    "twin-agreement:anchored".to_string(),
+                ];
+                if normalised {
+                    tags.push("twin-agreement:dispatch-normalised".to_string());
+                }
+                changes.push(obj(vec![
+                    ("module", Json::str(&tmod)),
+                    ("export", Json::str(&key)),
+                    (
+                        "old_prototype",
+                        target.get("prototype").cloned().unwrap_or(Json::Null),
+                    ),
+                    (
+                        "new_prototype",
+                        target.get("prototype").cloned().unwrap_or(Json::Null),
+                    ),
+                    (
+                        "old_tier",
+                        target.get("sig_confidence").cloned().unwrap_or(Json::Null),
+                    ),
+                    ("new_tier", Json::str("medium")),
+                    (
+                        "tags_added",
+                        Json::Arr(tags.iter().map(|t| Json::str(t)).collect()),
+                    ),
+                    ("anchor", Json::str(&format!("{amod}:{key}"))),
+                ]));
+                promote_twin(results, &tmod, &key, &tags);
+                break;
+            }
+        }
+    }
+    (changes, held)
+}
+
+// ---------------------------------------------------------------------------
+// twin owncode agreement
+// ---------------------------------------------------------------------------
+
+pub fn apply_twin_owncode_agreement_rule(results: &mut Json, analyses: &[Json]) -> Vec<Json> {
+    let owncode = owncode_map(analyses);
+    let site_argcs = build_site_argcs(analyses);
+    let forwarders = forwarder_keys(analyses, false);
+    let pre_tier = pre_tiers(results);
+    let mut changes = Vec::new();
+    for mod_ in sorted_keys(results) {
+        if mod_.starts_with("k.") {
+            continue;
+        }
+        let twin_mod = format!("k.{mod_}");
+        if results.get(&twin_mod).is_none() {
+            continue;
+        }
+        let keys = sorted_keys(results.get(&mod_).unwrap());
+        for key in keys {
+            let target = results.get(&mod_).and_then(|m| m.get(&key)).cloned();
+            let anchor = results.get(&twin_mod).and_then(|m| m.get(&key)).cloned();
+            let (target, anchor) = match (target, anchor) {
+                (Some(t), Some(a)) => (t, a),
+                _ => continue,
+            };
+            let tier_of = |m: &str| {
+                pre_tier
+                    .get(&(m.to_string(), key.clone()))
+                    .cloned()
+                    .flatten()
+            };
+            if !matches!(tier_of(&mod_).as_deref(), Some("low") | Some("none")) {
+                continue;
+            }
+            if !matches!(tier_of(&twin_mod).as_deref(), Some("low") | Some("none")) {
+                continue;
+            }
+            let proto = fs(&target, "prototype").unwrap_or("").to_string();
+            if proto != fs(&anchor, "prototype").unwrap_or("") {
+                continue;
+            }
+            let (ret, _types, n) = parse_prototype(proto.trim_end_matches(';'));
+            let n = match n {
+                Some(n) if n >= 1 => n as i64,
+                _ => continue,
+            };
+            if fs(&target, "export_kind") == Some("data")
+                || fs(&anchor, "export_kind") == Some("data")
+                || is_mangled_data_export(Some(&key))
+            {
+                continue;
+            }
+            let own_a = owncode.get(&(mod_.to_lowercase(), key.clone())).copied();
+            let own_b = owncode.get(&(twin_mod.to_lowercase(), key.clone())).copied();
+            let (eff_a, eff_b) = (
+                effective_owncode_argc(own_a),
+                effective_owncode_argc(own_b),
+            );
+            if eff_a != Some(n) || eff_b != Some(n) {
+                continue;
+            }
+            let fwd = |o: Option<&Json>| {
+                o.map(|o| !farr(o, "passthrough_forwarded").is_empty())
+                    .unwrap_or(false)
+            };
+            if fwd(own_a) || fwd(own_b) {
+                continue;
+            }
+            let mut sites: Vec<i64> = Vec::new();
+            for m2 in [mod_.to_lowercase(), twin_mod.to_lowercase()] {
+                if let Some(v) = site_argcs.get(&(m2, key.clone())) {
+                    sites.extend(v.iter().copied());
+                }
+            }
+            let agree = sites.iter().filter(|a| **a == n).count();
+            let contra = sites.iter().filter(|a| **a > n).count();
+            if contra > 0 && contra >= agree {
+                continue;
+            }
+            for (tmod, own_t) in [(mod_.clone(), own_a), (twin_mod.clone(), own_b)] {
+                let entry = match results.get(&tmod).and_then(|m| m.get(&key)).cloned() {
+                    Some(e) => e,
+                    None => continue,
+                };
+                if forwarders.contains(&(tmod.clone(), key.clone())) {
+                    continue;
+                }
+                let ev = evidence_of(&entry);
+                if blocked_tags(&ev) {
+                    continue;
+                }
+                let returns = own_t.map(|o| fb(o, "returns_value")).unwrap_or(false);
+                let saw = own_t.map(|o| fb(o, "saw_return")).unwrap_or(false);
+                if ret.as_deref() == Some("void") && returns {
+                    continue;
+                }
+                if ret.is_some() && ret.as_deref() != Some("void") && !returns && saw {
+                    continue;
+                }
+                let tags = vec!["round22:twin-owncode-agree".to_string()];
+                changes.push(obj(vec![
+                    ("module", Json::str(&tmod)),
+                    ("export", Json::str(&key)),
+                    (
+                        "old_prototype",
+                        entry.get("prototype").cloned().unwrap_or(Json::Null),
+                    ),
+                    (
+                        "new_prototype",
+                        entry.get("prototype").cloned().unwrap_or(Json::Null),
+                    ),
+                    (
+                        "old_tier",
+                        entry.get("sig_confidence").cloned().unwrap_or(Json::Null),
+                    ),
+                    ("new_tier", Json::str("medium")),
+                    (
+                        "tags_added",
+                        Json::Arr(tags.iter().map(|t| Json::str(t)).collect()),
+                    ),
+                    ("agreed_argc", Json::int(n)),
+                    ("mechanism", Json::str("twin-owncode-agreement")),
+                ]));
+                promote_twin(results, &tmod, &key, &tags);
+            }
+        }
+    }
+    changes
+}
+
+// ---------------------------------------------------------------------------
+// twin type transfer
+// ---------------------------------------------------------------------------
+
+const POINTER_TYPES: &[&str] = &["LPVOID", "LPWSTR", "LPSTR"];
+
+fn twin_agree_count(evidence: &[String]) -> i64 {
+    let mut best = 0i64;
+    for t in evidence {
+        if let Some(rest) = t.strip_prefix("callsites:") {
+            if let Some(num) = rest.strip_suffix("-agree") {
+                if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+                    best = best.max(num.parse().unwrap_or(0));
+                }
+            }
+        }
+    }
+    best
+}
+
+fn has_split(evidence: &[String]) -> bool {
+    evidence.iter().any(|t| {
+        t.strip_prefix("callsites:")
+            .and_then(|r| r.strip_suffix("-split"))
+            .map(|num| !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()))
+            .unwrap_or(false)
+    })
+}
+
+fn build_sites<'a>(analyses: &'a [Json]) -> HashMap<(String, String), Vec<&'a Json>> {
+    let mut by_dll_ord: HashMap<(String, i64), Json> = HashMap::new();
+    for a in analyses {
+        let module = fs(a, "module").unwrap_or("").to_string();
+        for e in farr(a, "exports") {
+            if let Some(ord) = fi(e, "ordinal") {
+                by_dll_ord.insert((module.clone(), ord), e.clone());
+            }
+        }
+    }
+    let mut sites: HashMap<(String, String), Vec<&Json>> = HashMap::new();
+    for a in analyses {
+        for cs in farr(a, "callsites") {
+            let dll = fs(cs, "target_dll").unwrap_or("").to_lowercase();
+            if dll.is_empty() {
+                continue;
+            }
+            let key = resolve_ordinal_key(&dll, fs(cs, "target_key").unwrap_or(""), &by_dll_ord);
+            sites.entry((dll, key)).or_default().push(cs);
+        }
+    }
+    sites
+}
+
+fn site_contradicts(sites: &[&Json], pos: usize, adopted_type: &str) -> bool {
+    let pos_s = pos.to_string();
+    for s in sites {
+        let strong = s.get("arg_strong").and_then(|m| m.get(&pos_s));
+        let strong_list: Vec<String> = match strong {
+            Some(Json::Arr(items)) => items
+                .iter()
+                .filter_map(|v| v.as_str().map(|x| x.to_string()))
+                .collect(),
+            Some(Json::Str(v)) => vec![v.clone()],
+            _ => Vec::new(),
+        };
+        for h in &strong_list {
+            if !POINTER_TYPES.contains(&h.as_str()) && h != adopted_type {
+                return true;
+            }
+        }
+        let votes = s.get("arg_types").and_then(|m| m.get(&pos_s));
+        let consts = s.get("arg_consts").and_then(|m| m.get(&pos_s));
+        let const_keys: BTreeSet<&str> = consts
+            .map(|c| c.fields().iter().map(|(k, _)| k.as_str()).collect())
+            .unwrap_or_default();
+        if let Some(votes) = votes {
+            for (t, _) in votes.fields() {
+                if t == adopted_type || t == "fwd" {
+                    continue;
+                }
+                if const_keys.len() == 1 && const_keys.contains("const:0") {
+                    continue;
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn replace_types(proto: &str, new_types: &[String]) -> Option<String> {
+    // ^\s*(\S+)\s+(\S+)\((.*)\)\s*;\s*$ with DOTALL
+    let s = proto.trim();
+    let s = s.strip_suffix(';')?.trim_end();
+    let open = s.find('(')?;
+    let close = s.rfind(')')?;
+    if close != s.len() - 1 || close < open {
+        return None;
+    }
+    let head = s[..open].trim_end();
+    let mut parts = head.splitn(2, |c: char| c.is_whitespace());
+    let ret = parts.next()?;
+    let name = parts.next()?.trim();
+    if ret.is_empty() || name.is_empty() || name.chars().any(|c| c.is_whitespace()) {
+        return None;
+    }
+    let inner = s[open + 1..close].trim();
+    if inner.is_empty() || inner == "void" {
+        return None;
+    }
+    let args: Vec<&str> = inner.split(',').map(|a| a.trim()).collect();
+    if args.len() != new_types.len() {
+        return None;
+    }
+    let mut rebuilt = Vec::new();
+    for (old, new_t) in args.iter().zip(new_types.iter()) {
+        let parts: Vec<&str> = old.split_whitespace().collect();
+        let arg_name = if parts.len() > 1 {
+            parts[parts.len() - 1].to_string()
+        } else {
+            format!("a{}", rebuilt.len())
+        };
+        rebuilt.push(format!("{new_t} {arg_name}"));
+    }
+    Some(format!("{ret} {name}({});", rebuilt.join(", ")))
+}
+
+pub fn apply_twin_type_transfer_rule(results: &mut Json, analyses: &[Json]) -> Vec<Json> {
+    let owncode = owncode_map(analyses);
+    let sites = build_sites(analyses);
+    let forwarders = forwarder_keys(analyses, false);
+    let pre_tier = pre_tiers(results);
+    let mut changes = Vec::new();
+    for mod_ in sorted_keys(results) {
+        if mod_.starts_with("k.") {
+            continue;
+        }
+        let twin_mod = format!("k.{mod_}");
+        if results.get(&twin_mod).is_none() {
+            continue;
+        }
+        let keys = sorted_keys(results.get(&mod_).unwrap());
+        for key in keys {
+            for (tmod, amod) in [(mod_.clone(), twin_mod.clone()), (twin_mod.clone(), mod_.clone())]
+            {
+                let target = results.get(&tmod).and_then(|m| m.get(&key)).cloned();
+                let anchor = results.get(&amod).and_then(|m| m.get(&key)).cloned();
+                let (target, anchor) = match (target, anchor) {
+                    (Some(t), Some(a)) => (t, a),
+                    _ => continue,
+                };
+                let tier_of = |m: &str| {
+                    pre_tier
+                        .get(&(m.to_string(), key.clone()))
+                        .cloned()
+                        .flatten()
+                };
+                if !matches!(tier_of(&tmod).as_deref(), Some("low") | Some("none")) {
+                    continue;
+                }
+                if tier_of(&amod).as_deref() != Some("high") {
+                    continue;
+                }
+                if forwarders.contains(&(tmod.clone(), key.clone())) {
+                    continue;
+                }
+                if fs(&target, "export_kind") == Some("data")
+                    || fs(&anchor, "export_kind") == Some("data")
+                    || is_mangled_data_export(Some(&key))
+                {
+                    continue;
+                }
+                let t_ev = evidence_of(&target);
+                let a_ev = evidence_of(&anchor);
+                if blocked_tags(&t_ev) || blocked_tags(&a_ev) {
+                    continue;
+                }
+                let t_proto = fs(&target, "prototype").unwrap_or("").to_string();
+                let a_proto = fs(&anchor, "prototype").unwrap_or("").to_string();
+                if t_proto == a_proto {
+                    continue;
+                }
+                let (t_ret, t_types, t_argc) =
+                    parse_prototype(t_proto.trim_end_matches(';'));
+                let (a_ret, a_types, a_argc) =
+                    parse_prototype(a_proto.trim_end_matches(';'));
+                let (t_argc, a_argc) = match (t_argc, a_argc) {
+                    (Some(t), Some(a)) if t == a => (t, a),
+                    _ => continue,
+                };
+                if t_argc < 1 || t_ret != a_ret {
+                    continue;
+                }
+                if t_types.len() != t_argc || a_types.len() != a_argc {
+                    continue;
+                }
+                if t_types == a_types {
+                    continue;
+                }
+                if !a_types
+                    .iter()
+                    .zip(t_types.iter())
+                    .filter(|(a, t)| a != t)
+                    .all(|(a, t)| POINTER_TYPES.contains(&a.as_str()) && t == "DWORD")
+                {
+                    continue;
+                }
+                if twin_agree_count(&a_ev) < 10 {
+                    continue;
+                }
+                if has_split(&a_ev) {
+                    continue;
+                }
+                let own_a = owncode.get(&(amod.to_lowercase(), key.clone())).copied();
+                if !own_a.map(|o| fb(o, "is_thunk")).unwrap_or(false) {
+                    continue;
+                }
+                if own_a.and_then(|o| fs(o, "thunk_kind")) != Some("kernel") {
+                    continue;
+                }
+                let own_t = owncode.get(&(tmod.to_lowercase(), key.clone())).copied();
+                if !own_t.map(|o| fb(o, "is_stub")).unwrap_or(false) {
+                    continue;
+                }
+                if own_t.map(|o| !farr(o, "arg_deref").is_empty()).unwrap_or(false) {
+                    continue;
+                }
+                if t_ev
+                    .iter()
+                    .any(|t| t == "owncode:deref-ptr" || t == "owncode:transfer-deref")
+                {
+                    continue;
+                }
+                let t_sites = sites
+                    .get(&(tmod.to_lowercase(), key.clone()))
+                    .cloned()
+                    .unwrap_or_default();
+                let mut blocked = false;
+                for (pos, (a_t, t_t)) in a_types.iter().zip(t_types.iter()).enumerate() {
+                    if a_t == t_t {
+                        continue;
+                    }
+                    if site_contradicts(&t_sites, pos, a_t) {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if blocked {
+                    continue;
+                }
+                let new_proto = match replace_types(&t_proto, &a_types) {
+                    Some(p) => p,
+                    None => continue,
+                };
+                let tags = vec!["round22:twin-type-transfer".to_string()];
+                changes.push(obj(vec![
+                    ("module", Json::str(&tmod)),
+                    ("export", Json::str(&key)),
+                    ("old_prototype", Json::str(&t_proto)),
+                    ("new_prototype", Json::str(&new_proto)),
+                    (
+                        "old_tier",
+                        target.get("sig_confidence").cloned().unwrap_or(Json::Null),
+                    ),
+                    ("new_tier", Json::str("medium")),
+                    (
+                        "tags_added",
+                        Json::Arr(tags.iter().map(|t| Json::str(t)).collect()),
+                    ),
+                    ("agreed_argc", Json::int(t_argc as i64)),
+                    ("anchor", Json::str(&format!("{amod}:{key}"))),
+                    ("mechanism", Json::str("twin-type-transfer")),
+                ]));
+                if let Some(e) = results.get_mut(&tmod).and_then(|m| m.get_mut(&key)) {
+                    e.set("prototype", Json::str(&new_proto));
+                }
+                promote_twin(results, &tmod, &key, &tags);
+            }
+        }
+    }
+    changes
+}
+
+// ---------------------------------------------------------------------------
+// twin jumpthrough adjudication
+// ---------------------------------------------------------------------------
+
+fn regcount(own: &Json) -> i64 {
+    if let Some(v) = fi(own, "argc_reg") {
+        return v;
+    }
+    if fi(own, "argc_stack").map(|v| v != 0).unwrap_or(false) {
+        4
+    } else {
+        0
+    }
+}
+
+fn restacked_stack_idxs(own: &Json, tgt_va: Option<i64>) -> Option<BTreeSet<i64>> {
+    for pair in farr(own, "call_stack_stores") {
+        let arr = pair.as_arr()?;
+        if arr.len() < 2 {
+            continue;
+        }
+        let tgt = arr[0].as_i64();
+        if tgt == tgt_va {
+            let mut out = BTreeSet::new();
+            if let Some(stores) = arr[1].as_arr() {
+                for st in stores {
+                    if let Some(sa) = st.as_arr() {
+                        if sa.len() >= 3 && sa[1].as_str() == Some("stack") {
+                            if let Some(idx) = sa[2].as_i64() {
+                                out.insert(idx);
+                            }
+                        }
+                    }
+                }
+            }
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn detail_reason(reason: &str) -> Vec<Json> {
+    vec![obj(vec![("reason", Json::str(reason))])]
+}
+
+pub fn adjudicate_jumpthrough_body(
+    own: Option<&Json>,
+    results_index: &HashMap<(String, String), Json>,
+    by_dll_ord: &HashMap<(String, i64), Json>,
+    pair_keys: &HashSet<(String, String)>,
+) -> (bool, Vec<Json>) {
+    let mut detail: Vec<Json> = Vec::new();
+    let own = match own.filter(|o| o.truthy()) {
+        Some(o) => o,
+        None => return (false, detail_reason("no owncode")),
+    };
+    if fb(own, "is_stub") || fb(own, "is_thunk") || fb(own, "is_tailcall_alias") {
+        return (false, detail_reason("wrapper body"));
+    }
+    if fb(own, "sealed_zero") {
+        return (false, detail_reason("sealed zero"));
+    }
+    if fi(own, "argc").is_none() {
+        return (false, detail_reason("no raw argc"));
+    }
+    if !farr(own, "passthrough_forwarded").is_empty() {
+        return (false, detail_reason("passthrough forwarded"));
+    }
+    let mut jt_targets: HashMap<i64, (String, String)> = HashMap::new();
+    for entry in farr(own, "jumpthrough_targets") {
+        if let Some(arr) = entry.as_arr() {
+            if arr.len() == 3 {
+                if let (Some(va), Some(dll), Some(key)) =
+                    (arr[0].as_i64(), arr[1].as_str(), arr[2].as_str())
+                {
+                    jt_targets.insert(va, (dll.to_string(), key.to_string()));
+                }
+            }
+        }
+    }
+    let regcount = regcount(own);
+    let argc_stack = fi(own, "argc_stack").unwrap_or(0);
+    for pair in farr(own, "call_live") {
+        let arr = match pair.as_arr() {
+            Some(a) if a.len() >= 2 => a,
+            _ => continue,
+        };
+        let tgt_va = arr[0].as_i64();
+        let live: Vec<i64> = arr[1]
+            .as_arr()
+            .map(|r| r.iter().filter_map(|v| v.as_i64()).collect())
+            .unwrap_or_default();
+        if live.is_empty() {
+            continue;
+        }
+        let live_sorted: Vec<i64> = {
+            let mut v = live.clone();
+            v.sort();
+            v
+        };
+        let live_json = Json::Arr(live_sorted.iter().map(|v| Json::int(*v)).collect());
+        if tgt_va.is_none() {
+            if argc_stack < 1 {
+                detail.push(obj(vec![
+                    ("call", Json::str("indirect")),
+                    (
+                        "reason",
+                        Json::str("no stack argument to prove the register prefix"),
+                    ),
+                    ("live", live_json),
+                ]));
+                return (false, detail);
+            }
+            let live_set: BTreeSet<i64> = live.iter().copied().collect();
+            if live_set != BTreeSet::from([0, 1, 2, 3]) {
+                detail.push(obj(vec![
+                    ("call", Json::str("indirect")),
+                    (
+                        "reason",
+                        Json::str("not all four register arguments forwarded"),
+                    ),
+                    ("live", live_json),
+                ]));
+                return (false, detail);
+            }
+            let idxs = restacked_stack_idxs(own, None);
+            let expect: BTreeSet<i64> = (0..argc_stack).collect();
+            if idxs.as_ref() != Some(&expect) {
+                detail.push(obj(vec![
+                    ("call", Json::str("indirect")),
+                    (
+                        "reason",
+                        Json::str("stack arguments not all restacked for the call"),
+                    ),
+                    (
+                        "restacked",
+                        idxs.map(|s| {
+                            Json::Arr(s.iter().map(|v| Json::int(*v)).collect())
+                        })
+                        .unwrap_or(Json::Null),
+                    ),
+                    ("argc_stack", Json::int(argc_stack)),
+                ]));
+                return (false, detail);
+            }
+            detail.push(obj(vec![
+                ("call", Json::str("indirect")),
+                ("via", Json::str("stack-proof")),
+                ("argc_stack", Json::int(argc_stack)),
+                ("live", live_json),
+            ]));
+            continue;
+        }
+        let tgt_va = tgt_va.unwrap();
+        let call_s = format!("0x{tgt_va:08X}");
+        let (dll, key) = match jt_targets.get(&tgt_va) {
+            Some(v) => v.clone(),
+            None => {
+                detail.push(obj(vec![
+                    ("call", Json::str(&call_s)),
+                    (
+                        "reason",
+                        Json::str("direct in-image target, not a resolved import"),
+                    ),
+                    ("live", live_json),
+                ]));
+                return (false, detail);
+            }
+        };
+        let tmod = dll.to_lowercase();
+        let tkey = resolve_ordinal_key(&tmod, &key, by_dll_ord);
+        if pair_keys.contains(&(tmod.clone(), tkey.clone())) {
+            detail.push(obj(vec![
+                ("call", Json::str(&call_s)),
+                ("reason", Json::str("jump target is the twin pair itself")),
+                (
+                    "target",
+                    Json::Arr(vec![Json::str(&tmod), Json::str(&tkey)]),
+                ),
+            ]));
+            return (false, detail);
+        }
+        let target = match results_index.get(&(tmod.clone(), tkey.clone())) {
+            Some(t) => t,
+            None => {
+                detail.push(obj(vec![
+                    ("call", Json::str(&call_s)),
+                    (
+                        "reason",
+                        Json::str("import target not in this run's results"),
+                    ),
+                    (
+                        "target",
+                        Json::Arr(vec![Json::str(&tmod), Json::str(&tkey)]),
+                    ),
+                ]));
+                return (false, detail);
+            }
+        };
+        if !matches!(fs(target, "sig_confidence"), Some("medium") | Some("high")) {
+            detail.push(obj(vec![
+                ("call", Json::str(&call_s)),
+                ("reason", Json::str("import target not usable")),
+                (
+                    "target",
+                    Json::Arr(vec![Json::str(&tmod), Json::str(&tkey)]),
+                ),
+                (
+                    "target_tier",
+                    target.get("sig_confidence").cloned().unwrap_or(Json::Null),
+                ),
+            ]));
+            return (false, detail);
+        }
+        if fs(target, "export_kind") == Some("data") {
+            detail.push(obj(vec![
+                ("call", Json::str(&call_s)),
+                ("reason", Json::str("import target is data")),
+                (
+                    "target",
+                    Json::Arr(vec![Json::str(&tmod), Json::str(&tkey)]),
+                ),
+            ]));
+            return (false, detail);
+        }
+        let tproto = fs(target, "prototype").unwrap_or("");
+        let (_r, _t, n_t) = parse_prototype(tproto.trim_end_matches(';'));
+        let n_t = match n_t {
+            Some(n) => n as i64,
+            None => {
+                detail.push(obj(vec![
+                    ("call", Json::str(&call_s)),
+                    ("reason", Json::str("import target prototype unparsable")),
+                    (
+                        "target",
+                        Json::Arr(vec![Json::str(&tmod), Json::str(&tkey)]),
+                    ),
+                ]));
+                return (false, detail);
+            }
+        };
+        let reg_part = n_t.min(4);
+        let consumed_live: Vec<i64> = live.iter().copied().filter(|r| *r < reg_part).collect();
+        if consumed_live.iter().any(|r| *r >= regcount) {
+            detail.push(obj(vec![
+                ("call", Json::str(&call_s)),
+                (
+                    "reason",
+                    Json::str(
+                        "import target consumes a live register beyond the body's own register count",
+                    ),
+                ),
+                (
+                    "target",
+                    Json::Arr(vec![Json::str(&tmod), Json::str(&tkey)]),
+                ),
+                ("target_argc", Json::int(n_t)),
+                ("live", live_json),
+                ("regcount", Json::int(regcount)),
+            ]));
+            return (false, detail);
+        }
+        if n_t > 4 && argc_stack != 0 {
+            detail.push(obj(vec![
+                ("call", Json::str(&call_s)),
+                (
+                    "reason",
+                    Json::str(
+                        "import target takes stack arguments and the body reads stack arguments",
+                    ),
+                ),
+                (
+                    "target",
+                    Json::Arr(vec![Json::str(&tmod), Json::str(&tkey)]),
+                ),
+                ("target_argc", Json::int(n_t)),
+                ("argc_stack", Json::int(argc_stack)),
+            ]));
+            return (false, detail);
+        }
+        detail.push(obj(vec![
+            ("call", Json::str(&call_s)),
+            ("via", Json::str("import-consumption-cap")),
+            (
+                "target",
+                Json::Arr(vec![Json::str(&tmod), Json::str(&tkey)]),
+            ),
+            ("target_argc", Json::int(n_t)),
+            (
+                "target_tier",
+                target.get("sig_confidence").cloned().unwrap_or(Json::Null),
+            ),
+            ("live", live_json),
+            (
+                "consumed_live",
+                Json::Arr(consumed_live.iter().map(|v| Json::int(*v)).collect()),
+            ),
+        ]));
+    }
+    (true, detail)
+}
+
+pub fn apply_twin_jumpthrough_adjudication_rule(
+    results: &mut Json,
+    analyses: &[Json],
+) -> Vec<Json> {
+    let owncode = owncode_map(analyses);
+    let site_argcs = build_site_argcs(analyses);
+    let mut results_index: HashMap<(String, String), Json> = HashMap::new();
+    for (mod_, mod_out) in results.fields() {
+        for (key, entry) in mod_out.fields() {
+            results_index.insert((mod_.to_lowercase(), key.clone()), entry.clone());
+        }
+    }
+    let mut by_dll_ord: HashMap<(String, i64), Json> = HashMap::new();
+    for a in analyses {
+        let mod_ = fs(a, "module").unwrap_or("").to_lowercase();
+        for e in farr(a, "exports") {
+            if let Some(ord) = fi(e, "ordinal") {
+                by_dll_ord.insert((mod_.clone(), ord), e.clone());
+            }
+        }
+    }
+    let forwarders = forwarder_keys(analyses, false);
+    let pre_tier = pre_tiers(results);
+    let mut changes = Vec::new();
+    for mod_ in sorted_keys(results) {
+        if mod_.starts_with("k.") {
+            continue;
+        }
+        let twin_mod = format!("k.{mod_}");
+        if results.get(&twin_mod).is_none() {
+            continue;
+        }
+        let keys = sorted_keys(results.get(&mod_).unwrap());
+        for key in keys {
+            let target = results.get(&mod_).and_then(|m| m.get(&key)).cloned();
+            let anchor = results.get(&twin_mod).and_then(|m| m.get(&key)).cloned();
+            let (target, anchor) = match (target, anchor) {
+                (Some(t), Some(a)) => (t, a),
+                _ => continue,
+            };
+            let tier_of = |m: &str| {
+                pre_tier
+                    .get(&(m.to_string(), key.clone()))
+                    .cloned()
+                    .flatten()
+            };
+            if !matches!(tier_of(&mod_).as_deref(), Some("low") | Some("none")) {
+                continue;
+            }
+            if !matches!(tier_of(&twin_mod).as_deref(), Some("low") | Some("none")) {
+                continue;
+            }
+            let proto = fs(&target, "prototype").unwrap_or("").to_string();
+            if proto != fs(&anchor, "prototype").unwrap_or("") {
+                continue;
+            }
+            let (ret, _types, n) = parse_prototype(proto.trim_end_matches(';'));
+            let n = match n {
+                Some(n) if n >= 1 => n as i64,
+                _ => continue,
+            };
+            if fs(&target, "export_kind") == Some("data")
+                || fs(&anchor, "export_kind") == Some("data")
+            {
+                continue;
+            }
+            let own_a = owncode.get(&(mod_.to_lowercase(), key.clone())).copied();
+            let own_b = owncode.get(&(twin_mod.to_lowercase(), key.clone())).copied();
+            if own_a.and_then(|o| fi(o, "argc")) != Some(n) {
+                continue;
+            }
+            if own_b.and_then(|o| fi(o, "argc")) != Some(n) {
+                continue;
+            }
+            let jt = |o: Option<&Json>| {
+                o.map(|o| !farr(o, "jumpthrough_call_live").is_empty())
+                    .unwrap_or(false)
+            };
+            if !jt(own_a) && !jt(own_b) {
+                continue;
+            }
+            let fwd = |o: Option<&Json>| {
+                o.map(|o| !farr(o, "passthrough_forwarded").is_empty())
+                    .unwrap_or(false)
+            };
+            if fwd(own_a) || fwd(own_b) {
+                continue;
+            }
+            let mut sites: Vec<i64> = Vec::new();
+            for m2 in [mod_.to_lowercase(), twin_mod.to_lowercase()] {
+                if let Some(v) = site_argcs.get(&(m2, key.clone())) {
+                    sites.extend(v.iter().copied());
+                }
+            }
+            let agree = sites.iter().filter(|a| **a == n).count();
+            let contra = sites.iter().filter(|a| **a > n).count();
+            if contra > 0 && contra >= agree {
+                continue;
+            }
+            let pair_keys: HashSet<(String, String)> = [
+                (mod_.to_lowercase(), key.clone()),
+                (twin_mod.to_lowercase(), key.clone()),
+            ]
+            .into_iter()
+            .collect();
+            let (ok_a, detail_a) =
+                adjudicate_jumpthrough_body(own_a, &results_index, &by_dll_ord, &pair_keys);
+            if !ok_a {
+                continue;
+            }
+            let (ok_b, detail_b) =
+                adjudicate_jumpthrough_body(own_b, &results_index, &by_dll_ord, &pair_keys);
+            if !ok_b {
+                continue;
+            }
+            for (tmod, own_t, detail_t) in [
+                (mod_.clone(), own_a, detail_a),
+                (twin_mod.clone(), own_b, detail_b),
+            ] {
+                let entry = match results.get(&tmod).and_then(|m| m.get(&key)).cloned() {
+                    Some(e) => e,
+                    None => continue,
+                };
+                if forwarders.contains(&(tmod.clone(), key.clone())) {
+                    continue;
+                }
+                let ev = evidence_of(&entry);
+                if blocked_tags(&ev) {
+                    continue;
+                }
+                let returns = own_t.map(|o| fb(o, "returns_value")).unwrap_or(false);
+                let saw = own_t.map(|o| fb(o, "saw_return")).unwrap_or(false);
+                if ret.as_deref() == Some("void") && returns {
+                    continue;
+                }
+                if ret.is_some() && ret.as_deref() != Some("void") && !returns && saw {
+                    continue;
+                }
+                let tags = vec!["round23:twin-jumpthrough-adjudicated".to_string()];
+                changes.push(obj(vec![
+                    ("module", Json::str(&tmod)),
+                    ("export", Json::str(&key)),
+                    (
+                        "old_prototype",
+                        entry.get("prototype").cloned().unwrap_or(Json::Null),
+                    ),
+                    (
+                        "new_prototype",
+                        entry.get("prototype").cloned().unwrap_or(Json::Null),
+                    ),
+                    (
+                        "old_tier",
+                        entry.get("sig_confidence").cloned().unwrap_or(Json::Null),
+                    ),
+                    ("new_tier", Json::str("medium")),
+                    (
+                        "tags_added",
+                        Json::Arr(tags.iter().map(|t| Json::str(t)).collect()),
+                    ),
+                    ("agreed_argc", Json::int(n)),
+                    ("mechanism", Json::str("twin-jumpthrough-adjudication")),
+                    ("jumpthrough_adjudication", Json::Arr(detail_t)),
+                ]));
+                promote_twin(results, &tmod, &key, &tags);
+            }
+        }
+    }
+    changes
+}
+
+// ---------------------------------------------------------------------------
+// twin ceiling + mangled data
+// ---------------------------------------------------------------------------
+
+fn real_body_effective_argc(own: Option<&Json>) -> Option<i64> {
+    let own = own.filter(|o| o.truthy())?;
+    if fb(own, "sealed_zero") {
+        return None;
+    }
+    if !farr(own, "jumpthrough_call_live").is_empty() {
+        return None;
+    }
+    let argc = fi(own, "argc");
+    if argc.is_none() {
+        if let Some(a) = fi(own, "alias_argc") {
+            return Some(a);
+        }
+        return None;
+    }
+    let argc = argc.unwrap();
+    let fwd: Vec<i64> = farr(own, "passthrough_forwarded")
+        .iter()
+        .filter_map(|v| v.as_i64())
+        .collect();
+    if !fwd.is_empty() {
+        return Some(argc.max(fwd.iter().max().unwrap() + 1));
+    }
+    Some(argc)
+}
+
+pub fn twin_body_effective_argc(own: Option<&Json>) -> Option<i64> {
+    let own = own.filter(|o| o.truthy())?;
+    if fb(own, "is_tailcall_alias") {
+        return fi(own, "alias_argc");
+    }
+    if fb(own, "is_stub") || fb(own, "is_thunk") {
+        let live: Vec<i64> = farr(own, "indirect_call_live")
+            .iter()
+            .filter_map(|v| v.as_i64())
+            .collect();
+        if live.is_empty() {
+            return None;
+        }
+        return Some(live.iter().max().unwrap() + 1);
+    }
+    real_body_effective_argc(Some(own))
+}
+
+fn twin_module(mod_lower: &str) -> String {
+    if let Some(rest) = mod_lower.strip_prefix("k.") {
+        rest.to_string()
+    } else {
+        format!("k.{mod_lower}")
+    }
+}
+
+fn twin_body_undecidable(own: Option<&Json>) -> bool {
+    let own = match own.filter(|o| o.truthy()) {
+        Some(o) => o,
+        None => return false,
+    };
+    if fb(own, "is_tailcall_alias") {
+        return fi(own, "alias_argc").is_none();
+    }
+    if fb(own, "is_stub") || fb(own, "is_thunk") {
+        return false;
+    }
+    real_body_effective_argc(Some(own)).is_none()
+}
+
+pub fn apply_twin_body_ceiling(results: &mut Json, analyses: &[Json]) -> Vec<Json> {
+    let owncode = owncode_map(analyses);
+    let forwarders = forwarder_keys(analyses, true);
+    let mut changes = Vec::new();
+    for mod_ in sorted_keys(results) {
+        let keys = sorted_keys(results.get(&mod_).unwrap());
+        for key in keys {
+            let entry = results.get(&mod_).unwrap().get(&key).unwrap().clone();
+            if fs(&entry, "export_kind") == Some("data") {
+                continue;
+            }
+            if forwarders.contains(&(mod_.to_lowercase(), key.clone())) {
+                continue;
+            }
+            let proto = fs(&entry, "prototype").unwrap_or("").trim_end_matches(';');
+            let (ret, types, argc) = parse_prototype(proto);
+            let argc = match argc {
+                Some(a) if a > 0 => a as i64,
+                _ => continue,
+            };
+            if is_variadic(&key, proto) {
+                continue;
+            }
+            let evidence = evidence_of(&entry);
+            if !evidence.iter().any(|t| t.starts_with("callsites:")) {
+                continue;
+            }
+            let own = owncode.get(&(mod_.to_lowercase(), key.clone())).copied();
+            let own = match own.filter(|o| o.truthy()) {
+                Some(o) if fb(o, "is_stub") || fb(o, "is_thunk") => o,
+                _ => continue,
+            };
+            if fb(own, "sealed_zero") {
+                continue;
+            }
+            let mut effs: Vec<(String, i64)> = Vec::new();
+            if let Some(e) = twin_body_effective_argc(Some(own)) {
+                effs.push(("own".to_string(), e));
+            }
+            let twin_mod = twin_module(&mod_.to_lowercase());
+            let twin_own = owncode.get(&(twin_mod.clone(), key.clone())).copied();
+            if let Some(twin_own) = twin_own {
+                if twin_body_undecidable(Some(twin_own)) {
+                    continue;
+                }
+                if let Some(te) = twin_body_effective_argc(Some(twin_own)) {
+                    effs.push((twin_mod.clone(), te));
+                }
+            }
+            if effs.is_empty() {
+                continue;
+            }
+            let values: BTreeSet<i64> = effs.iter().map(|(_, v)| *v).collect();
+            if values.len() != 1 {
+                continue;
+            }
+            let ceiling = effs[0].1;
+            if argc <= ceiling {
+                continue;
+            }
+            let new_types: Vec<String> =
+                types.iter().take(ceiling as usize).cloned().collect();
+            let new_proto =
+                build_prototype_r10(&key, ret.as_deref().unwrap_or("DWORD"), &new_types);
+            let tag = format!("round24:twin-ceiling-{ceiling}args");
+            let mut ev = evidence.clone();
+            if !ev.contains(&tag) {
+                ev.push(tag);
+            }
+            changes.push(obj(vec![
+                ("module", Json::str(&mod_)),
+                ("export", Json::str(&key)),
+                ("mechanism", Json::str("twin-body-ceiling")),
+                (
+                    "old_prototype",
+                    entry.get("prototype").cloned().unwrap_or(Json::Null),
+                ),
+                ("new_prototype", Json::str(&new_proto)),
+                (
+                    "old_tier",
+                    entry.get("sig_confidence").cloned().unwrap_or(Json::Null),
+                ),
+                (
+                    "new_tier",
+                    entry.get("sig_confidence").cloned().unwrap_or(Json::Null),
+                ),
+                ("ceiling", Json::int(ceiling)),
+                (
+                    "body_effective_argc",
+                    Json::Obj(
+                        effs.iter()
+                            .map(|(k, v)| (k.clone(), Json::int(*v)))
+                            .collect(),
+                    ),
+                ),
+            ]));
+            if let Some(e) = results.get_mut(&mod_).and_then(|m| m.get_mut(&key)) {
+                e.set("prototype", Json::str(&new_proto));
+                set_evidence(e, ev);
+            }
+        }
+    }
+    changes
+}
+
+pub struct SectionInfo {
+    pub name: String,
+    pub start: i64,
+    pub end: i64,
+    pub executable: bool,
+}
+
+fn c_identifier(key: &str, ordinal: Option<i64>) -> Option<String> {
+    let ident = !key.is_empty()
+        && key
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_alphabetic() || c == '_')
+            .unwrap_or(false)
+        && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if ident {
+        return Some(key.to_string());
+    }
+    ordinal.map(|o| format!("Ordinal_{o}"))
+}
+
+pub fn apply_mangled_data_reclassification(
+    results: &mut Json,
+    analyses: &[Json],
+    sections_by_module: &HashMap<String, Vec<SectionInfo>>,
+) -> Vec<Json> {
+    let mut rva_by_key: HashMap<(String, String), Option<i64>> = HashMap::new();
+    let mut ordinal_by_key: HashMap<(String, String), Option<i64>> = HashMap::new();
+    for a in analyses {
+        let mod_ = fs(a, "module").unwrap_or("").to_lowercase();
+        for e in farr(a, "exports") {
+            if let Some(k) = fs(e, "key") {
+                rva_by_key.insert((mod_.clone(), k.to_string()), fi(e, "rva"));
+                ordinal_by_key.insert((mod_.clone(), k.to_string()), fi(e, "ordinal"));
+            }
+        }
+    }
+    let mut changes = Vec::new();
+    for mod_ in sorted_keys(results) {
+        let keys = sorted_keys(results.get(&mod_).unwrap());
+        for key in keys {
+            let entry = results.get(&mod_).unwrap().get(&key).unwrap().clone();
+            if fs(&entry, "export_kind") == Some("data") {
+                continue;
+            }
+            if !is_mangled_data_export(Some(&key)) {
+                continue;
+            }
+            let mut new_record = entry.clone();
+            new_record.set("export_kind", Json::str("data"));
+            let rva = rva_by_key
+                .get(&(mod_.to_lowercase(), key.clone()))
+                .copied()
+                .flatten();
+            let section = rva.and_then(|rva| {
+                sections_by_module
+                    .get(&mod_.to_lowercase())
+                    .and_then(|secs| {
+                        secs.iter()
+                            .find(|s| s.start <= rva && rva < s.end)
+                            .map(|s| s.name.clone())
+                    })
+            });
+            if let Some(section) = &section {
+                new_record.set("data_section", Json::str(section));
+            }
+            let ordinal = ordinal_by_key
+                .get(&(mod_.to_lowercase(), key.clone()))
+                .copied()
+                .flatten();
+            let c_ident = c_identifier(&key, ordinal);
+            match &c_ident {
+                Some(ident) => {
+                    new_record.set(
+                        "data_declaration",
+                        Json::str(&format!("extern unsigned char {ident}[];")),
+                    );
+                }
+                None => {
+                    if let Json::Obj(fields) = &mut new_record {
+                        fields.retain(|(k, _)| k != "data_declaration");
+                    }
+                }
+            }
+            let mut evidence = evidence_of(&entry);
+            if !evidence.iter().any(|t| t == "round24:mangled-data") {
+                evidence.push("round24:mangled-data".to_string());
+            }
+            set_evidence(&mut new_record, evidence);
+            let data_declaration = fs(&new_record, "data_declaration")
+                .unwrap_or("")
+                .to_string();
+            if let Some(e) = results.get_mut(&mod_).and_then(|m| m.get_mut(&key)) {
+                *e = new_record;
+            }
+            changes.push(obj(vec![
+                ("module", Json::str(&mod_)),
+                ("export", Json::str(&key)),
+                ("mechanism", Json::str("mangled-data-reclass")),
+                (
+                    "section",
+                    section.map(|s| Json::str(&s)).unwrap_or(Json::Null),
+                ),
+                (
+                    "tier_before",
+                    entry.get("sig_confidence").cloned().unwrap_or(Json::Null),
+                ),
+                (
+                    "tier_after",
+                    entry.get("sig_confidence").cloned().unwrap_or(Json::Null),
+                ),
+                (
+                    "prototype_before",
+                    entry.get("prototype").cloned().unwrap_or(Json::Null),
+                ),
+                (
+                    "prototype_after",
+                    entry.get("prototype").cloned().unwrap_or(Json::Null),
+                ),
+                ("data_declaration", Json::str(&data_declaration)),
+            ]));
+        }
+    }
+    changes
+}
