@@ -249,6 +249,31 @@ fn main() {
         Some("fp") => fp(args.get(2).expect("dir")),
         Some("own") => own(args.get(2).expect("dir")),
         Some("tr") => tr(args.get(2).expect("dir"), args.get(3).expect("names")),
+        Some("rom") => rom(args.get(2).expect("image")),
+        Some("proto") => proto(args.get(2).expect("inference.json")),
+        Some("dispatch") => dispatch(
+            args.get(2).expect("emmc"),
+            args.get(3).expect("inference.json"),
+            args.get(4).expect("pseudo detail"),
+            args.get(5).expect("owncode out"),
+        ),
+        Some("round30") => round30(
+            args.get(2).expect("emmc"),
+            args.get(3).expect("inference.json"),
+            args.get(4).expect("zeroarg evidence"),
+        ),
+        Some("fw") => fw(
+            args.get(2).expect("emmc"),
+            args.get(3).expect("inference.json"),
+            args.get(4).expect("pseudo detail"),
+            args.get(5).expect("owncode out"),
+            args.get(6).expect("rules csv"),
+            args.get(7).map(|s| s.as_str()).unwrap_or("fresh"),
+        ),
+        Some("stub") => stub(
+            args.get(2).expect("emmc"),
+            args.get(3).expect("inference.json"),
+        ),
         Some("words") => {
             use std::io::BufRead;
             let stdin = std::io::stdin();
@@ -636,16 +661,16 @@ fn owncode_json(oc: &wince_core::scan::OwnCode) -> String {
             "\"jumpthrough_call_live\":{},\"call_live\":{},",
             "\"call_const_regs\":{},\"call_synth_addr_regs\":{},",
             "\"call_arg_origin\":{},\"call_synth_addr_bases\":{},",
-            "\"arg_deref_transfer\":[],\"arg_deref_subidx\":{},",
+            "\"arg_deref_transfer\":{},\"arg_deref_subidx\":{},",
             "\"call_stack_stores\":{},\"tail_b_target_va\":{},",
             "\"tail_b_setup_const\":{},\"tail_b_setup_written\":{},",
             "\"call_targets\":{},\"unresolved_calls\":{},",
             "\"sealed_via_callee\":{},\"marshal_shape\":{},",
             "\"spill_addrtake_slots\":{},\"saw_tailcall\":{},",
-            "\"passthrough_argc\":null,\"passthrough_target_rva\":null,",
+            "\"passthrough_argc\":{},\"passthrough_target_rva\":null,",
             "\"passthrough_forwarded\":null,\"passthrough_consumed\":null,",
-            "\"passthrough_calls\":null,\"internal_callee\":null,",
-            "\"setup_tailcall\":null,\"returns_field\":null,",
+            "\"passthrough_calls\":null,\"internal_callee\":{},",
+            "\"setup_tailcall\":{},\"returns_field\":null,\"jumpthrough_targets\":{},",
             "\"returns_count_field\":null}}"
         ),
         jopt_i64(oc.argc_reg),
@@ -683,6 +708,7 @@ fn owncode_json(oc: &wince_core::scan::OwnCode) -> String {
         jcall_u8(&oc.call_synth_addr_regs),
         cao,
         csab,
+        jarr_u8(&oc.arg_deref_transfer),
         jarr_u8(&oc.arg_deref_subidx),
         css,
         jopt_i64(oc.tail_b_target_va),
@@ -694,6 +720,10 @@ fn owncode_json(oc: &wince_core::scan::OwnCode) -> String {
         oc.marshal_shape,
         jarr_u8(&oc.spill_addrtake_slots),
         oc.saw_tailcall,
+        jopt_i64(oc.passthrough_argc),
+        oc.internal_callee.as_ref().map(|v| v.to_compact()).unwrap_or_else(|| "null".into()),
+        oc.setup_tailcall.as_ref().map(|v| v.to_compact()).unwrap_or_else(|| "null".into()),
+        format!("[{}]", oc.jumpthrough_targets.iter().map(|(va,m,k)| format!("[{},{},{}]", va, esc(m), esc(k))).collect::<Vec<_>>().join(",")),
     )
 }
 
@@ -791,4 +821,448 @@ fn tr(dir: &str, names_path: &str) {
         ));
     }
     println!("[{}]", out_modules.join(","));
+}
+
+
+// --- SHA-256 (golden harness only: module/file byte identity) ---
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
+                            0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+    let bitlen = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 { msg.push(0); }
+    msg.extend_from_slice(&bitlen.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(chunk[i*4..i*4+4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i-15].rotate_right(7) ^ w[i-15].rotate_right(18) ^ (w[i-15] >> 3);
+            let s1 = w[i-2].rotate_right(17) ^ w[i-2].rotate_right(19) ^ (w[i-2] >> 10);
+            w[i] = w[i-16].wrapping_add(s0).wrapping_add(w[i-7]).wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g; g = f; f = e; e = d.wrapping_add(t1);
+            d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        for (hi, v) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *hi = hi.wrapping_add(v);
+        }
+    }
+    h.iter().map(|v| format!("{v:08x}")).collect()
+}
+
+/// Golden dump of parse_emmc: header, modules (with PE sha256),
+/// files (with data sha256), copy table, extensions, model.
+fn rom(path: &str) {
+    let t0 = std::time::Instant::now();
+    let rom = wince_core::romimage::parse_emmc(path, None).expect("parse_emmc");
+    if std::env::var("ROM_TIMING").is_ok() {
+        eprintln!("parse_emmc {:.1}ms", t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let h = &rom.header;
+    let header: Vec<String> = [
+        h.dllfirst as u64, h.dlllast as u64, h.physfirst as u64, h.physlast as u64,
+        h.nummods as u64, h.ram_start as u64, h.ram_free as u64, h.ram_end as u64,
+        h.copy_entries as u64, h.copy_offset as u64, h.profile_len as u64,
+        h.profile_offset as u64, h.numfiles as u64, h.kernel_flags as u64,
+        h.fs_ram_percent as u64, h.drivglob_start as u64, h.drivglob_len as u64,
+        h.cpu_type as u64, h.misc_flags as u64, h.extensions as u64,
+        h.tracking_start as u64, h.tracking_len as u64, h.offset as u64,
+        h.ptoc_va as u64,
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect();
+    let copy: Vec<String> = rom
+        .copy_table
+        .iter()
+        .map(|r| format!("[{},{},{},{}]", r[0], r[1], r[2], r[3]))
+        .collect();
+    let ext: Vec<String> = rom
+        .extensions
+        .iter()
+        .map(|(t, n, d)| format!("[{},{},{},{}]", t, esc(n), d.len(), esc(&sha256_hex(d))))
+        .collect();
+    let modules: Vec<String> = rom
+        .modules
+        .iter()
+        .map(|m| {
+            let secs: Vec<String> = m
+                .sections
+                .iter()
+                .map(|(n, rva, vsize, flags)| {
+                    format!("[{},{},{},{}]", esc(n), rva, vsize, flags)
+                })
+                .collect();
+            format!(
+                "[{},{},{},{},{},{},{},{},{},{},{},[{}],{},{}]",
+                esc(&m.name), m.toc_index, m.e32_va, m.o32_va, m.load_va,
+                m.file_size, m.attributes, m.filetime, m.machine, m.image_base,
+                m.entry_rva, secs.join(","), m.pe.len(), esc(&sha256_hex(&m.pe))
+            )
+        })
+        .collect();
+    let files: Vec<String> = rom
+        .files
+        .iter()
+        .map(|f| {
+            format!(
+                "[{},{},{},{},{},{},{},{},{},{}]",
+                f.index, esc(&f.name), f.attributes, f.filetime, f.real_size,
+                f.comp_size, f.load_va, f.compressed, f.data.len(),
+                esc(&sha256_hex(&f.data))
+            )
+        })
+        .collect();
+    let container = match &rom.container {
+        Some((c, n)) => c.summary_json(Some(*n)),
+        None => "null".into(),
+    };
+    println!(
+        "{{\"container\":{},\"copy_table\":[{}],\"extensions\":[{}],\"files\":[{}],\
+         \"header\":[{}],\"load_base\":{},\"model\":{},\"modules\":[{}],\
+         \"romhdr_offset\":{},\"xip_file_offset\":{}}}",
+        container,
+        copy.join(","),
+        ext.join(","),
+        files.join(","),
+        header.join(","),
+        rom.load_base,
+        esc(&rom.model),
+        modules.join(","),
+        rom.romhdr_offset,
+        rom.xip_file_offset,
+    );
+}
+
+
+/// Golden dump: parse_prototype over every entry of an
+/// inference.json, plus usable/total counts.
+fn proto(path: &str) {
+    let text = std::fs::read_to_string(path).expect("read inference");
+    let v = wince_core::model::Json::parse(&text).expect("parse json");
+    let results = wince_core::model::Results::from_json(&v);
+    eprintln!(
+        "modules={} total={} usable={}",
+        results.modules.len(),
+        results.total(),
+        results.usable_count()
+    );
+    let mut rows: Vec<String> = Vec::new();
+    for (module, entries) in &results.modules {
+        for (key, entry) in entries {
+            let p = entry.prototype().unwrap_or("");
+            let (ret, types, argc) =
+                wince_core::model::parse_prototype(p.trim_end_matches(';'));
+            rows.push(format!(
+                "[{},{},{},[{}],{}]",
+                esc(module),
+                esc(key),
+                ret.as_deref().map(esc).unwrap_or_else(|| "null".into()),
+                types.iter().map(|t| esc(t)).collect::<Vec<_>>().join(","),
+                argc.map(|a| a.to_string()).unwrap_or_else(|| "null".into()),
+            ));
+        }
+    }
+    println!("[{}]", rows.join(","));
+}
+
+
+/// Differential harness: apply_stub_impl over ROM modules +
+/// a results file; dump changes/held/summary/results.
+fn stub(emmc: &str, inference: &str) {
+    let t0 = std::time::Instant::now();
+    let rom = wince_core::romimage::parse_emmc(emmc, None).expect("parse_emmc");
+    let mods: Vec<wince_core::trap::Mod> = rom
+        .modules
+        .into_iter()
+        .filter_map(|m| wince_core::trap::Mod::new(m.name, m.pe))
+        .collect();
+    let text = std::fs::read_to_string(inference).expect("read inference");
+    let v = wince_core::model::Json::parse(&text).expect("parse json");
+    let mut results = wince_core::model::Results::from_json(&v);
+    let (changes, held, summary) = wince_core::stub_impl::apply_stub_impl(&mut results, &mods);
+    eprintln!("stub layer {:.1}ms", t0.elapsed().as_secs_f64() * 1000.0);
+    println!(
+        "{{\"changes\":{},\"held\":{},\"summary\":{},\"results\":{}}}",
+        wince_core::model::Json::Arr(changes).to_compact(),
+        wince_core::model::Json::Arr(held).to_compact(),
+        summary.to_compact(),
+        results.to_json().to_compact(),
+    );
+}
+
+
+/// Differential harness: apply_round30_shared_trap.
+fn round30(emmc: &str, inference: &str, evidence_path: &str) {
+    let t0 = std::time::Instant::now();
+    let rom = wince_core::romimage::parse_emmc(emmc, None).expect("parse_emmc");
+    let mods: Vec<wince_core::trap::Mod> = rom
+        .modules
+        .into_iter()
+        .filter_map(|m| wince_core::trap::Mod::new(m.name, m.pe))
+        .collect();
+    let text = std::fs::read_to_string(inference).expect("read inference");
+    let v = wince_core::model::Json::parse(&text).expect("parse json");
+    let mut results = wince_core::model::Results::from_json(&v);
+    let evidence = std::fs::read_to_string(evidence_path)
+        .map_err(|e| e.to_string())
+        .and_then(|t| wince_core::round30::load_zeroarg_evidence(&t));
+    let (wc, wh, zc, zh, summary) = wince_core::round30::apply_round30_shared_trap(
+        &mut results,
+        &mods,
+        true,
+        true,
+        &evidence,
+    );
+    eprintln!("round30 layer {:.1}ms", t0.elapsed().as_secs_f64() * 1000.0);
+    println!(
+        "{{\"wrapper_changes\":{},\"wrapper_held\":{},\"zeroarg_changes\":{},\
+         \"zeroarg_held\":{},\"summary\":{},\"results\":{}}}",
+        wince_core::model::Json::Arr(wc).to_compact(),
+        wince_core::model::Json::Arr(wh).to_compact(),
+        wince_core::model::Json::Arr(zc).to_compact(),
+        wince_core::model::Json::Arr(zh).to_compact(),
+        summary.to_compact(),
+        results.to_json().to_compact(),
+    );
+}
+
+
+/// Build the analyses owncode map (module_lower, export) by
+/// scanning every export body, as analyze_module does.
+fn build_owncode_map(
+    mods: &[wince_core::trap::Mod],
+) -> wince_core::dispatch::OwncodeMap {
+    let mut map = wince_core::dispatch::OwncodeMap::new();
+    for m in mods {
+        let pd = wince_core::pdata::parse_pdata(&m.pe, &m.data);
+        let mut starts: std::collections::BTreeSet<u32> =
+            pd.starts().into_iter().collect();
+        for e in &m.pe.exports {
+            if e.forwarder.is_none() {
+                starts.insert(e.rva & !1);
+            }
+        }
+        if m.pe.entry_rva != 0 {
+            starts.insert(m.pe.entry_rva & !1);
+        }
+        let starts: Vec<u32> = starts.into_iter().collect();
+        for e in &m.pe.exports {
+            let name = match &e.name {
+                Some(n) => n.clone(),
+                None => continue,
+            };
+            if e.forwarder.is_some() {
+                continue;
+            }
+            let start = e.rva & !1;
+            let idx = starts.binary_search(&start).unwrap_or(0);
+            let next = starts.get(idx + 1).copied().unwrap_or(start + 4096);
+            let (end, is_thumb) = pd.scan_bounds(start, next);
+            let oc = wince_core::scan::scan_function_owncode(
+                &m.pe, &m.data, start, end, is_thumb,
+            );
+            map.insert((m.name.to_lowercase(), name), oc);
+        }
+    }
+    map
+}
+
+/// Differential harness: the four dispatch_argc rules, each on a
+/// fresh copy of the input results. Also dumps the owncode map
+/// (JSON) so the Python side runs on identical analyses.
+fn dispatch(emmc: &str, inference: &str, detail_path: &str, owncode_out: &str) {
+    let t0 = std::time::Instant::now();
+    let rom = wince_core::romimage::parse_emmc(emmc, None).expect("parse_emmc");
+    let mods: Vec<wince_core::trap::Mod> = rom
+        .modules
+        .into_iter()
+        .filter_map(|m| wince_core::trap::Mod::new(m.name, m.pe))
+        .collect();
+    let owncode = build_owncode_map(&mods);
+    eprintln!(
+        "owncode map {} entries {:.1}ms",
+        owncode.len(),
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+    // Dump owncode for the Python differential.
+    let mut rows: Vec<String> = Vec::new();
+    let mut keys: Vec<&(String, String)> = owncode.keys().collect();
+    keys.sort();
+    for k in keys {
+        rows.push(format!(
+            "[{},{},{}]",
+            esc(&k.0),
+            esc(&k.1),
+            owncode_json(&owncode[k])
+        ));
+    }
+    std::fs::write(owncode_out, format!("[{}]", rows.join(","))).expect("write owncode");
+
+    let text = std::fs::read_to_string(inference).expect("read inference");
+    let v = wince_core::model::Json::parse(&text).expect("parse json");
+    let base = wince_core::model::Results::from_json(&v);
+    let detail_text = std::fs::read_to_string(detail_path).expect("read detail");
+    let detail_v = wince_core::model::Json::parse(&detail_text).expect("parse detail");
+    let detail: Vec<wince_core::model::Json> = match &detail_v {
+        wince_core::model::Json::Arr(items) => items.clone(),
+        wince_core::model::Json::Obj(_) => match detail_v.get("rows") {
+            Some(wince_core::model::Json::Arr(items)) => items.clone(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+
+    let run = |f: &dyn Fn(
+        &mut wince_core::model::Results,
+    ) -> (Vec<wince_core::model::Json>, Vec<wince_core::model::Json>, wince_core::model::Json)| {
+        let mut results = base.clone();
+        let (c, h, s) = f(&mut results);
+        format!(
+            "{{\"changes\":{},\"held\":{},\"summary\":{},\"results\":{}}}",
+            wince_core::model::Json::Arr(c).to_compact(),
+            wince_core::model::Json::Arr(h).to_compact(),
+            s.to_compact(),
+            results.to_json().to_compact(),
+        )
+    };
+    let info_zero = run(&|r| wince_core::dispatch::apply_dispatch_info_zero(r, &mods));
+    let forwarded =
+        run(&|r| wince_core::dispatch::apply_forwarded_identity(r, &owncode, &mods));
+    let vtable = run(&|r| wince_core::dispatch::apply_vtable_slot_arity(r, &owncode, &mods));
+    let pseudo_zero =
+        run(&|r| wince_core::dispatch::apply_pseudo_zero_correction(r, &owncode, &detail));
+    eprintln!("dispatch total {:.1}ms", t0.elapsed().as_secs_f64() * 1000.0);
+    println!(
+        "{{\"info_zero\":{},\"forwarded\":{},\"vtable\":{},\"pseudo_zero\":{}}}",
+        info_zero, forwarded, vtable, pseudo_zero
+    );
+}
+
+
+/// Differential harness: final-witness rules by name, each on a
+/// fresh copy of the input results (mode=fresh) or chained in
+/// order (mode=seq). Callsites empty, ghidra_argc None on both
+/// sides; owncode dumped for the Python differential.
+fn fw(emmc: &str, inference: &str, detail_path: &str, owncode_out: &str, rules_csv: &str, mode: &str) {
+    let t0 = std::time::Instant::now();
+    let rom = wince_core::romimage::parse_emmc(emmc, None).expect("parse_emmc");
+    let mods: Vec<wince_core::trap::Mod> = rom
+        .modules
+        .into_iter()
+        .filter_map(|m| wince_core::trap::Mod::new(m.name, m.pe))
+        .collect();
+    let owncode = build_owncode_map(&mods);
+    eprintln!("owncode map {} entries {:.1}ms", owncode.len(), t0.elapsed().as_secs_f64()*1000.0);
+    let mut rows: Vec<String> = Vec::new();
+    let mut keys: Vec<&(String,String)> = owncode.keys().collect(); keys.sort();
+    for k in keys { rows.push(format!("[{},{},{}]", esc(&k.0), esc(&k.1), owncode_json(&owncode[k]))); }
+    std::fs::write(owncode_out, format!("[{}]", rows.join(","))).expect("write owncode");
+    let text = std::fs::read_to_string(inference).expect("read inference");
+    let v = wince_core::model::Json::parse(&text).expect("parse json");
+    let base = wince_core::model::Results::from_json(&v);
+    let detail_text = std::fs::read_to_string(detail_path).expect("read detail");
+    let detail_v = wince_core::model::Json::parse(&detail_text).expect("parse detail");
+    let detail: Vec<wince_core::model::Json> = match &detail_v {
+        wince_core::model::Json::Arr(items) => items.clone(),
+        wince_core::model::Json::Obj(_) => match detail_v.get("rows") {
+            Some(wince_core::model::Json::Arr(items)) => items.clone(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+    let callsites: Vec<wince_core::final_witness::CallSite> = Vec::new();
+    let inputs = wince_core::final_witness::FwInputs {
+        owncode: &owncode,
+        callsites: &callsites,
+        pseudo_detail: &detail,
+        ghidra_argc: None,
+        mods: &mods,
+        ce_version: Some((6, 0)),
+    };
+    type RuleFn = fn(&mut wince_core::model::Results, &wince_core::final_witness::FwInputs)
+        -> wince_core::final_witness::RuleOut;
+    let lookup = |name: &str| -> RuleFn {
+        use wince_core::final_witness as fw_;
+        match name {
+            "placeholder_noargc_sealed" => fw_::apply_placeholder_noargc_sealed,
+            "stream_family_corroboration" => fw_::apply_stream_family_corroboration,
+            "twin_tailcall_transfer" => fw_::apply_twin_tailcall_transfer,
+            "same_name_donor" | "same_name_donor_2" => fw_::apply_same_name_donor_transfer,
+            "sealed_sites_extension" => fw_::apply_sealed_sites_extension,
+            "pseudo_top_consumption" => fw_::apply_pseudo_top_consumption,
+            "pseudo_top_consumption_2pos" => fw_::apply_pseudo_top_consumption_2pos,
+            "pseudo_top_consumption_diverge" => fw_::apply_pseudo_top_consumption_diverge,
+            "pseudo_top_consumption_cycle" => fw_::apply_pseudo_top_consumption_cycle,
+            "static_stack_top_pseudo" => fw_::apply_static_stack_top_pseudo,
+            "filed0_pseudo_noargc" => fw_::apply_filed0_pseudo_noargc,
+            "placeholder_pseudo_noargc" => fw_::apply_placeholder_pseudo_noargc,
+            "sibling_aggregate_callsites" => fw_::apply_sibling_aggregate_callsites,
+            "filed_correction_donor" => fw_::apply_filed_correction_donor,
+            "stream_verbset_corroboration" => fw_::apply_stream_verbset_corroboration,
+            "placeholder_body_witness_noargc" => fw_::apply_placeholder_body_witness_noargc,
+            "sealed_sites_second_witness" => fw_::apply_sealed_sites_second_witness,
+            "pseudo_exact_consumption_diverge" => fw_::apply_pseudo_exact_consumption_diverge,
+            "static_stack_top_pseudo_2pos" => fw_::apply_static_stack_top_pseudo_2pos,
+            "twin_trap_forward_aggregate" => fw_::apply_twin_trap_forward_aggregate,
+            "tailcall_alias_pseudo" => fw_::apply_tailcall_alias_pseudo,
+            "stream_contract_independent_filed" => fw_::apply_stream_contract_independent_filed,
+            "twin_forward_aggregate_mixed" => fw_::apply_twin_forward_aggregate_mixed,
+            "tailcall_alias_import_transfer" => fw_::apply_tailcall_alias_import_transfer,
+            "setup_tailcall_target_witness" => fw_::apply_setup_tailcall_target_witness,
+            "split_internal_callee_pseudo" => fw_::apply_split_internal_callee_pseudo,
+            "stub_jumpthrough_import_transfer" => fw_::apply_stub_jumpthrough_import_transfer,
+            "placeholder_targeted_ghidra_zero" => fw_::apply_placeholder_targeted_ghidra_zero,
+            "forwarding_family_donor" => fw_::apply_forwarding_family_donor,
+            "jump_entry_alias" => fw_::apply_jump_entry_alias,
+            "alias_target_zero" => fw_::apply_alias_target_zero,
+            "placeholder_cycle_ghidra_zero" => fw_::apply_placeholder_cycle_ghidra_zero,
+            "gpa_slot_callsite" => fw_::apply_gpa_slot_callsite,
+            "ensemble_witness" => fw_::apply_ensemble_witness,
+            "stub_variadic" => fw_::apply_stub_variadic,
+            other => panic!("unknown fw rule {other}"),
+        }
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut seq_results = base.clone();
+    for name in rules_csv.split(',') {
+        let f = lookup(name);
+        let mut results = if mode == "seq" { seq_results.clone() } else { base.clone() };
+        let t1 = std::time::Instant::now();
+        let (c, h, s) = f(&mut results, &inputs);
+        eprintln!("fw {name} changes={} held={} {:.1}ms", c.len(), h.len(), t1.elapsed().as_secs_f64()*1000.0);
+        if mode == "seq" { seq_results = results.clone(); }
+        out.push(format!(
+            "{}:{{\"changes\":{},\"held\":{},\"summary\":{},\"results\":{}}}",
+            esc(name),
+            wince_core::model::Json::Arr(c).to_compact(),
+            wince_core::model::Json::Arr(h).to_compact(),
+            s.to_compact(),
+            results.to_json().to_compact(),
+        ));
+    }
+    eprintln!("fw total {:.1}ms", t0.elapsed().as_secs_f64()*1000.0);
+    println!("{{{}}}", out.join(","));
 }

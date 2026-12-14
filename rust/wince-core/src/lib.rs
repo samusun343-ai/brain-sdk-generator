@@ -9,10 +9,18 @@
 //! dependency.
 
 pub mod arm;
+pub mod b000ff;
+pub mod json;
+pub mod model;
+pub mod romimage;
+pub mod round30;
+pub mod dispatch;
+pub mod final_witness;
 pub mod dynreg;
 pub mod opstr;
 pub mod owncode;
 pub mod scan;
+pub mod stub_impl;
 pub mod sha1;
 pub mod pdata;
 pub mod pe;

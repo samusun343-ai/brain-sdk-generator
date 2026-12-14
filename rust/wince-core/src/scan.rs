@@ -16,6 +16,7 @@ use crate::owncode::{
     dispatcher_code, effective_imm, parse_imm, parse_reg_list, read_regs, reg_num, sp_offset,
     spill_arg_for, TextInsn,
 };
+use crate::model::Json;
 use crate::pe::PEFile;
 use crate::thumb::disasm_thumb;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -45,6 +46,12 @@ pub struct OwnCode {
     pub rbw_regs: Vec<u8>,
     pub is_tailcall_alias: bool,
     pub alias_target_va: Option<i64>,
+    /// analyze_module post-field (export key of the alias target);
+    /// None until the module-analysis stage fills it.
+    pub alias_target_key: Option<String>,
+    pub alias_argc: Option<i64>,
+    pub alias_target_rbw: Option<Vec<u8>>,
+    pub alias_returns_value: Option<bool>,
     pub is_stub: bool,
     pub wrapper_shape: String,
     pub sealed_zero: bool,
@@ -68,6 +75,12 @@ pub struct OwnCode {
     pub marshal_shape: bool,
     pub spill_addrtake_slots: Vec<u8>,
     pub saw_tailcall: bool,
+    /// analyze_module post-fields; empty/None until that stage.
+    pub internal_callee: Option<Json>,
+    pub jumpthrough_targets: Vec<(i64, String, String)>,
+    pub arg_deref_transfer: Vec<u8>,
+    pub passthrough_argc: Option<i64>,
+    pub setup_tailcall: Option<Json>,
 }
 
 fn image_end_va(pe: &PEFile) -> i64 {
