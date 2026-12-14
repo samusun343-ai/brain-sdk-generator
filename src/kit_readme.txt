@@ -12,7 +12,7 @@ Layout
 ------
   COVERAGE.txt        self-verification result (PASS/FAIL per category)
   manifest.json       image, OS and counts, per-module hashes
-  provenance.json     origin of every file/module (DESIGN.md section 7)
+  provenance.json     origin of every file/module
   profile.txt         OS version, CPU, memory, screen
   inventory.txt       every file found, with size and SHA-256
   modules.txt         every PE module found, with exports/imports
@@ -39,14 +39,13 @@ and Shlwapi.h carries the shlwapi.dll content under
 its documented casing (Learn: Header: Shlwapi.h).
 There are no alias or shim headers: each renamed
 module's content is emitted under its conventional
-name only.  See DESIGN.md section 8.1 for the full
-mapping.  The contents behind these names are the kit's
+name only.  The contents behind these names are the kit's
 own device-derived declarations, never the SDK's.
 
 Signatures
 ---------
-Each prototype carries a comment marking its provenance
-(DESIGN.md section 6.3): INFERRED (code evidence, with its
+Each prototype carries a comment marking its provenance:
+INFERRED (code evidence, with its
 confidence and the evidence that supports it) or UNKNOWN
 (no evidence; declared as void* Ordinal_N(void)). There is
 no dictionary in this tool: every signature comes from the
@@ -68,7 +67,7 @@ disagreement) prints that evidence instead of claiming
 Parameter naming
 ----------------
 Parameter names and placeholder types in the headers are
-evidence-derived by the naming engine (naming/SPEC.md),
+evidence-derived by the naming engine,
 under the {convention} convention. Hungarian is the
 default, chosen by user delegation, and reversible:
 regenerate with --convention own-dialect for the tool's

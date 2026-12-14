@@ -8,10 +8,15 @@ does not cover the third-party components below, which remain
 under their own licenses.
 
 No third-party source code is copied into this tree.  The only
-third-party code linked into the binary is the Rust crates in
-section 1 (default build only) and the Rust standard library;
-everything in section 2 is an optional external program run as a
-separate subprocess and is not bundled or redistributed.
+third-party code statically linked into the binary is the Rust
+crates in section 1 (default build only) and the Rust standard
+library.  Like any Rust binary, it also dynamically links the
+host toolchain's system libraries at run time (on GNU/Linux,
+typically libc, libm and libgcc_s); those are not bundled or
+redistributed here and remain under their own licenses.
+Everything in section 2 is an optional external program run as a
+separate subprocess (or, for llvm-dlltool, invoked by a script
+the tool generates) and is not bundled or redistributed.
 
 Anyone redistributing a built binary must include this NOTICE
 and THIRD-PARTY-LICENSES with it (Apache-2.0 section 4(a)/(d)
@@ -163,12 +168,14 @@ the Legal section of the CONTRIBUTING.md guide.
 None of these is a build dependency, none is bundled with or
 redistributed by this tool, and no code from any of them is in
 this tree.  Each is run as a separate process only when already
-present on the host; when absent, only its own lane is skipped
-and that is reported in the output.  Their licenses therefore
-impose no terms on this tool, but they are listed here so the
-inventory of what the tool may invoke is complete.  Anyone
-redistributing one of these programs itself must comply with
-its license.
+present on the host.  In the analyze pipeline, an absent program
+skips only its own lane and that is reported in the output; the
+sdapp library function instead returns an error when mtools is
+absent (it is not reached from the CLI).  Their licenses
+therefore impose no terms on this tool, but they are listed here
+so the inventory of what the tool may invoke is complete.
+Anyone redistributing one of these programs itself must comply
+with its license.
 
 - RetDec (`retdec-decompiler`): run on modules extracted from
   the input image as one agreement witness; found via
@@ -181,9 +188,11 @@ its license.
   notices; those obligations belong to whoever redistributes
   RetDec, not to this tool.
 
-- clang (default `clang-18`, `--clang` to change): used by
-  the verify stage to syntax-check generated headers.  Absent
-  clang is reported as `skipped`, never as a pass.
+- clang (default `clang-18`, `--clang` to change; if
+  `clang-18` is absent the verify stage falls back to `clang`
+  or another `clang-<n>` on PATH): used by the verify stage to
+  syntax-check generated headers.  Absent clang is reported as
+  `skipped`, never as a pass.
   License: Apache-2.0 with LLVM Exceptions
   (SPDX: Apache-2.0 WITH LLVM-exception), The LLVM Project.
   Source: https://llvm.org
@@ -196,13 +205,26 @@ its license.
   It is invoked as a separate program only; this tool is not
   a derivative work of it and does not distribute it.
 
+- llvm-dlltool (`llvm-dlltool-18` or `llvm-dlltool`): not
+  invoked by this tool itself.  The generated kit contains a
+  `build-import-libs.sh` script (an original template of this
+  project, MIT as above) which the kit's user may run to build
+  import libraries from the kit's .def files; that script looks
+  for llvm-dlltool on PATH and runs it as a separate program.
+  License: Apache-2.0 with LLVM Exceptions
+  (SPDX: Apache-2.0 WITH LLVM-exception), The LLVM Project.
+  Source: https://llvm.org
+
 3. Templates and generated output
 ---------------------------------
 `src/kit_readme.txt` is an original template of this project
 (MIT, as above) embedded in the binary and written into each
-generated kit as its README.  No fonts, icons, images, or
+generated kit as its README; the same applies to the header
+comment text and the `build-import-libs.sh` script template
+embedded in `src/generate.rs`.  No fonts, icons, images, or
 other third-party data files are included in this tree or in
-the binary.
+the binary.  Test fixtures in `tests/` are synthetic,
+constructed in the test code itself.
 
 A generated kit (headers, .def files, inventories) is
 per-device output derived at run time from the user's own

@@ -89,10 +89,16 @@ and says so in the output, never faking a pass.
   disables it. A cold run (empty cache) is the slow path —
   tens of minutes on a many-module image; results are cached
   per module under the inference cache.
-- **clang** (default `clang-18`): verify-stage header-compile
-  check. Absent ⇒ `skipped` in `verify.json`.
+- **clang** (default `clang-18`, with fallback to `clang` /
+  `clang-<n>`): verify-stage header-compile check. Absent ⇒
+  `skipped` in `verify.json`.
 - **mdir** (mtools): only for the opt-in `--cross-check` of FAT
-  totals.
+  totals. (The sdapp library helper, not reached from the CLI,
+  additionally uses mtools' `mformat`/`mmd`/`mcopy`.)
+- **llvm-dlltool**: not run by the tool; the generated kit's
+  `build-import-libs.sh` script uses it, when the kit's user
+  runs that script, to build import libraries from the .def
+  files.
 
 ## Generality
 
@@ -142,10 +148,13 @@ components it uses:
   option of their licenses; the Rust standard library is also
   statically linked. `--no-default-features` links no
   third-party crates.
-- RetDec (MIT), clang (Apache-2.0 with LLVM Exceptions), and
-  GNU mtools (GPL-3.0-or-later) are optional external programs
-  run as subprocesses when present; none is bundled or
-  redistributed.
+- RetDec (MIT), clang and llvm-dlltool (Apache-2.0 with LLVM
+  Exceptions), and GNU mtools (GPL-3.0-or-later) are optional
+  external programs run as subprocesses when present (llvm-dlltool
+  only by the generated kit's script); none is bundled or
+  redistributed. The binary also dynamically links the host
+  toolchain's system libraries (e.g. libc/libm/libgcc_s on
+  GNU/Linux), which are likewise not bundled.
 
 The full inventory with copyright holders is in
 [NOTICE](NOTICE) and the verbatim license texts are in

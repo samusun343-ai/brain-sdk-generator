@@ -620,7 +620,7 @@ pub fn verify_kit(
     for gone in ["ws2.h", "shlwapi.h"] {
         if kit.join("include").join(gone).exists() {
             failures.push(format!(
-                "include/{gone} must not exist (no alias/shim headers; see DESIGN.md section 8.1)"
+                "include/{gone} must not exist (no alias/shim headers)"
             ));
         }
     }
@@ -651,7 +651,7 @@ pub fn verify_kit(
                 kit_includes.sort();
                 if !kit_includes.is_empty() {
                     failures.push(format!(
-                        "include/{hdr} is an alias/shim header (declares nothing, only includes {kit_includes:?}); no shim headers are allowed (DESIGN.md section 8.1)"
+                        "include/{hdr} is an alias/shim header (declares nothing, only includes {kit_includes:?}); no shim headers are allowed"
                     ));
                 }
             }
