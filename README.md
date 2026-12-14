@@ -130,8 +130,27 @@ is needed or bundled.
 
 ## License
 
-MIT (see [LICENSE](LICENSE)). Third-party components and the
-optional subprocess tools are listed in [NOTICE](NOTICE).
+This tool's own source is MIT-licensed (see [LICENSE](LICENSE),
+copyright the brain-sdk-generator contributors). That license
+covers only this project's own code, not the third-party
+components it uses:
+
+- The default build links the Apache-2.0
+  [ghidra-decompiler](https://crates.io/crates/ghidra-decompiler)
+  crate (which embeds SLEIGH language files from Ghidra) and
+  its transitive Rust dependencies, all used under the MIT
+  option of their licenses; the Rust standard library is also
+  statically linked. `--no-default-features` links no
+  third-party crates.
+- RetDec (MIT), clang (Apache-2.0 with LLVM Exceptions), and
+  GNU mtools (GPL-3.0-or-later) are optional external programs
+  run as subprocesses when present; none is bundled or
+  redistributed.
+
+The full inventory with copyright holders is in
+[NOTICE](NOTICE) and the verbatim license texts are in
+[THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES); both must be
+included when redistributing a built binary.
 
 The tool's own source is clean. A generated kit is per-device
 output derived from that device's image; whether and how to

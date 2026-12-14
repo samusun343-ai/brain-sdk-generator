@@ -18,7 +18,9 @@ name = "wince-core"
 path = "src/main.rs"
 
 # The default build includes the `ghidra-rust` feature: the
-# pure-Rust ghidra-decompiler crate (Apache-2.0, see NOTICE)
+# pure-Rust ghidra-decompiler crate (Apache-2.0; transitive
+# dependencies under MIT -- see NOTICE and
+# THIRD-PARTY-LICENSES)
 # for in-process targeted decompilation.  There is no Java
 # Ghidra subprocess; the own-engine signature gate covers what
 # Ghidra full mode used to supply.  Building the default

@@ -16,7 +16,9 @@ cargo build --release            # default: ghidra-rust lane on
 
 - **Default** (`ghidra-rust` feature on): targeted
   decompilation runs in-process via the pure-Rust
-  ghidra-decompiler crate (Apache-2.0, see `NOTICE`), fetched
+  ghidra-decompiler crate (Apache-2.0; its transitive
+  dependencies are used under MIT -- see `NOTICE` and
+  `THIRD-PARTY-LICENSES`), fetched
   from crates.io at build time or vendored with `cargo vendor`.
   No Java and no network at run time.
 - **`--no-default-features`**: no external dependencies, builds
