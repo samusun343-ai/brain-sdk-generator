@@ -86,11 +86,13 @@ fn twin_reconcile_specificity_merge() {
         r#"{"x.dll":{
              "Foo":{"prototype":"HANDLE Foo(LPWSTR a0, DWORD a1);","sig_source":"inferred","sig_confidence":"high","sig_evidence":[]},
              "Bar":{"prototype":"DWORD Bar(DWORD a0);","sig_source":"inferred","sig_confidence":"medium","sig_evidence":["arg0:consts-0,127,1024"]},
-             "Baz":{"prototype":"BOOL Baz(DWORD a0);","sig_source":"inferred","sig_confidence":"medium","sig_evidence":[]}},
+             "Baz":{"prototype":"BOOL Baz(DWORD a0);","sig_source":"inferred","sig_confidence":"medium","sig_evidence":[]},
+             "Qux":{"prototype":"BOOL Qux(void);","sig_source":"inferred","sig_confidence":"medium","sig_evidence":["owncode:returns-boolish","retval:cmp-0x3"]}},
            "k.x.dll":{
              "Foo":{"prototype":"DWORD Foo(LPVOID a0, LPVOID a1);","sig_source":"inferred","sig_confidence":"medium","sig_evidence":[]},
              "Bar":{"prototype":"DWORD Bar(LPVOID a0);","sig_source":"inferred","sig_confidence":"medium","sig_evidence":[]},
-             "Baz":{"prototype":"DWORD Baz(DWORD a0);","sig_source":"inferred","sig_confidence":"medium","sig_evidence":[]}}}"#,
+             "Baz":{"prototype":"DWORD Baz(DWORD a0);","sig_source":"inferred","sig_confidence":"medium","sig_evidence":[]},
+             "Qux":{"prototype":"DWORD Qux(void);","sig_source":"inferred","sig_confidence":"medium","sig_evidence":[]}}}"#,
     )
     .unwrap();
     let changes = apply_twin_reconcile(&mut results);
@@ -100,13 +102,19 @@ fn twin_reconcile_specificity_merge() {
             .and_then(|e| e.get("prototype")).and_then(|v| v.as_str()).unwrap();
         assert_eq!(p, "HANDLE Foo(LPWSTR a0, LPVOID a1);");
     }
-    // Bar: constant-set scalar evidence blocks pointer adoption.
-    let p = results.get("x.dll").and_then(|mm| mm.get("Bar"))
-        .and_then(|e| e.get("prototype")).and_then(|v| v.as_str()).unwrap();
-    assert_eq!(p, "DWORD Bar(DWORD a0);");
-    // Baz: BOOL vs DWORD is not spread.
+    // Bar: constant-set scalar evidence refutes the twin LPVOID.
+    for m in ["x.dll", "k.x.dll"] {
+        let p = results.get(m).and_then(|mm| mm.get("Bar"))
+            .and_then(|e| e.get("prototype")).and_then(|v| v.as_str()).unwrap();
+        assert_eq!(p, "DWORD Bar(DWORD a0);");
+    }
+    // Baz: bare BOOL vs DWORD is not spread.
     let p = results.get("k.x.dll").and_then(|mm| mm.get("Baz"))
         .and_then(|e| e.get("prototype")).and_then(|v| v.as_str()).unwrap();
     assert_eq!(p, "DWORD Baz(DWORD a0);");
-    assert_eq!(changes.len(), 2);
+    // Qux: two-witness BOOL spreads to the twin.
+    let p = results.get("k.x.dll").and_then(|mm| mm.get("Qux"))
+        .and_then(|e| e.get("prototype")).and_then(|v| v.as_str()).unwrap();
+    assert_eq!(p, "BOOL Qux(void);");
+    assert_eq!(changes.len(), 4);
 }
