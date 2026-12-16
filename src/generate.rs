@@ -255,14 +255,14 @@ fn wince_types_h(os_version: &str) -> String {
     out.push_str(
         "\n/* Opaque minimum-size types: see WINCE_KIT_STRICT_OPAQUE\n   in the kit README.  Default is void (declaration is\n   LPVOID); strict mode is an opaque union of at least\n   the named size. */\n#ifdef WINCE_KIT_STRICT_OPAQUE\n",
     );
-    for n in [16, 32, 64, 128, 256] {
+    for n in [8, 16, 32, 64, 128, 256] {
         out.push_str(&format!(
             "typedef union {{ void *_align[{}]; unsigned char _bytes[{n}]; }} WINCE_KIT_OPAQUE_MIN{n};\n",
             n / 4
         ));
     }
     out.push_str("#else\n");
-    for n in [16, 32, 64, 128, 256] {
+    for n in [8, 16, 32, 64, 128, 256] {
         out.push_str(&format!("typedef void WINCE_KIT_OPAQUE_MIN{n};\n"));
     }
     out.push_str("#endif\n");
@@ -368,7 +368,7 @@ const CONST_STRING_PARAM: &[(&str, &str)] = &[
 
 /// Apply CONST_STRING_PARAM to a generated declaration's
 /// top-level parameter list.
-fn const_string_params(decl: &str) -> String {
+fn const_string_params(decl: &str, evidence: &[String]) -> String {
     let (Some(open), Some(close)) = (decl.find('('), decl.rfind(')'))
     else {
         return decl.to_string();
@@ -394,9 +394,30 @@ fn const_string_params(decl: &str) -> String {
         cur.push(ch);
     }
     parts.push(cur);
+    // A parameter the body writes through (deref direction
+    // includes w) is an output buffer: const-ifying it would
+    // invite passing a literal to be overwritten, so those
+    // positions keep the mutable form.
+    let write_pos = |pos: usize| {
+        let prefix = format!("arg{pos}:deref-size>=");
+        evidence.iter().any(|t| {
+            t.strip_prefix(&prefix)
+                .map(|rest| {
+                    rest.rsplit('-')
+                        .next()
+                        .map(|dirs| dirs.contains('w'))
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false)
+        })
+    };
     let parts: Vec<String> = parts
         .iter()
-        .map(|param| {
+        .enumerate()
+        .map(|(pos, param)| {
+            if write_pos(pos) {
+                return param.clone();
+            }
             let trimmed = param.trim_start();
             for (from, to) in CONST_STRING_PARAM {
                 if let Some(rest) = trimmed.strip_prefix(from) {
@@ -4096,8 +4117,19 @@ fn opaque_bucket(evidence: &[String], pos: usize) -> Option<i64> {
         }
     }
     let size_lb = size_lb?;
-    if !(16..=256).contains(&size_lb) || !width4 {
+    if size_lb < 8 || !width4 {
         return None;
+    }
+    // Small structs (8..16) need a tighter shape: at least
+    // two field offsets with no gap over 8, so a single
+    // scalar out-parameter never qualifies.  Larger lower
+    // bounds cap at MIN256: the bucket is a lower bound, so
+    // rounding down is exact, not an overclaim.
+    if size_lb < 16 {
+        if offsets.unwrap_or(0) < 2 || max_gap.unwrap_or(i64::MAX) > 8 {
+            return None;
+        }
+        return Some(8);
     }
     if offsets.unwrap_or(0) < 4 || max_gap.unwrap_or(i64::MAX) > 32 {
         return None;
@@ -4708,7 +4740,7 @@ fn module_header(
         }
         // String-pointer parameters get their const form
         // (constness not derivable; see CONST_STRING_PARAM).
-        let declaration = const_string_params(&declaration);
+        let declaration = const_string_params(&declaration, &rexp.sig_evidence);
         // Kernel-only names (not also declared by a user-space
         // module, so legitimate user-mode calls through the
         // twin are never warned about) carry the deprecated
@@ -6242,16 +6274,17 @@ mod tests {
         // and non-string parameters are untouched.
         assert_eq!(
             const_string_params(
-                "extern LPVOID MessageBoxW(DWORD a0, LPWSTR pwsz, LPWSTR pwsz2, DWORD a3);"
+                "extern LPVOID MessageBoxW(DWORD a0, LPWSTR pwsz, LPWSTR pwsz2, DWORD a3);",
+                &[]
             ),
             "extern LPVOID MessageBoxW(DWORD a0, LPCWSTR pwsz, LPCWSTR pwsz2, DWORD a3);"
         );
         assert_eq!(
-            const_string_params("extern LPWSTR GetCommandLineW(void);"),
+            const_string_params("extern LPWSTR GetCommandLineW(void);", &[]),
             "extern LPWSTR GetCommandLineW(void);"
         );
         assert_eq!(
-            const_string_params("extern unsigned char errno[];"),
+            const_string_params("extern unsigned char errno[];", &[]),
             "extern unsigned char errno[];"
         );
     }
