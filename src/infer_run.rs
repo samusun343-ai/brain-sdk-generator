@@ -50,7 +50,8 @@ use crate::layers_twin::{
     apply_deref_guard, apply_m1_cap, apply_mangled_data_reclassification,
     apply_twin_agreement_promotion, apply_twin_body_ceiling,
     apply_twin_jumpthrough_adjudication_rule, apply_twin_owncode_agreement_rule,
-    apply_twin_reconcile, apply_twin_type_transfer_rule, SectionInfo,
+    apply_family_reconcile, apply_twin_reconcile,
+    apply_twin_type_transfer_rule, SectionInfo,
 };
 use crate::model::{parse_prototype, Json, Results};
 use crate::msvc_demangle::{
@@ -2545,6 +2546,26 @@ pub fn run_inference(
         "twin-reconcile-changes.json",
         &twin_reconcile_changes,
     );
+    // Interface-family reconciliation (see layers_twin):
+    // same-name prototypes across strongly-overlapping export
+    // name sets, guarded slot merge, argc conflicts held.
+    let (family_reconcile_changes, family_reconcile_held) =
+        apply_family_reconcile(&mut results);
+    progress(&format!(
+        "family-reconcile: {} entries reconciled, {} held",
+        family_reconcile_changes.len(),
+        family_reconcile_held.len()
+    ));
+    write_changes(
+        out_dir,
+        "family-reconcile-changes.json",
+        &family_reconcile_changes,
+    );
+    write_changes(
+        out_dir,
+        "family-reconcile-held.json",
+        &family_reconcile_held,
+    );
 
     // used / needed types + final writes
     let mut used_types: BTreeSet<String> = BTreeSet::new();
@@ -2786,6 +2807,17 @@ pub fn run_inference(
             obj(vec![
                 ("applied", Json::Bool(true)),
                 ("changes", Json::int(twin_reconcile_changes.len() as i64)),
+            ]),
+        ),
+        (
+            "family_reconcile",
+            obj(vec![
+                ("applied", Json::Bool(true)),
+                (
+                    "changes",
+                    Json::int(family_reconcile_changes.len() as i64),
+                ),
+                ("held", Json::int(family_reconcile_held.len() as i64)),
             ]),
         ),
         ("twin_jumpthrough_adjudication", twin_jumpthrough_summary),

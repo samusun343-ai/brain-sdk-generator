@@ -2150,3 +2150,476 @@ pub fn apply_twin_reconcile(results: &mut Json) -> Vec<Json> {
     }
     changes
 }
+
+// ---------------------------------------------------------------------------
+// interface-family reconciliation: generalization of the twin
+// merge to modules whose export-name sets overlap strongly
+// (Jaccard >= 0.7, at least 5 shared names, twin pairs not an
+// edge).  Such modules are separate implementations of one
+// interface, so same-name prototypes should agree; remaining
+// disagreement is mostly evidence asymmetry.  Unlike twins,
+// family members can genuinely differ in contract (an extra
+// context argument in one implementation), so the guards are
+// stricter than the twin merge:
+// - argc conflicts and variadic copies are held, never forced
+//   (a majority argc can be a majority of stubs);
+// - a specific slot type spreads only with support from at
+//   least two copies or deref evidence on a supporting copy;
+// - string types spread over LPVOID only with string-width
+//   deref evidence (a wide struct deref is not a string);
+// - BOOL vs DWORD return needs the two-witness evidence;
+// - a small-integer constant set on a DWORD copy proves the
+//   scalar and corrects pointer-typed copies, as in twins;
+// - placeholder copies (unknown source / void* return) adopt
+//   the family's merged form.
+// ---------------------------------------------------------------------------
+
+fn family_name(name: &str) -> bool {
+    !name.starts_with("Ordinal_")
+        && name
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_alphabetic() || c == '_')
+            .unwrap_or(false)
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn deref_evidence(evidence: &[String], pos: usize) -> bool {
+    let prefix = format!("arg{pos}:deref");
+    evidence
+        .iter()
+        .any(|t| t.starts_with(&prefix) || t == &format!("owncode:arg-deref-{pos}"))
+}
+
+/// Deref census widths recorded at a slot, if any
+/// (`argN:deref-size>=S-widths-W-...`).
+fn deref_widths(evidence: &[String], pos: usize) -> Vec<i64> {
+    let prefix = format!("arg{pos}:deref-size>=");
+    for t in evidence {
+        if let Some(rest) = t.strip_prefix(&prefix) {
+            if let Some((_, widths)) = rest.split_once("-widths-") {
+                return widths
+                    .split('-')
+                    .filter_map(|w| w.parse::<i64>().ok())
+                    .collect();
+            }
+        }
+    }
+    Vec::new()
+}
+
+pub fn apply_family_reconcile(results: &mut Json) -> (Vec<Json>, Vec<Json>) {
+    let modules = sorted_keys(results);
+    // Named-export sets (data exports and ordinal-only names
+    // are module-local and do not form families).
+    let name_sets: Vec<HashSet<String>> = modules
+        .iter()
+        .map(|m| {
+            let mut set = HashSet::new();
+            if let Some(entries) = results.get(m) {
+                for key in sorted_keys(entries) {
+                    if !family_name(&key) {
+                        continue;
+                    }
+                    if let Some(e) = entries.get(&key) {
+                        if fs(e, "export_kind") != Some("data") {
+                            set.insert(key);
+                        }
+                    }
+                }
+            }
+            set
+        })
+        .collect();
+    // Union-find over strong name-set overlap; a user/kernel
+    // twin pair is not itself an edge (twin reconciliation
+    // already covers it), though both can join one family
+    // through a third module.
+    let mut parent: Vec<usize> = (0..modules.len()).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    for i in 0..modules.len() {
+        if name_sets[i].len() < 5 {
+            continue;
+        }
+        for j in (i + 1)..modules.len() {
+            if name_sets[j].len() < 5 {
+                continue;
+            }
+            let (a, b) = (
+                modules[i].to_lowercase(),
+                modules[j].to_lowercase(),
+            );
+            if a == format!("k.{b}") || b == format!("k.{a}") {
+                continue;
+            }
+            let common = name_sets[i].intersection(&name_sets[j]).count();
+            let union = name_sets[i].union(&name_sets[j]).count();
+            if common >= 5 && common * 10 >= union * 7 {
+                let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+                if ri != rj {
+                    parent[ri] = rj;
+                }
+            }
+        }
+    }
+    let mut families: Vec<Vec<usize>> = Vec::new();
+    for i in 0..modules.len() {
+        if name_sets[i].len() < 5 {
+            continue;
+        }
+        let root = find(&mut parent, i);
+        match families.iter_mut().find(|f| find(&mut parent, f[0]) == root) {
+            Some(f) => f.push(i),
+            None => families.push(vec![i]),
+        }
+    }
+    families.retain(|f| f.len() >= 2);
+
+    let mut changes = Vec::new();
+    let mut held = Vec::new();
+    for family in &families {
+        let family_modules: Vec<String> =
+            family.iter().map(|i| modules[*i].clone()).collect();
+        // Names present in at least two family modules.
+        let mut counts: Vec<(String, usize)> = Vec::new();
+        for i in family {
+            for name in &name_sets[*i] {
+                match counts.iter_mut().find(|(n, _)| n == name) {
+                    Some((_, c)) => *c += 1,
+                    None => counts.push((name.clone(), 1)),
+                }
+            }
+        }
+        let mut shared: Vec<String> = counts
+            .into_iter()
+            .filter(|(_, c)| *c >= 2)
+            .map(|(n, _)| n)
+            .collect();
+        shared.sort();
+        for key in shared {
+            // (module, entry, ret, types, argc, evidence, placeholder)
+            let mut copies: Vec<(
+                String,
+                Json,
+                String,
+                Vec<String>,
+                Option<usize>,
+                Vec<String>,
+                bool,
+            )> = Vec::new();
+            for i in family {
+                let m = &modules[*i];
+                let Some(entry) = results.get(m).and_then(|mm| mm.get(&key))
+                else {
+                    continue;
+                };
+                let proto = fs(entry, "prototype").unwrap_or("").to_string();
+                let (ret, types, argc) =
+                    parse_prototype(proto.trim_end_matches(';'));
+                let Some(ret) = ret else { continue };
+                let placeholder = fs(entry, "sig_source") == Some("unknown")
+                    || ret == "void *";
+                copies.push((
+                    m.clone(),
+                    entry.clone(),
+                    ret,
+                    types,
+                    argc,
+                    evidence_of(entry),
+                    placeholder,
+                ));
+            }
+            if copies.len() < 2 {
+                continue;
+            }
+            let protos: Vec<String> = copies
+                .iter()
+                .map(|c| fs(&c.1, "prototype").unwrap_or("").to_string())
+                .collect();
+            if protos.iter().all(|p| p == &protos[0]) {
+                continue;
+            }
+            let held_row = |reason: &str| {
+                obj(vec![
+                    ("export", Json::str(&key)),
+                    (
+                        "family",
+                        Json::Arr(
+                            family_modules
+                                .iter()
+                                .map(|m| Json::str(m))
+                                .collect(),
+                        ),
+                    ),
+                    ("reason", Json::str(reason)),
+                    (
+                        "prototypes",
+                        Json::Arr(
+                            copies
+                                .iter()
+                                .zip(protos.iter())
+                                .map(|(c, p)| {
+                                    Json::str(&format!("{}: {p}", c.0))
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ])
+            };
+            if protos.iter().any(|p| p.contains("...")) {
+                held.push(held_row("variadic-copy"));
+                continue;
+            }
+            let argcs: HashSet<Option<usize>> =
+                copies.iter().map(|c| c.4).collect();
+            if argcs.len() != 1 || copies[0].4.is_none() {
+                held.push(held_row("argc-conflict"));
+                continue;
+            }
+            let argc = copies[0].4.unwrap();
+            let real: Vec<usize> = (0..copies.len())
+                .filter(|i| !copies[*i].6)
+                .collect();
+            if real.is_empty() {
+                held.push(held_row("all-placeholder"));
+                continue;
+            }
+            // Merged return type.
+            let mut merged_ret: Option<String> = None;
+            {
+                let rets: HashSet<&str> =
+                    real.iter().map(|i| copies[*i].2.as_str()).collect();
+                if rets.len() == 1 {
+                    merged_ret = Some(copies[real[0]].2.clone());
+                } else if rets.contains("BOOL")
+                    && rets.iter().all(|r| *r == "BOOL" || *r == "DWORD")
+                    && real.iter().any(|i| {
+                        copies[*i].2 == "BOOL"
+                            && bool_return_evidence(&copies[*i].5)
+                    })
+                {
+                    merged_ret = Some("BOOL".into());
+                } else if rets.contains("void")
+                    && real
+                        .iter()
+                        .any(|i| retval_use_evidence(&copies[*i].5))
+                {
+                    let other: HashSet<&str> =
+                        rets.iter().filter(|r| **r != "void").copied().collect();
+                    if other.len() == 1 {
+                        merged_ret = Some(other.iter().next().unwrap().to_string());
+                    }
+                }
+                if merged_ret.is_none() {
+                    held.push(held_row("return-conflict"));
+                }
+            }
+            // Merged argument types, slot by slot.
+            let mut merged_types: Vec<Option<String>> = vec![None; argc];
+            for pos in 0..argc {
+                let types: Vec<&str> = real
+                    .iter()
+                    .map(|i| copies[*i].3[pos].as_str())
+                    .collect();
+                if types.iter().all(|t| *t == types[0]) {
+                    merged_types[pos] = Some(types[0].to_string());
+                    continue;
+                }
+                // Constant-set scalar proof on a DWORD copy
+                // corrects pointer-typed copies.
+                let const_scalar = real.iter().any(|i| {
+                    copies[*i].3[pos] == "DWORD"
+                        && const_scalar_guard(&copies[*i].5, pos)
+                });
+                if const_scalar
+                    && types.iter().any(|t| *t == "DWORD")
+                    && types.iter().all(|t| {
+                        matches!(
+                            *t,
+                            "DWORD"
+                                | "LPVOID"
+                                | "LPCVOID"
+                                | "HANDLE"
+                                | "FARPROC"
+                                | "LPWSTR"
+                                | "LPSTR"
+                                | "LPCTSTR"
+                                | "LPCSTR"
+                        )
+                    })
+                {
+                    merged_types[pos] = Some("DWORD".into());
+                    continue;
+                }
+                let best = types
+                    .iter()
+                    .filter_map(|t| specificity(t))
+                    .max()
+                    .unwrap_or(0);
+                let winners: HashSet<&str> = types
+                    .iter()
+                    .filter(|t| specificity(t) == Some(best))
+                    .copied()
+                    .collect();
+                if winners.len() != 1 || best == 0 {
+                    held.push(held_row(&format!("slot-{pos}-specificity-tie")));
+                    continue;
+                }
+                let winner = *winners.iter().next().unwrap();
+                let support: Vec<usize> = real
+                    .iter()
+                    .copied()
+                    .filter(|i| copies[*i].3[pos] == winner)
+                    .collect();
+                let losers: Vec<usize> = real
+                    .iter()
+                    .copied()
+                    .filter(|i| copies[*i].3[pos] != winner)
+                    .collect();
+                // Losers must be generic, or LPVOID under a
+                // more specific pointer type.
+                let losers_ok = losers.iter().all(|i| {
+                    let t = copies[*i].3[pos].as_str();
+                    t == "DWORD"
+                        || t == "void *"
+                        || (t == "LPVOID"
+                            && matches!(
+                                winner,
+                                "HANDLE" | "FARPROC" | "LPWSTR" | "LPSTR"
+                                    | "LPCTSTR" | "LPCSTR"
+                            ))
+                });
+                if !losers_ok {
+                    held.push(held_row(&format!("slot-{pos}-non-generic-loser")));
+                    continue;
+                }
+                // Scalar-use evidence on a loser blocks pointer
+                // adoption at that slot.
+                let scalar_use = losers.iter().any(|i| {
+                    copies[*i].5.iter().any(|t| {
+                        t == &format!("arg{pos}:arith")
+                            || t == &format!("arg{pos}:test0")
+                    })
+                });
+                if scalar_use && winner != "LONG" {
+                    held.push(held_row(&format!("slot-{pos}-scalar-use")));
+                    continue;
+                }
+                let supported = support.len() >= 2
+                    || support.iter().any(|i| deref_evidence(&copies[*i].5, pos))
+                    || (winner == "LONG"
+                        && support.iter().any(|i| {
+                            copies[*i]
+                                .5
+                                .iter()
+                                .any(|t| t == &format!("arg{pos}:signed-use"))
+                        }));
+                if !supported {
+                    held.push(held_row(&format!("slot-{pos}-unsupported-specific")));
+                    continue;
+                }
+                // String types need string-width deref evidence
+                // when spreading over LPVOID.
+                if matches!(winner, "LPWSTR" | "LPCTSTR" | "LPSTR" | "LPCSTR")
+                    && losers.iter().any(|i| copies[*i].3[pos] == "LPVOID")
+                {
+                    let want: i64 = if winner.contains('W')
+                        || winner == "LPCTSTR"
+                    {
+                        2
+                    } else {
+                        1
+                    };
+                    let string_ev = support.iter().any(|i| {
+                        deref_widths(&copies[*i].5, pos).contains(&want)
+                    });
+                    if !string_ev {
+                        held.push(held_row(&format!(
+                            "slot-{pos}-string-without-width-evidence"
+                        )));
+                        continue;
+                    }
+                }
+                merged_types[pos] = Some(winner.to_string());
+            }
+            // Apply: placeholder copies adopt the merged form
+            // wholesale; real copies take merged slots that
+            // were decided, keeping their own where held.
+            for (ci, copy) in copies.iter().enumerate() {
+                let (module, entry, ret, types, _, _, placeholder) = copy;
+                let new_ret = match (&merged_ret, placeholder) {
+                    (Some(r), _) => r.clone(),
+                    (None, true) => continue,
+                    (None, false) => ret.clone(),
+                };
+                let mut new_types: Vec<String> = Vec::new();
+                let mut complete = true;
+                for pos in 0..argc {
+                    match (&merged_types[pos], placeholder) {
+                        (Some(t), _) => new_types.push(t.clone()),
+                        (None, true) => {
+                            complete = false;
+                            break;
+                        }
+                        (None, false) => new_types.push(types[pos].clone()),
+                    }
+                }
+                if !complete {
+                    continue;
+                }
+                if &new_ret == ret && &new_types == types && !placeholder {
+                    continue;
+                }
+                let new_proto = build_prototype_r10(&key, &new_ret, &new_types);
+                let old_proto = protos[ci].clone();
+                if new_proto == old_proto && !placeholder {
+                    continue;
+                }
+                let mechanism = if *placeholder {
+                    "family-reconcile-placeholder"
+                } else {
+                    "family-reconcile-merge"
+                };
+                changes.push(obj(vec![
+                    ("module", Json::str(module)),
+                    ("export", Json::str(&key)),
+                    ("old_prototype", Json::str(&old_proto)),
+                    ("new_prototype", Json::str(&new_proto)),
+                    ("mechanism", Json::str(mechanism)),
+                    (
+                        "family",
+                        Json::Arr(
+                            family_modules
+                                .iter()
+                                .map(|m| Json::str(m))
+                                .collect(),
+                        ),
+                    ),
+                ]));
+                if let Some(e) = results.get_mut(module).and_then(|m| m.get_mut(&key))
+                {
+                    e.set("prototype", Json::str(&new_proto));
+                    if fs(entry, "sig_source") == Some("unknown") {
+                        e.set("sig_source", Json::str("inferred"));
+                    }
+                    let mut ev = evidence_of(e);
+                    let tag = format!(
+                        "family-reconcile:{}",
+                        &mechanism["family-reconcile-".len()..]
+                    );
+                    if !ev.contains(&tag) {
+                        ev.push(tag);
+                    }
+                    set_evidence(e, ev);
+                }
+            }
+        }
+    }
+    (changes, held)
+}
