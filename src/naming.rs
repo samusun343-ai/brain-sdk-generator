@@ -1477,6 +1477,19 @@ fn classify_return(
         );
     }
     let has = |tag: &str| evidence.iter().any(|t| t == tag);
+    // A stub/thunk/trap body writes no return register because
+    // the real return is produced elsewhere; its no-retval tag
+    // is not evidence that the contract is void.  The same
+    // holds for stream-contract and tools-disqualified bodies.
+    let body_is_placeholder = evidence.iter().any(|t| {
+        t.contains("stub")
+            || t.contains("thunk")
+            || t.contains("sealed")
+            || t.contains("tools-disqualified")
+            || t.contains("stream-contract")
+            || t.starts_with("forwarder:")
+            || t.contains("wrapper-forward")
+    });
     if written.is_none() && !ret_used {
         if has("ir:function-retval-not-written") {
             return (
@@ -1500,12 +1513,21 @@ fn classify_return(
                     "mangled name declares this return; a body that writes no r0 does not refute it".into(),
                 );
             }
+            if body_is_placeholder {
+                return (
+                    input_ret.into(),
+                    "unknown".into(),
+                    vec!["owncode:no-retval".into()],
+                    "none".into(),
+                    "placeholder body writes no return register; the contract return is produced elsewhere, so void is not proven".into(),
+                );
+            }
             return (
-                "void".into(),
-                "void".into(),
+                input_ret.into(),
+                "unknown".into(),
                 vec!["owncode:no-retval".into()],
-                "strong".into(),
-                String::new(),
+                "none".into(),
+                "body writes no return register, but 64-bit and status returns share that shape; void is not proven".into(),
             );
         }
     }
@@ -1516,6 +1538,21 @@ fn classify_return(
         || has("retval:returned")
         || has("nand:retval:stored")
         || has("nand:retval:returned");
+    // Checked-null plus stored/returned also matches a BOOL
+    // FALSE check whose value is kept, so a pointer return
+    // needs a second witness: the return is dereferenced,
+    // destroyed by a consumer, called, or already flow-typed.
+    let destroyed_count: i64 = evidence
+        .iter()
+        .filter_map(|t| t.strip_prefix("retval:destroyed-"))
+        .filter_map(|n| n.parse::<i64>().ok())
+        .max()
+        .unwrap_or(0);
+    let pointer_witness = used_ptr
+        || destroyed_count >= 2
+        || evidence
+            .iter()
+            .any(|t| t.starts_with("retval:called-") || t.starts_with("retval:flow-type-"));
     if let Some(written) = written.as_deref() {
         let kinds: Vec<&str> = written.split(',').collect();
         if kinds.iter().all(|k| *k == "const:0" || *k == "const:1") {
@@ -1543,13 +1580,21 @@ fn classify_return(
                     );
                 }
             }
-            let _ = used_ptr;
+            if pointer_witness {
+                return (
+                    "LPVOID".into(),
+                    "pointer".into(),
+                    ev,
+                    "plausible".into(),
+                    "pointer vs handle indistinguishable from use alone".into(),
+                );
+            }
             return (
-                "LPVOID".into(),
-                "pointer".into(),
+                input_ret.into(),
+                "unknown".into(),
                 ev,
-                "plausible".into(),
-                "pointer vs handle indistinguishable from use alone".into(),
+                "none".into(),
+                "checked-null and stored also match a BOOL FALSE check; pointer return is possible but not proven".into(),
             );
         }
         return (
@@ -1587,27 +1632,27 @@ fn classify_return(
                 );
             }
         }
-        if used_ptr {
+        if pointer_witness {
             return (
                 "LPVOID".into(),
                 "pointer".into(),
                 vec![
                     "retval:checked-null".into(),
-                    "retval:used-ptr".into(),
+                    "retval:stored-or-returned".into(),
                 ],
                 "plausible".into(),
                 "pointer vs handle indistinguishable from use alone".into(),
             );
         }
         return (
-            "LPVOID".into(),
-            "pointer".into(),
+            input_ret.into(),
+            "unknown".into(),
             vec![
                 "retval:checked-null".into(),
                 "retval:stored-or-returned".into(),
             ],
-            "plausible".into(),
-            "checked-null is CMP r0,#0, which also matches a BOOL FALSE check; pointer is plausible, not proven".into(),
+            "none".into(),
+            "checked-null is CMP r0,#0, which also matches a BOOL FALSE check; pointer return is possible but not proven".into(),
         );
     }
     if ghidra_ret == Some("void") {
@@ -1627,6 +1672,15 @@ fn classify_return(
                 vec!["ghidra:void-overruled-by-filed-return".into()],
                 "plausible".into(),
                 "filed return type is not the DWORD placeholder; Ghidra void does not override a typed return".into(),
+            );
+        }
+        if body_is_placeholder {
+            return (
+                input_ret.into(),
+                "unknown".into(),
+                vec!["ghidra:void".into()],
+                "none".into(),
+                "placeholder body; a void decompilation of a stub does not prove a void contract".into(),
             );
         }
         return (
@@ -2027,6 +2081,26 @@ mod tests {
         assert_eq!(named.params[0].name, "psz");
         assert_eq!(named.params[0].ctype, "LPCTSTR");
         assert_eq!(named.params[1].kind, "count-size-chars");
+    }
+
+    #[test]
+    fn return_guess_needs_second_witness() {
+        let ev: Vec<String> = vec![
+            "retval:checked-null".into(),
+            "retval:stored".into(),
+        ];
+        let (ret, ..) = classify_return(&ev, "DWORD", None);
+        assert_eq!(ret, "DWORD");
+        let mut ev2 = ev.clone();
+        ev2.push("retval:destroyed-3".into());
+        let (ret, ..) = classify_return(&ev2, "DWORD", None);
+        assert_eq!(ret, "LPVOID");
+        let ev3: Vec<String> = vec![
+            "owncode:no-retval".into(),
+            "owncode:stub".into(),
+        ];
+        let (ret, ..) = classify_return(&ev3, "DWORD", None);
+        assert_eq!(ret, "DWORD");
     }
 
     #[test]
