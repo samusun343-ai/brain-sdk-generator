@@ -1870,6 +1870,33 @@ fn retval_use_evidence(evidence: &[String]) -> bool {
     })
 }
 
+fn bool_return_evidence(ev: &[String]) -> bool {
+    if ev.iter().any(|t| t == "retval:bool-return") {
+        return true;
+    }
+    if !ev.iter().any(|t| t == "owncode:returns-boolish") {
+        return false;
+    }
+    let mut total = 0i64;
+    let mut saw = false;
+    for t in ev {
+        let Some(rest) = t.strip_prefix("retval:cmp-") else {
+            continue;
+        };
+        saw = true;
+        for part in rest.split(',') {
+            let Some((v, n)) = part.split_once('x') else {
+                return false;
+            };
+            if v != "0" {
+                return false;
+            }
+            total += n.parse::<i64>().unwrap_or(0);
+        }
+    }
+    saw && total >= 2
+}
+
 pub fn apply_twin_reconcile(results: &mut Json) -> Vec<Json> {
     let mut changes = Vec::new();
     for mod_ in sorted_keys(results) {
@@ -1954,7 +1981,33 @@ pub fn apply_twin_reconcile(results: &mut Json) -> Vec<Json> {
                             return keep;
                         }
                         if x == "BOOL" || y == "BOOL" {
+                            // Spread BOOL only with the
+                            // two-witness evidence on the BOOL
+                            // side (boolish body + zero-only
+                            // caller comparisons); a bare BOOL
+                            // from naming plausibility stays.
+                            let bool_ev = if x == "BOOL" { &a_ev } else { &b_ev };
+                            if bool_return_evidence(bool_ev) {
+                                return ("BOOL".to_string(), "BOOL".to_string());
+                            }
                             return keep;
+                        }
+                        // Constant-set evidence on the DWORD
+                        // side proves a scalar; an LPVOID on
+                        // the twin side is the error.
+                        if let Some(p) = pos {
+                            if x == "DWORD"
+                                && y == "LPVOID"
+                                && const_scalar_guard(&a_ev, p)
+                            {
+                                return ("DWORD".to_string(), "DWORD".to_string());
+                            }
+                            if y == "DWORD"
+                                && x == "LPVOID"
+                                && const_scalar_guard(&b_ev, p)
+                            {
+                                return ("DWORD".to_string(), "DWORD".to_string());
+                            }
                         }
                         let (sx, sy) = match (specificity(x), specificity(y)) {
                             (Some(sx), Some(sy)) => (sx, sy),
