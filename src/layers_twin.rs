@@ -2406,6 +2406,98 @@ pub fn apply_family_reconcile(results: &mut Json) -> (Vec<Json>, Vec<Json>) {
                                 .unwrap_or(false)
                         })
                 }) && copies.iter().any(|c| c.4.map(|a| a >= 2).unwrap_or(false));
+                // Strict-gate raise: body-consumption argc is
+                // a lower bound, so a copy one short of the
+                // family form may simply not read its last
+                // argument.  Raise only when the larger form
+                // is supported by two independent module
+                // groups (a twin pair counts once, unless a
+                // callsite agree backs it), the smaller copy
+                // has no callsite agree of its own, and the
+                // shape is not the context-struct contract.
+                // Unconditional family-max was measured at
+                // 5/109 wrong; this gate at 17/17.
+                let argcs_some: Vec<usize> =
+                    copies.iter().filter_map(|c| c.4).collect();
+                let raised = if !context_struct
+                    && argcs_some.len() == copies.len()
+                    && argcs_some.iter().max().unwrap()
+                        - argcs_some.iter().min().unwrap()
+                        == 1
+                {
+                    let big = *argcs_some.iter().max().unwrap();
+                    let small = *argcs_some.iter().min().unwrap();
+                    let groups: HashSet<String> = copies
+                        .iter()
+                        .filter(|c| c.4 == Some(big))
+                        .map(|c| {
+                            c.0.to_lowercase()
+                                .strip_prefix("k.")
+                                .unwrap_or(&c.0.to_lowercase())
+                                .to_string()
+                        })
+                        .collect();
+                    let big_agree = copies.iter().any(|c| {
+                        c.4 == Some(big)
+                            && c.5.iter().any(|t| {
+                                t.starts_with("callsites:")
+                                    && t.ends_with("-agree")
+                            })
+                    });
+                    let small_agree = copies.iter().any(|c| {
+                        c.4 == Some(small)
+                            && c.5.iter().any(|t| {
+                                t.starts_with("callsites:")
+                                    && t.ends_with("-agree")
+                            })
+                    });
+                    if (groups.len() >= 2 || big_agree) && !small_agree {
+                        for c in copies.iter().filter(|c| c.4 == Some(small)) {
+                            let proto =
+                                fs(&c.1, "prototype").unwrap_or("").to_string();
+                            let new_proto = if small == 0 {
+                                proto.replace("(void);", "(DWORD a0);")
+                            } else {
+                                proto.replace(
+                                    ");",
+                                    &format!(", DWORD a{small});"),
+                                )
+                            };
+                            if new_proto != proto {
+                                changes.push(obj(vec![
+                                    ("module", Json::str(&c.0)),
+                                    ("export", Json::str(&key)),
+                                    ("old_prototype", Json::str(&proto)),
+                                    ("new_prototype", Json::str(&new_proto)),
+                                    (
+                                        "mechanism",
+                                        Json::str("family-argc-raise"),
+                                    ),
+                                ]));
+                                if let Some(e) = results
+                                    .get_mut(&c.0)
+                                    .and_then(|m| m.get_mut(&key))
+                                {
+                                    e.set("prototype", Json::str(&new_proto));
+                                    let mut ev = evidence_of(e);
+                                    ev.push(
+                                        "family:argc-raise-strict-gate"
+                                            .to_string(),
+                                    );
+                                    set_evidence(e, ev);
+                                }
+                            }
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if raised {
+                    continue;
+                }
                 held.push(held_row(if context_struct {
                     "argc-conflict-context-struct"
                 } else {

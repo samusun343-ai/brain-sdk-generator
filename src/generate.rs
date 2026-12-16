@@ -747,7 +747,7 @@ fn compute_module_contexts(
                     "lifecycle-pair-unknown".into(),
                     "bare-init-deinit-pair-only".into(),
                 )
-            } else if let Some(other) = name_sets
+            } else if let Some((other_idx, other)) = name_sets
                 .iter()
                 .enumerate()
                 .find(|(j, set)| {
@@ -756,12 +756,53 @@ fn compute_module_contexts(
                         && set.len() > names.len()
                         && names.is_subset(set)
                 })
-                .map(|(j, _)| modules[kit_modules[j]].name.clone())
+                .map(|(j, _)| (j, modules[kit_modules[j]].name.clone()))
             {
-                (
-                    "name-subset-of-other-module-unknown".into(),
-                    format!("name-set-subset-of:{other}:{}", names.len()),
-                )
+                // A name subset whose prototypes also agree
+                // with the superset module (>=90% of shared
+                // names) is a kernel counterpart surface, a
+                // fact label; it is not a twin (space and
+                // importers differ) and its initialization
+                // prerequisites stay unstated.
+                let other_protos: std::collections::HashMap<&str, &str> =
+                    modules[kit_modules[other_idx]]
+                        .exports
+                        .iter()
+                        .filter_map(|r| {
+                            r.export
+                                .name
+                                .as_deref()
+                                .map(|n| (n, r.prototype.as_str()))
+                        })
+                        .collect();
+                let (mut agree, mut total) = (0usize, 0usize);
+                for r in &km.exports {
+                    if let Some(n) = r.export.name.as_deref() {
+                        if let Some(op) = other_protos.get(n) {
+                            total += 1;
+                            if *op == r.prototype {
+                                agree += 1;
+                            }
+                        }
+                    }
+                }
+                if total >= 5 && agree * 10 >= total * 9 {
+                    (
+                        "kernel-counterpart-name-subset".into(),
+                        format!(
+                            "name-set-subset-of:{other}:{};proto-agree:{agree}/{total}",
+                            names.len()
+                        ),
+                    )
+                } else {
+                    (
+                        "name-subset-of-other-module-unknown".into(),
+                        format!(
+                            "name-set-subset-of:{other}:{};proto-agree:{agree}/{total}",
+                            names.len()
+                        ),
+                    )
+                }
             } else if let Some((stem, count)) = common_stem(names) {
                 (
                     "common-stem-interface-unknown".into(),
