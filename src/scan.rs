@@ -57,6 +57,17 @@ pub struct OwnCode {
     /// Parameter positions the body tests against zero
     /// (cmp/cmn/tst #0): the boolean-parameter body pattern.
     pub arg_test0: Vec<i64>,
+    /// Scalar-use detail "pos:kind" refining arg_arith: kind is
+    /// bool-norm (and/cmp/teq against 1, the boolean
+    /// normalization shape), mask, logic, shift, mul,
+    /// cmp-nonzero or extend.  A position whose only scalar
+    /// use is bool-norm is not flags/count evidence.
+    pub arg_arith_detail: Vec<String>,
+    /// Zero-test positions from the extended patterns teq #0,
+    /// subs rd, rs, #0 and movs rd, rs (flag-setting move of
+    /// the parameter): same semantics as arg_test0, recorded
+    /// separately so the extension stays measurable.
+    pub arg_test0_ext: Vec<i64>,
     /// Parameter positions used with signed semantics
     /// (arithmetic shift, sign extension, signed multiply).
     pub arg_signed: Vec<i64>,
@@ -590,6 +601,8 @@ fn scan_body(
     let mut arg_arith: BTreeSet<i64> = BTreeSet::new();
     let mut arg_call: BTreeSet<i64> = BTreeSet::new();
     let mut arg_test0: BTreeSet<i64> = BTreeSet::new();
+    let mut arg_arith_detail: BTreeSet<String> = BTreeSet::new();
+    let mut arg_test0_ext: BTreeSet<i64> = BTreeSet::new();
     let mut arg_signed: BTreeSet<i64> = BTreeSet::new();
     let mut arg_unsigned: BTreeSet<i64> = BTreeSet::new();
     let mut stack_loaded: HashMap<u8, i64> = HashMap::new();
@@ -1288,26 +1301,60 @@ fn scan_body(
         // or handle is dereferenced, stored or compared to NULL.
         // Add/subtract are excluded: pointer arithmetic is
         // common.  Origins mirror the arg_deref tracking above.
-        let scalar_use = matches!(
-            mnemonic,
-            "lsl" | "lsr" | "asr" | "ror" | "and" | "orr" | "eor" | "bic"
-                | "mul" | "mla" | "umull" | "smull" | "umlal" | "smlal"
-                | "clz" | "rev" | "rev16" | "sxtb" | "sxth" | "uxtb" | "uxth"
-        ) || (matches!(mnemonic, "cmp" | "cmn" | "tst" | "teq")
-            && parse_imm(op_str).map(|v| v != 0).unwrap_or(false));
-        if scalar_use {
+        // Flag-setting S forms (ands/subs/...) normalize to the
+        // base op for scalar-use classification; the S itself
+        // is the zero-test witness handled below.
+        let dp_mnemonic = match mnemonic {
+            "ands" => "and",
+            "orrs" => "orr",
+            "eors" => "eor",
+            "bics" => "bic",
+            "movs" => "mov",
+            "subs" => "sub",
+            "adds" => "add",
+            "lsls" => "lsl",
+            "lsrs" => "lsr",
+            "asrs" => "asr",
+            other => other,
+        };
+        let imm = parse_imm(op_str);
+        let scalar_kind: Option<&str> = match dp_mnemonic {
+            "and" if imm == Some(1) => Some("bool-norm"),
+            "and" => Some("mask"),
+            "orr" | "eor" | "bic" => Some("logic"),
+            "lsl" | "lsr" | "asr" | "ror" => Some("shift"),
+            "mul" | "mla" | "umull" | "smull" | "umlal" | "smlal" => {
+                Some("mul")
+            }
+            "clz" | "rev" | "rev16" | "sxtb" | "sxth" | "uxtb" | "uxth" => {
+                Some("extend")
+            }
+            "cmp" | "teq" if imm == Some(1) => Some("bool-norm"),
+            "cmp" | "cmn" | "tst" | "teq"
+                if imm.map(|v| v != 0).unwrap_or(false) =>
+            {
+                Some("cmp-nonzero")
+            }
+            _ => None,
+        };
+        if let Some(kind) = scalar_kind {
             for r in &reads {
+                let mut positions: Vec<i64> = Vec::new();
                 if !written_before.contains(r) && *r <= 3 {
-                    arg_arith.insert(*r as i64);
+                    positions.push(*r as i64);
                 }
                 if let Some(v) = stack_loaded.get(r) {
-                    arg_arith.insert(4 + *v);
+                    positions.push(4 + *v);
                 }
                 if let Some(v) = spill_loaded.get(r) {
-                    arg_arith.insert(*v as i64);
+                    positions.push(*v as i64);
                 }
                 if let Some(v) = copy_of.get(r) {
-                    arg_arith.insert(*v as i64);
+                    positions.push(*v as i64);
+                }
+                for pos in positions {
+                    arg_arith.insert(pos);
+                    arg_arith_detail.insert(format!("{pos}:{kind}"));
                 }
             }
         }
@@ -1343,6 +1390,28 @@ fn scan_body(
         {
             for r in &reads {
                 origin_positions(r, &mut arg_test0);
+            }
+        }
+        // Extended zero tests, same semantics: teq #0, and the
+        // flag-setting forms subs rd, rs, #0 / movs rd, rs,
+        // whose Z flag is exactly "parameter == 0".  The
+        // source register is the last read for subs (dest is
+        // also listed) and the reg-reg source for movs.
+        if mnemonic == "teq" && parse_imm(op_str) == Some(0) {
+            for r in &reads {
+                origin_positions(r, &mut arg_test0_ext);
+            }
+        }
+        if mnemonic == "subs" && parse_imm(op_str) == Some(0) {
+            // read_regs excludes the destination, so reads is
+            // the source register set.
+            for r in &reads {
+                origin_positions(r, &mut arg_test0_ext);
+            }
+        }
+        if mnemonic == "movs" {
+            if let Some((_dst, src)) = reg_reg_exact(op_str) {
+                origin_positions(&src, &mut arg_test0_ext);
             }
         }
         if matches!(mnemonic, "asr" | "sxtb" | "sxth" | "smull" | "smlal") {
@@ -1651,6 +1720,8 @@ fn scan_body(
     oc.arg_arith = arg_arith.into_iter().collect();
     oc.arg_call = arg_call.into_iter().collect();
     oc.arg_test0 = arg_test0.into_iter().collect();
+    oc.arg_arith_detail = arg_arith_detail.into_iter().collect();
+    oc.arg_test0_ext = arg_test0_ext.into_iter().collect();
     oc.arg_signed = arg_signed.into_iter().collect();
     oc.arg_unsigned = arg_unsigned.into_iter().collect();
     oc.stack_sources = stack_sources.into_iter().collect();

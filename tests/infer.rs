@@ -153,3 +153,37 @@ fn confidence_recalibration_separates_usable() {
     assert_eq!(get("Data", "sig_usable"), Some(Json::Bool(false)));
     assert_eq!(changes.len(), 4);
 }
+
+#[test]
+fn bool_arg_flow_and_forward_witness() {
+    use wince_core::infer::{apply_bool_arg_flow, apply_bool_forward_witness};
+    let mut results = Json::parse(
+        r#"{"x.dll":{
+          "Prod":{"prototype":"BOOL Prod(void);","sig_source":"inferred","sig_confidence":"medium","sig_evidence":[]},
+          "Use":{"prototype":"DWORD Use(DWORD a0);","sig_source":"inferred","sig_confidence":"medium","sig_evidence":["arg0:bool-consts-3-2"]},
+          "EnumUse":{"prototype":"DWORD EnumUse(DWORD a0);","sig_source":"inferred","sig_confidence":"medium","sig_evidence":["arg0:bool-consts-3-2","arg0:arith","arg0:arith-mask"]},
+          "Wrap":{"prototype":"DWORD Wrap(DWORD a0);","sig_source":"inferred","sig_confidence":"medium","sig_evidence":["arg0:bool-consts-1-1"]},
+          "Impl":{"prototype":"DWORD Impl(BOOL a0);","sig_source":"inferred","sig_confidence":"medium","sig_evidence":["arg0:test0"]}}}"#,
+    )
+    .unwrap();
+    let analyses = vec![Json::parse(
+        r#"{"module":"x.dll",
+            "exports":[{"key":"Prod","ordinal":1,"rva":4096},{"key":"Use","ordinal":2,"rva":8192},{"key":"EnumUse","ordinal":3,"rva":12288},{"key":"Wrap","ordinal":4,"rva":16384},{"key":"Impl","ordinal":5,"rva":20480}],
+            "owncode":{"Wrap":{"passthrough_forwarded":[0],"passthrough_target_rva":20480}},
+            "callsites":[
+              {"target_dll":"x.dll","target_key":"Prod","retval_flow":[["x.dll","Use",0],["x.dll","EnumUse",0]]},
+              {"target_dll":"x.dll","target_key":"Prod","retval_flow":[["x.dll","Use",0],["x.dll","EnumUse",0]]}]}"#,
+    )
+    .unwrap()];
+    let flow = apply_bool_arg_flow(&mut results, &analyses);
+    assert_eq!(flow.len(), 1);
+    let fwd = apply_bool_forward_witness(&mut results, &analyses);
+    assert_eq!(fwd.len(), 1);
+    let proto = |k: &str| {
+        results.get("x.dll").and_then(|m| m.get(k))
+            .and_then(|e| e.get("prototype")).and_then(|v| v.as_str()).unwrap().to_string()
+    };
+    assert_eq!(proto("Use"), "DWORD Use(BOOL a0);");
+    assert_eq!(proto("EnumUse"), "DWORD EnumUse(DWORD a0);");
+    assert_eq!(proto("Wrap"), "DWORD Wrap(BOOL a0);");
+}

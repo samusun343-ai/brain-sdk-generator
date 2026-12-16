@@ -16,7 +16,8 @@ use crate::dispatch::OwncodeMap;
 use crate::extras::{collect_extra_modules, global_va_map_and_ce_version, ExtraModule};
 use crate::final_witness::{CallSite as FwCallSite, FwInputs};
 use crate::infer::{
-    analysis_json, apply_bool_return, apply_handle_arg_flow,
+    analysis_json, apply_bool_arg_flow, apply_bool_forward_witness,
+    apply_bool_return, apply_handle_arg_flow,
     apply_placeholder_twin_transfer,
     apply_twin_transfer_rule, evidence_of,
     farr, fi, fs, is_jumpthrough_stub, norm_type, obj, set_evidence,
@@ -329,6 +330,8 @@ pub fn owncode_from_json(v: &Json) -> OwnCode {
         arg_arith: j_i64s(v, "arg_arith"),
         arg_call: j_i64s(v, "arg_call"),
         arg_test0: j_i64s(v, "arg_test0"),
+        arg_arith_detail: j_strs(v, "arg_arith_detail"),
+        arg_test0_ext: j_i64s(v, "arg_test0_ext"),
         arg_signed: j_i64s(v, "arg_signed"),
         arg_unsigned: j_i64s(v, "arg_unsigned"),
         stack_sources: j_strs(v, "stack_sources"),
@@ -2561,6 +2564,25 @@ pub fn run_inference(
         handle_arg_changes.len()
     ));
     write_changes(out_dir, "handle-arg-flow-changes.json", &handle_arg_changes);
+    // BOOL-argument second witnesses that need the analyses:
+    // BOOL-producer return flow and forwarding-target body.
+    let bool_arg_flow_changes = apply_bool_arg_flow(&mut results, &layer_analyses);
+    progress(&format!(
+        "bool-arg-flow: {} argument positions typed",
+        bool_arg_flow_changes.len()
+    ));
+    write_changes(out_dir, "bool-arg-flow-changes.json", &bool_arg_flow_changes);
+    let bool_forward_changes =
+        apply_bool_forward_witness(&mut results, &layer_analyses);
+    progress(&format!(
+        "bool-forward-witness: {} argument positions typed",
+        bool_forward_changes.len()
+    ));
+    write_changes(
+        out_dir,
+        "bool-forward-witness-changes.json",
+        &bool_forward_changes,
+    );
     drop(layer_analyses);
     rss_trim();
     rss_trace("pre-fw");
@@ -2947,6 +2969,20 @@ pub fn run_inference(
             obj(vec![
                 ("applied", Json::Bool(true)),
                 ("changes", Json::int(handle_arg_changes.len() as i64)),
+            ]),
+        ),
+        (
+            "bool_arg_flow",
+            obj(vec![
+                ("applied", Json::Bool(true)),
+                ("changes", Json::int(bool_arg_flow_changes.len() as i64)),
+            ]),
+        ),
+        (
+            "bool_forward_witness",
+            obj(vec![
+                ("applied", Json::Bool(true)),
+                ("changes", Json::int(bool_forward_changes.len() as i64)),
             ]),
         ),
         (

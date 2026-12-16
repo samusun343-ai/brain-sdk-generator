@@ -180,6 +180,16 @@ pub fn owncode_json(oc: &OwnCode) -> Json {
         ("arg_arith".into(), jarr_i64(&oc.arg_arith)),
         ("arg_call".into(), jarr_i64(&oc.arg_call)),
         ("arg_test0".into(), jarr_i64(&oc.arg_test0)),
+        (
+            "arg_arith_detail".into(),
+            Json::Arr(
+                oc.arg_arith_detail
+                    .iter()
+                    .map(|d| Json::str(d))
+                    .collect(),
+            ),
+        ),
+        ("arg_test0_ext".into(), jarr_i64(&oc.arg_test0_ext)),
         ("arg_signed".into(), jarr_i64(&oc.arg_signed)),
         ("arg_unsigned".into(), jarr_i64(&oc.arg_unsigned)),
         ("stack_sources".into(), jarr_str(&oc.stack_sources)),
@@ -510,6 +520,7 @@ pub fn analysis_json(a: &ModuleAnalysis) -> Json {
                                 ),
                             ),
                             ("arg_consts", counts(&cs.arg_consts)),
+                            ("arg_boolgen", counts(&cs.arg_boolgen)),
                             (
                                 "retval_checked_null",
                                 Json::Bool(cs.retval_checked_null),
@@ -3098,6 +3109,18 @@ pub fn infer_one(
         }
         consts
     };
+    let agreeing_boolgen = |pos: i64| -> BTreeMap<String, i64> {
+        let mut out: BTreeMap<String, i64> = BTreeMap::new();
+        for s in &agreeing {
+            if let Some(mm) = site_pos_map(s.site, "arg_boolgen", pos) {
+                for (t, c) in mm.fields() {
+                    *out.entry(t.clone()).or_insert(0) +=
+                        c.as_i64().unwrap_or(0);
+                }
+            }
+        }
+        out
+    };
     let mut strong_adopted = false;
     let mut string_refined = false;
     let mut deref_adopted = false;
@@ -3242,12 +3265,58 @@ pub fn infer_one(
                     // compared to other constants).  Either alone
                     // is ambiguous; together they are the
                     // boolean-parameter pattern.
+                    // Scalar-use veto, refined: a position whose
+                    // only scalar use is boolean normalization
+                    // (and/cmp/teq against 1) is not flags/count
+                    // evidence; any other arith kind still vetoes.
+                    let arith_kinds: Vec<&str> = farr(own, "arg_arith_detail")
+                        .iter()
+                        .filter_map(|d| d.as_str())
+                        .filter_map(|d| d.split_once(':'))
+                        .filter(|(p, _)| p.parse::<i64>().ok() == Some(pos))
+                        .map(|(_, k)| k)
+                        .collect();
+                    let arith_veto = body_scalar.contains(&pos)
+                        && (arith_kinds.is_empty()
+                            || arith_kinds.iter().any(|k| *k != "bool-norm"));
+                    let test0 = ints(farr(own, "arg_test0")).contains(&pos);
+                    let test0_ext =
+                        ints(farr(own, "arg_test0_ext")).contains(&pos);
+                    // Caller-side generation census: sites that
+                    // materialize the value with a conditional
+                    // mov #0/#1, and byte-load sites.  Recorded
+                    // only, not a gate witness: measurement
+                    // (precision3 R7) showed conditional
+                    // materialization also fills value/flags
+                    // slots whose literal sites happen to be
+                    // 0/1, so condmov + bool-consts still
+                    // mis-types those.  Byte loads likewise:
+                    // small enums load the same way.
+                    let boolgen = agreeing_boolgen(pos);
+                    let condmov = boolgen.get("condmov").copied().unwrap_or(0);
+                    let byteload =
+                        boolgen.get("byteload").copied().unwrap_or(0);
+                    if condmov > 0 {
+                        evidence
+                            .push(format!("arg{pos}:boolgen-condmov-{condmov}"));
+                    }
+                    if byteload > 0 {
+                        evidence.push(format!(
+                            "arg{pos}:boolgen-byteload-{byteload}"
+                        ));
+                    }
                     if consts["const:0"] + consts["const:1"] >= 2
-                        && ints(farr(own, "arg_test0")).contains(&pos)
-                        && !body_scalar.contains(&pos)
+                        && (test0 || test0_ext)
+                        && !arith_veto
                     {
                         arg_types.insert(pos, "BOOL".to_string());
                         evidence.push(format!("arg{pos}:bool-test0"));
+                        if !test0 {
+                            evidence.push(format!("arg{pos}:bool-test0-ext"));
+                        }
+                        if body_scalar.contains(&pos) {
+                            evidence.push(format!("arg{pos}:bool-norm"));
+                        }
                     }
                 }
             }
@@ -3337,8 +3406,23 @@ pub fn infer_one(
             if ints(farr(own, "arg_test0")).contains(&pos) {
                 evidence.push(format!("arg{pos}:test0"));
             }
+            if ints(farr(own, "arg_test0_ext")).contains(&pos) {
+                evidence.push(format!("arg{pos}:test0-ext"));
+            }
             if body_scalar.contains(&pos) {
                 evidence.push(format!("arg{pos}:arith"));
+                let mut kinds: Vec<&str> = farr(own, "arg_arith_detail")
+                    .iter()
+                    .filter_map(|d| d.as_str())
+                    .filter_map(|d| d.split_once(':'))
+                    .filter(|(p, _)| p.parse::<i64>().ok() == Some(pos))
+                    .map(|(_, k)| k)
+                    .collect();
+                kinds.sort();
+                kinds.dedup();
+                for k in kinds {
+                    evidence.push(format!("arg{pos}:arith-{k}"));
+                }
             }
             if ints(farr(own, "arg_unsigned")).contains(&pos) {
                 evidence.push(format!("arg{pos}:unsigned-use"));
@@ -3981,6 +4065,255 @@ pub fn apply_handle_arg_flow(results: &mut Json, analyses: &[Json]) -> Vec<Json>
             let mut ev = evidence_of(e);
             ev.push(format!("arg{pos}:handle-flow-{handle_in}"));
             set_evidence(e, ev);
+        }
+    }
+    changes
+}
+
+
+/// Shared BOOL-argument witness checks on evidence tags: the
+/// position has the {0,1}-only constant set, and no scalar-use
+/// veto (arith kinds other than bool-norm).
+fn bool_consts_witness(ev: &[String], pos: i64) -> bool {
+    let prefix = format!("arg{pos}:bool-consts-");
+    if !ev.iter().any(|t| t.starts_with(&prefix)) {
+        return false;
+    }
+    let arith_prefix = format!("arg{pos}:arith-");
+    !ev.iter()
+        .any(|t| t.starts_with(&arith_prefix) && !t.ends_with("arith-bool-norm"))
+        && !(ev.iter().any(|t| t == &format!("arg{pos}:arith"))
+            && !ev.iter().any(|t| t.starts_with(&arith_prefix)))
+}
+
+fn set_arg_type_bool(
+    results: &mut Json,
+    module: &str,
+    key: &str,
+    pos: i64,
+    tag: String,
+) -> Option<(String, String)> {
+    let entry = results.get(module).and_then(|m| m.get(key))?.clone();
+    if fs(&entry, "export_kind") == Some("data") {
+        return None;
+    }
+    let proto = fs(&entry, "prototype").unwrap_or("").to_string();
+    if proto.contains("...") {
+        return None;
+    }
+    let (ret, types, argc) = parse_prototype(proto.trim_end_matches(';'));
+    let (ret, argc) = (ret?, argc?);
+    if pos as usize >= argc || types.len() != argc {
+        return None;
+    }
+    if types[pos as usize] != "DWORD" {
+        return None;
+    }
+    if !bool_consts_witness(&evidence_of(&entry), pos) {
+        return None;
+    }
+    let mut new_types = types.clone();
+    new_types[pos as usize] = "BOOL".to_string();
+    let new_proto = build_inferred_prototype(key, Some(argc as i64), &{
+        let mut m = BTreeMap::new();
+        for (i, t) in new_types.iter().enumerate() {
+            m.insert(i as i64, t.clone());
+        }
+        m
+    }, &ret);
+    if let Some(e) = results.get_mut(module).and_then(|m| m.get_mut(key)) {
+        e.set("prototype", Json::str(&new_proto));
+        let mut ev = evidence_of(e);
+        ev.push(tag);
+        set_evidence(e, ev);
+    }
+    Some((proto, new_proto))
+}
+
+/// BOOL-argument typing from return-value flow: a consumer
+/// position with the {0,1} constant set that repeatedly
+/// receives BOOL-typed producers' return values (at least
+/// twice, at least half of all inflows) has its second
+/// witness.  Mirror of apply_handle_arg_flow; the constant
+/// set alone cannot separate BOOL from a two-value enum, and
+/// BOOL inflow alone cannot either (enums accept booleans),
+/// so both are required.
+pub fn apply_bool_arg_flow(results: &mut Json, analyses: &[Json]) -> Vec<Json> {
+    let mut by_dll_ord: HashMap<(String, i64), &Json> = HashMap::new();
+    for a in analyses {
+        let module = fs(a, "module").unwrap_or("").to_string();
+        for e in farr(a, "exports") {
+            if let Some(ord) = fi(e, "ordinal") {
+                by_dll_ord.insert((module.clone(), ord), e);
+            }
+        }
+    }
+    let mut inflow: BTreeMap<(String, String, i64), (i64, i64)> =
+        BTreeMap::new();
+    for a in analyses {
+        for cs in farr(a, "callsites") {
+            let dll = fs(cs, "target_dll").unwrap_or("").to_lowercase();
+            if dll.is_empty() {
+                continue;
+            }
+            let producer = resolve_ordinal_key(
+                &dll,
+                fs(cs, "target_key").unwrap_or(""),
+                &by_dll_ord,
+            );
+            let producer_is_bool = results
+                .get(&dll)
+                .and_then(|m| m.get(&producer))
+                .and_then(|e| fs(e, "prototype"))
+                .map(|p| p.starts_with("BOOL "))
+                .unwrap_or(false);
+            for f in farr(cs, "retval_flow") {
+                let arr = match f.as_arr() {
+                    Some(arr) if arr.len() >= 3 => arr,
+                    _ => continue,
+                };
+                let cdll = arr[0].as_str().unwrap_or("").to_lowercase();
+                let consumer_raw = arr[1].as_str().unwrap_or("");
+                let pos = match arr[2].as_i64() {
+                    Some(p) if p >= 0 => p,
+                    _ => continue,
+                };
+                if cdll.is_empty() || consumer_raw.is_empty() {
+                    continue;
+                }
+                let consumer =
+                    resolve_ordinal_key(&cdll, consumer_raw, &by_dll_ord);
+                let entry = inflow.entry((cdll, consumer, pos)).or_insert((0, 0));
+                entry.1 += 1;
+                if producer_is_bool {
+                    entry.0 += 1;
+                }
+            }
+        }
+    }
+    let mut changes = Vec::new();
+    for ((module, key, pos), (bool_in, total_in)) in inflow {
+        if bool_in < 2 || bool_in * 2 < total_in {
+            continue;
+        }
+        if let Some((old, new)) = set_arg_type_bool(
+            results,
+            &module,
+            &key,
+            pos,
+            format!("arg{pos}:bool-flow-{bool_in}"),
+        ) {
+            changes.push(obj(vec![
+                ("module", Json::str(&module)),
+                ("export", Json::str(&key)),
+                ("pos", Json::int(pos)),
+                ("old_prototype", Json::str(&old)),
+                ("new_prototype", Json::str(&new)),
+                ("bool_inflow", Json::int(bool_in)),
+                ("total_inflow", Json::int(total_in)),
+                ("mechanism", Json::str("bool-arg-flow")),
+            ]));
+        }
+    }
+    changes
+}
+
+/// BOOL-argument typing from the forwarding target: a stub /
+/// wrapper that forwards the parameter unchanged (passthrough
+/// position) into a same-module target whose same position is
+/// BOOL-typed or zero-tested lends that body witness to the
+/// forwarder, whose own body never tests the value.  Position
+/// preservation is the recorded passthrough set, not assumed.
+pub fn apply_bool_forward_witness(
+    results: &mut Json,
+    analyses: &[Json],
+) -> Vec<Json> {
+    // module -> rva -> export key
+    let mut by_rva: HashMap<String, HashMap<i64, String>> = HashMap::new();
+    for a in analyses {
+        let module = fs(a, "module").unwrap_or("").to_lowercase();
+        for e in farr(a, "exports") {
+            if let (Some(rva), Some(key)) = (fi(e, "rva"), fs(e, "key")) {
+                by_rva
+                    .entry(module.clone())
+                    .or_default()
+                    .insert(rva, key.to_string());
+            }
+        }
+    }
+    let mut jobs: Vec<(String, String, i64, String)> = Vec::new();
+    for a in analyses {
+        let module = fs(a, "module").unwrap_or("").to_lowercase();
+        let Some(owncode) = a.get("owncode") else {
+            continue;
+        };
+        for (key, own) in owncode.fields() {
+            let forwarded = ints(farr(own, "passthrough_forwarded"));
+            if forwarded.is_empty() {
+                continue;
+            }
+            let Some(target_rva) = fi(own, "passthrough_target_rva") else {
+                continue;
+            };
+            let Some(target_key) = by_rva
+                .get(&module)
+                .and_then(|m| m.get(&target_rva))
+                .cloned()
+            else {
+                continue;
+            };
+            if &target_key == key {
+                continue;
+            }
+            for pos in forwarded {
+                jobs.push((module.clone(), key.clone(), pos, target_key.clone()));
+            }
+        }
+    }
+    let mut changes = Vec::new();
+    for (module, key, pos, target_key) in jobs {
+        let target_witness = results
+            .get(&module)
+            .and_then(|m| m.get(&target_key))
+            .map(|e| {
+                let proto = fs(e, "prototype").unwrap_or("");
+                let (_ret, types, argc) =
+                    parse_prototype(proto.trim_end_matches(';'));
+                let typed_bool = argc
+                    .map(|a| {
+                        (pos as usize) < a
+                            && types.get(pos as usize).map(|t| t.as_str())
+                                == Some("BOOL")
+                    })
+                    .unwrap_or(false);
+                let ev = evidence_of(e);
+                typed_bool
+                    || ev.iter().any(|t| {
+                        t == &format!("arg{pos}:test0")
+                            || t == &format!("arg{pos}:test0-ext")
+                            || t == &format!("arg{pos}:bool-test0")
+                    })
+            })
+            .unwrap_or(false);
+        if !target_witness {
+            continue;
+        }
+        if let Some((old, new)) = set_arg_type_bool(
+            results,
+            &module,
+            &key,
+            pos,
+            format!("arg{pos}:bool-forward"),
+        ) {
+            changes.push(obj(vec![
+                ("module", Json::str(&module)),
+                ("export", Json::str(&key)),
+                ("pos", Json::int(pos)),
+                ("target", Json::str(&target_key)),
+                ("old_prototype", Json::str(&old)),
+                ("new_prototype", Json::str(&new)),
+                ("mechanism", Json::str("bool-forward-witness")),
+            ]));
         }
     }
     changes

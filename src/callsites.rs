@@ -30,6 +30,10 @@ pub struct CallSite {
     pub arg_types: BTreeMap<i64, BTreeMap<String, i64>>,
     pub arg_strong: BTreeMap<i64, BTreeSet<String>>,
     pub arg_consts: BTreeMap<i64, BTreeMap<String, i64>>,
+    /// Caller-side boolean value generation per position:
+    /// "condmov" (conditional mov #0/#1 materializing a
+    /// comparison result) and "byteload" (ldrb/ldrsb) counts.
+    pub arg_boolgen: BTreeMap<i64, BTreeMap<String, i64>>,
     pub retval_checked_null: bool,
     pub retval_used_ptr: bool,
     pub retval_stored: bool,
@@ -667,6 +671,31 @@ fn callsite_evidence(
         }
         if let Some(kind) = const_kind {
             *cs.arg_consts.entry(pos).or_default().entry(kind).or_insert(0) += 1;
+        }
+        // Boolean value generation at the writer instruction:
+        // a conditional mov of literal 0/1 is a comparison
+        // result materialized as a boolean; a byte load is
+        // weaker (small enums load the same way) and is only
+        // recorded.
+        let raw_mne = insns[j].1.as_str();
+        let base = base_mnemonic(raw_mne);
+        let boolgen = if base == "mov"
+            && raw_mne != "mov"
+            && raw_mne != "movs"
+            && matches!(parse_imm(&insns[j].2), Some(0) | Some(1))
+        {
+            Some("condmov")
+        } else if base == "ldrb" || base == "ldrsb" {
+            Some("byteload")
+        } else {
+            None
+        };
+        if let Some(kind) = boolgen {
+            *cs.arg_boolgen
+                .entry(pos)
+                .or_default()
+                .entry(kind.to_string())
+                .or_insert(0) += 1;
         }
     };
     if !dead_written.is_empty() {
