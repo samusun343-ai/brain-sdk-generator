@@ -47,6 +47,18 @@ pub struct OwnCode {
     /// constant), as opposed to dereferencing it.  Register
     /// args are 0..3, stack args 4+slot.
     pub arg_arith: Vec<i64>,
+    /// Parameter positions the body calls through (blx/bx on a
+    /// register holding the parameter): callback parameters.
+    pub arg_call: Vec<i64>,
+    /// Parameter positions the body tests against zero
+    /// (cmp/cmn/tst #0): the boolean-parameter body pattern.
+    pub arg_test0: Vec<i64>,
+    /// Parameter positions used with signed semantics
+    /// (arithmetic shift, sign extension, signed multiply).
+    pub arg_signed: Vec<i64>,
+    /// Parameter positions used with unsigned semantics
+    /// (logical shift, zero extension, unsigned multiply).
+    pub arg_unsigned: Vec<i64>,
     pub stack_sources: Vec<String>,
     pub rbw_regs: Vec<u8>,
     pub is_tailcall_alias: bool,
@@ -545,6 +557,10 @@ fn scan_body(
     let mut arg_deref_subidx: BTreeSet<u8> = BTreeSet::new();
     let mut stack_ptr: BTreeSet<i64> = BTreeSet::new();
     let mut arg_arith: BTreeSet<i64> = BTreeSet::new();
+    let mut arg_call: BTreeSet<i64> = BTreeSet::new();
+    let mut arg_test0: BTreeSet<i64> = BTreeSet::new();
+    let mut arg_signed: BTreeSet<i64> = BTreeSet::new();
+    let mut arg_unsigned: BTreeSet<i64> = BTreeSet::new();
     let mut stack_loaded: HashMap<u8, i64> = HashMap::new();
     let mut spill_loaded: HashMap<u8, u8> = HashMap::new();
     let mut copy_of: HashMap<u8, u8> = HashMap::new();
@@ -1233,6 +1249,50 @@ fn scan_body(
                 }
             }
         }
+        // Callback use: the body calls through a register
+        // holding the parameter (blx/bx reg).  Zero test: the
+        // body compares the parameter against 0 and branches,
+        // the boolean-parameter pattern (a flags/count
+        // parameter is masked or compared against other
+        // constants, which arg_arith records instead).
+        let origin_positions = |r: &u8, out: &mut BTreeSet<i64>| {
+            if !written_before.contains(r) && *r <= 3 {
+                out.insert(*r as i64);
+            }
+            if let Some(v) = stack_loaded.get(r) {
+                out.insert(4 + *v);
+            }
+            if let Some(v) = spill_loaded.get(r) {
+                out.insert(*v as i64);
+            }
+            if let Some(v) = copy_of.get(r) {
+                out.insert(*v as i64);
+            }
+        };
+        if matches!(mnemonic, "blx" | "bx") {
+            if let Some(r) = reg_num(op_str.trim()) {
+                if r != 14 {
+                    origin_positions(&r, &mut arg_call);
+                }
+            }
+        }
+        if matches!(mnemonic, "cmp" | "cmn" | "tst")
+            && parse_imm(op_str) == Some(0)
+        {
+            for r in &reads {
+                origin_positions(r, &mut arg_test0);
+            }
+        }
+        if matches!(mnemonic, "asr" | "sxtb" | "sxth" | "smull" | "smlal") {
+            for r in &reads {
+                origin_positions(r, &mut arg_signed);
+            }
+        }
+        if matches!(mnemonic, "lsr" | "uxtb" | "uxth" | "umull" | "umlal") {
+            for r in &reads {
+                origin_positions(r, &mut arg_unsigned);
+            }
+        }
         let mut copy_set: HashSet<u8> = HashSet::new();
         if matches!(mnemonic, "mov" | "movs") {
             if let Some((dst_r, src_r)) = reg_reg_exact(op_str) {
@@ -1526,6 +1586,10 @@ fn scan_body(
     oc.arg_deref_subidx = arg_deref_subidx.into_iter().collect();
     oc.stack_ptr = stack_ptr.into_iter().collect();
     oc.arg_arith = arg_arith.into_iter().collect();
+    oc.arg_call = arg_call.into_iter().collect();
+    oc.arg_test0 = arg_test0.into_iter().collect();
+    oc.arg_signed = arg_signed.into_iter().collect();
+    oc.arg_unsigned = arg_unsigned.into_iter().collect();
     oc.stack_sources = stack_sources.into_iter().collect();
     if let Some(m) = read_before_write.iter().max() {
         oc.argc_reg = Some(*m as i64 + 1);

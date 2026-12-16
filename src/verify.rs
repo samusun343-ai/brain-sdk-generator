@@ -554,6 +554,98 @@ pub fn verify_kit(
             "header prototype total {total_hdr} != def total {total_def}"
         ));
     }
+    // Type-vocabulary check: every type token used in a module
+    // header declaration must be defined by wince_types.h (or
+    // be a builtin).  Inference can introduce a new type name
+    // (HANDLE, FARPROC, LONG, ...) faster than the basic-type
+    // table; without this check the kit only fails when a user
+    // compiles it.
+    {
+        let types_text = read_text_lossy(&kit.join("include").join("wince_types.h"));
+        let mut defined: HashSet<String> = HashSet::new();
+        for line in types_text.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("typedef ") {
+                let rest = rest.trim_end_matches(';');
+                // Last identifier on the line is the new name
+                // (function-pointer typedefs: `typedef int
+                // (*FARPROC)(void)`).
+                let idents: Vec<&str> = rest
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                if line.contains("(*") {
+                    if let Some(i) = idents.iter().position(|t| *t == "void") {
+                        if i > 0 {
+                            defined.insert(idents[i - 1].to_string());
+                        }
+                    }
+                } else if let Some(last) = idents.last() {
+                    defined.insert(last.to_string());
+                }
+            }
+            if let Some(rest) = line.strip_prefix("struct ") {
+                if let Some(name) = rest.split_whitespace().next() {
+                    defined.insert(name.trim_end_matches('{').to_string());
+                }
+            }
+        }
+        for b in ["void", "char", "short", "int", "long", "unsigned", "const", "..."] {
+            defined.insert(b.to_string());
+        }
+        let mut unknown_types: HashSet<String> = HashSet::new();
+        for module in &modules {
+            let name = json_str(module.get("name"));
+            let stem = match name.rsplit_once('.') {
+                Some((stem, _)) => stem.to_string(),
+                None => name.clone(),
+            };
+            let header_name = module
+                .get("header")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("{stem}.h"));
+            let hdr_text =
+                read_text_lossy(&kit.join("include").join(&header_name));
+            for line in hdr_text.lines() {
+                let line = line.trim();
+                let Some(rest) = line.strip_prefix("extern ") else {
+                    continue;
+                };
+                if rest.starts_with('"') {
+                    continue;
+                }
+                // Return type: first token.  Parameter types:
+                // first token of each comma-separated parameter.
+                let mut tokens: Vec<&str> = Vec::new();
+                if let Some(first) = rest.split_whitespace().next() {
+                    tokens.push(first);
+                }
+                if let (Some(l), Some(r)) = (rest.find('('), rest.rfind(')')) {
+                    if l < r {
+                        for param in rest[l + 1..r].split(',') {
+                            if let Some(first) = param.split_whitespace().next() {
+                                tokens.push(first);
+                            }
+                        }
+                    }
+                }
+                for tok in tokens {
+                    let tok = tok.trim_matches(|c| c == '*' || c == ';');
+                    if !tok.is_empty() && !defined.contains(tok) {
+                        unknown_types.insert(tok.to_string());
+                    }
+                }
+            }
+        }
+        if !unknown_types.is_empty() {
+            let mut sorted: Vec<String> = unknown_types.into_iter().collect();
+            sorted.sort();
+            failures.push(format!(
+                "module headers use types not defined in wince_types.h: {sorted:?}"
+            ));
+        }
+    }
     let all_def = kit.join("def").join("ALL.def");
     if !all_def.exists() {
         failures.push("def/ALL.def missing".into());

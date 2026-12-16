@@ -38,6 +38,9 @@ pub struct CallSite {
     /// The return value is compared against -1 (the
     /// INVALID_HANDLE_VALUE pattern) shortly after the call.
     pub retval_checked_minus1: bool,
+    /// The caller calls through the returned value (blx/bx on
+    /// a register holding it): a function-pointer return.
+    pub retval_called: bool,
     /// Consumer call sites the return value flows into as an
     /// argument: (target_dll, target_key, argument position).
     /// Tracked through register copies and stack slots within
@@ -1129,6 +1132,13 @@ fn track_retval_flow(
                     break;
                 }
                 continue;
+            }
+            if matches!(mnemonic, "blx" | "bx") {
+                if let Some(r) = reg_num(op_str.trim()) {
+                    if r != 14 && alias.contains(&r) {
+                        sites[*site_idx].retval_called = true;
+                    }
+                }
             }
             if matches!(mnemonic, "bl" | "blx") {
                 alias.retain(|r| *r >= 4);

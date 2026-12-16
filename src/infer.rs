@@ -169,6 +169,10 @@ pub fn owncode_json(oc: &OwnCode) -> Json {
         ("arg_deref".into(), jarr_u8(&oc.arg_deref)),
         ("stack_ptr".into(), jarr_i64(&oc.stack_ptr)),
         ("arg_arith".into(), jarr_i64(&oc.arg_arith)),
+        ("arg_call".into(), jarr_i64(&oc.arg_call)),
+        ("arg_test0".into(), jarr_i64(&oc.arg_test0)),
+        ("arg_signed".into(), jarr_i64(&oc.arg_signed)),
+        ("arg_unsigned".into(), jarr_i64(&oc.arg_unsigned)),
         ("stack_sources".into(), jarr_str(&oc.stack_sources)),
         ("rbw_regs".into(), jarr_u8(&oc.rbw_regs)),
         ("is_tailcall_alias".into(), Json::Bool(oc.is_tailcall_alias)),
@@ -508,6 +512,10 @@ pub fn analysis_json(a: &ModuleAnalysis) -> Json {
                             (
                                 "retval_checked_minus1",
                                 Json::Bool(cs.retval_checked_minus1),
+                            ),
+                            (
+                                "retval_called",
+                                Json::Bool(cs.retval_called),
                             ),
                             (
                                 "retval_flow",
@@ -3187,7 +3195,72 @@ pub fn infer_one(
                         "arg{pos}:bool-consts-{}-{}",
                         consts["const:0"], consts["const:1"]
                     ));
+                    // Two witnesses: callers only ever pass the
+                    // literals 0/1, and the body tests the
+                    // parameter against zero without using it as
+                    // a scalar (flags/counts are masked or
+                    // compared to other constants).  Either alone
+                    // is ambiguous; together they are the
+                    // boolean-parameter pattern.
+                    if consts["const:0"] + consts["const:1"] >= 4
+                        && ints(farr(own, "arg_test0")).contains(&pos)
+                        && !body_scalar.contains(&pos)
+                    {
+                        arg_types.insert(pos, "BOOL".to_string());
+                        evidence.push(format!("arg{pos}:bool-test0"));
+                    }
                 }
+            }
+            if arg_types[&pos] == "DWORD" {
+                // Signed scalar: the body sign-extends or
+                // arithmetic-shifts the parameter and never
+                // treats it as unsigned.  Coordinates and
+                // signed counts are LONG, not DWORD; the ABI is
+                // identical, the surface is not.
+                if ints(farr(own, "arg_signed")).contains(&pos)
+                    && !ints(farr(own, "arg_unsigned")).contains(&pos)
+                {
+                    arg_types.insert(pos, "LONG".to_string());
+                    evidence.push(format!("arg{pos}:signed-use"));
+                } else {
+                    // Observed constant set: the literal values
+                    // callers pass to this slot, when the set is
+                    // small and repeatedly exercised.  This is
+                    // the enum/flags evidence that used to be
+                    // discarded; it surfaces in the header
+                    // evidence comment, unnamed (names would be
+                    // invented).
+                    let consts = agreeing_consts(pos);
+                    let total: i64 = consts.values().sum();
+                    if (2..=8).contains(&consts.len()) && total >= 8 {
+                        let mut vals: Vec<i64> = consts
+                            .keys()
+                            .filter_map(|k| {
+                                k.strip_prefix("const:")
+                                    .and_then(|v| v.parse::<i64>().ok())
+                            })
+                            .collect();
+                        if vals.len() == consts.len() {
+                            vals.sort();
+                            let list: Vec<String> =
+                                vals.iter().map(|v| v.to_string()).collect();
+                            evidence.push(format!(
+                                "arg{pos}:consts-{}",
+                                list.join(",")
+                            ));
+                        }
+                    }
+                }
+            }
+            // Callback parameter: the body calls through the
+            // parameter register.  That is specific evidence no
+            // vote pattern provides (callers may pass NULL or a
+            // loaded value, which votes DWORD/LPVOID).
+            if matches!(arg_types[&pos].as_str(), "DWORD" | "LPVOID")
+                && ints(farr(own, "arg_call")).contains(&pos)
+            {
+                arg_types.insert(pos, "FARPROC".to_string());
+                evidence.push(format!("arg{pos}:called"));
             }
         }
         let eff_deref: Vec<i64> = if alias_used {
@@ -3270,6 +3343,26 @@ pub fn infer_one(
     // floor drops incidental alias flows (a length/count
     // value that happens to reach a destroyer through a
     // reused register).
+    // Function-pointer return: callers call through the
+    // returned value at at least two sites.
+    let retval_called = sites
+        .iter()
+        .filter(|s| fb(s.site, "retval_called"))
+        .count();
+    if retval_called > 0 {
+        evidence.push(format!("retval:called-{retval_called}"));
+    }
+    // A NULL check and a 2% rate floor separate a real
+    // function-pointer return (checked, then called) from a
+    // BOOL return whose register is later reused for an
+    // indirect call.
+    if ret == "DWORD"
+        && retval_called >= 2
+        && (retval_called as i64) * 50 >= n_arg_sites.max(1)
+        && sites.iter().any(|s| fb(s.site, "retval_checked_null"))
+    {
+        ret = "FARPROC";
+    }
     if ret == "DWORD"
         && flow_destroyed >= 2
         && flow_destroyed * 50 >= n_arg_sites.max(1)
