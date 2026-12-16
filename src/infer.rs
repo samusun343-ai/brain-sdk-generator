@@ -167,6 +167,15 @@ pub fn owncode_json(oc: &OwnCode) -> Json {
                 .unwrap_or(Json::Null),
         ),
         ("arg_deref".into(), jarr_u8(&oc.arg_deref)),
+        (
+            "arg_deref_detail".into(),
+            Json::Arr(
+                oc.arg_deref_detail
+                    .iter()
+                    .map(|d| Json::str(d))
+                    .collect(),
+            ),
+        ),
         ("stack_ptr".into(), jarr_i64(&oc.stack_ptr)),
         ("arg_arith".into(), jarr_i64(&oc.arg_arith)),
         ("arg_call".into(), jarr_i64(&oc.arg_call)),
@@ -3277,6 +3286,42 @@ pub fn infer_one(
             }
             if ints(farr(own, "arg_unsigned")).contains(&pos) {
                 evidence.push(format!("arg{pos}:unsigned-use"));
+            }
+            {
+                // Deref field-layout census for this position:
+                // size lower bound, access widths, direction.
+                let mut size_lb: i64 = 0;
+                let mut widths: BTreeSet<i64> = BTreeSet::new();
+                let mut dirs: BTreeSet<&str> = BTreeSet::new();
+                for d in farr(own, "arg_deref_detail") {
+                    let Some(d) = d.as_str() else { continue };
+                    let parts: Vec<&str> = d.split(':').collect();
+                    if parts.len() != 4 {
+                        continue;
+                    }
+                    let (p, off, w) = (
+                        parts[0].parse::<i64>().unwrap_or(-1),
+                        parts[1].parse::<i64>().unwrap_or(0),
+                        parts[2].parse::<i64>().unwrap_or(0),
+                    );
+                    if p != pos {
+                        continue;
+                    }
+                    if off >= 0 {
+                        size_lb = size_lb.max(off + w);
+                    }
+                    widths.insert(w);
+                    dirs.insert(parts[3]);
+                }
+                if size_lb > 0 {
+                    let wlist: Vec<String> =
+                        widths.iter().map(|w| w.to_string()).collect();
+                    evidence.push(format!(
+                        "arg{pos}:deref-size>={size_lb}-widths-{}-{}",
+                        wlist.join(","),
+                        dirs.iter().copied().collect::<Vec<_>>().join("")
+                    ));
+                }
             }
             if ints(farr(own, "arg_signed")).contains(&pos)
                 && arg_types[&pos] != "LONG"

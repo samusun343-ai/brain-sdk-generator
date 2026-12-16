@@ -41,6 +41,10 @@ pub struct OwnCode {
     pub dispatch_code: Option<[i64; 2]>,
     pub arg_deref: Vec<u8>,
     pub arg_deref_subidx: Vec<u8>,
+    /// Per-access deref detail "pos:offset:width:rw" for
+    /// parameter positions: the field-layout census that
+    /// arg_deref alone discards.
+    pub arg_deref_detail: Vec<String>,
     pub stack_ptr: Vec<i64>,
     /// Parameter positions the body uses as a scalar (shift,
     /// logical op, multiply, or compare against a nonzero
@@ -267,6 +271,32 @@ fn bracket_base(op: &str) -> Option<u8> {
     let i = op.find('[')?;
     let (name, _) = reg_token(&op[i + 1..])?;
     reg_num(name)
+}
+
+/// Immediate offset inside a bracket operand: `[r0, #8]` -> 8,
+/// `[r0, #-4]` -> -4, `[r0]` -> None.
+fn bracket_offset(op: &str) -> Option<i64> {
+    let i = op.find('[')?;
+    let rest = &op[i + 1..];
+    let j = rest.find('#')?;
+    let tail = &rest[j + 1..];
+    let (sign, tail) = match tail.strip_prefix('-') {
+        Some(t) => (-1i64, t),
+        None => (1i64, tail.strip_prefix('+').unwrap_or(tail)),
+    };
+    let digits: String = tail
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == 'x')
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let v = if let Some(hex) = digits.strip_prefix("0x") {
+        i64::from_str_radix(hex, 16).ok()?
+    } else {
+        digits.parse::<i64>().ok()?
+    };
+    Some(sign * v)
 }
 
 /// `\[reg\s*,\s*reg\b` two-register memory operand.
@@ -555,6 +585,7 @@ fn scan_body(
     let mut return_kinds: Vec<&str> = Vec::new();
     let mut arg_deref: BTreeSet<u8> = BTreeSet::new();
     let mut arg_deref_subidx: BTreeSet<u8> = BTreeSet::new();
+    let mut arg_deref_detail: BTreeSet<String> = BTreeSet::new();
     let mut stack_ptr: BTreeSet<i64> = BTreeSet::new();
     let mut arg_arith: BTreeSet<i64> = BTreeSet::new();
     let mut arg_call: BTreeSet<i64> = BTreeSet::new();
@@ -1181,6 +1212,37 @@ fn scan_body(
             "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" | "str" | "strb" | "strh" | "ldrd" | "strd"
         ) {
             if let Some(base) = bracket_base(op_str) {
+                // Field-layout census: offset/width/direction
+                // of this access through a parameter.
+                {
+                    let mut positions: Vec<i64> = Vec::new();
+                    if !written_before.contains(&base) && base <= 3 {
+                        positions.push(base as i64);
+                    }
+                    if let Some(v) = stack_loaded.get(&base) {
+                        positions.push(4 + *v);
+                    }
+                    if let Some(v) = spill_loaded.get(&base) {
+                        positions.push(*v as i64);
+                    }
+                    if let Some(v) = copy_of.get(&base) {
+                        positions.push(*v as i64);
+                    }
+                    if !positions.is_empty() && !two_reg_bracket(op_str) {
+                        let offset = bracket_offset(op_str).unwrap_or(0);
+                        let width = match mnemonic {
+                            "ldrb" | "strb" | "ldrsb" => 1,
+                            "ldrh" | "strh" | "ldrsh" => 2,
+                            "ldrd" | "strd" => 8,
+                            _ => 4,
+                        };
+                        let rw = if mnemonic.starts_with("str") { "w" } else { "r" };
+                        for pos in positions {
+                            arg_deref_detail
+                                .insert(format!("{pos}:{offset}:{width}:{rw}"));
+                        }
+                    }
+                }
                 if !written_before.contains(&base) && base <= 3 {
                     arg_deref.insert(base);
                 }
@@ -1584,6 +1646,7 @@ fn scan_body(
     oc.frame_bytes = sp_delta;
     oc.arg_deref = arg_deref.into_iter().collect();
     oc.arg_deref_subidx = arg_deref_subidx.into_iter().collect();
+    oc.arg_deref_detail = arg_deref_detail.into_iter().collect();
     oc.stack_ptr = stack_ptr.into_iter().collect();
     oc.arg_arith = arg_arith.into_iter().collect();
     oc.arg_call = arg_call.into_iter().collect();

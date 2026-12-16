@@ -321,6 +321,7 @@ pub fn owncode_from_json(v: &Json) -> OwnCode {
         dispatch_code: j_pair(v, "dispatch_code").map(|(a, b)| [a, b]),
         arg_deref: j_u8s(v, "arg_deref"),
         arg_deref_subidx: j_u8s(v, "arg_deref_subidx"),
+        arg_deref_detail: j_strs(v, "arg_deref_detail"),
         stack_ptr: j_i64s(v, "stack_ptr"),
         arg_arith: j_i64s(v, "arg_arith"),
         arg_call: j_i64s(v, "arg_call"),
