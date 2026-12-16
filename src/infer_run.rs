@@ -552,6 +552,102 @@ const BASIC_TYPES: &[&str] = &[
     "INTERNET_STATUS_CALLBACK", "FILETIME", "SYSTEMTIME",
 ];
 
+
+/// Final confidence recalibration: separate the usable contract
+/// from display confidence.
+///
+/// During inference `sig_confidence` doubles as the promotion
+/// floor: layers write "medium" when a signature becomes usable,
+/// so the tier says little about evidence volume (most mediums
+/// have no callsite agreement at all).  This step runs after
+/// every adoption layer and rewrites each entry as:
+///
+/// - `sig_usable`: the contract flag, exactly the old
+///   medium|high gate value.  Nothing downstream may gate on
+///   display confidence again.
+/// - `sig_confidence_gate`: the old tier, kept as provenance
+///   (and as the duplicate-canonical ranking input, so header
+///   canonical choices do not move).
+/// - `sig_confidence`: display tier recalibrated from evidence
+///   volume in the image-derived tags:
+///   unknown source, stub-variadic (argc unconfirmed) or split
+///   callsite argc -> low; >=5 agreeing callsites -> high;
+///   >=1 agreeing callsite or owncode prologue/stack argc
+///   evidence -> medium; otherwise low.  Data exports keep
+///   their tier (size-bound evidence, not a signature).
+///
+/// Prototypes and sources are untouched; returns change records
+/// for entries whose display tier moved.
+pub fn recalibrate_confidence(results: &mut Json) -> Vec<Json> {
+    fn agree_count(ev: &[String]) -> i64 {
+        let mut best = 0i64;
+        for t in ev {
+            if let Some(rest) = t.strip_prefix("callsites:") {
+                if let Some(n) = rest.strip_suffix("-agree") {
+                    if let Ok(n) = n.parse::<i64>() {
+                        best = best.max(n);
+                    }
+                }
+            }
+        }
+        best
+    }
+    fn has_split(ev: &[String]) -> bool {
+        ev.iter().any(|t| {
+            t.strip_prefix("callsites:")
+                .and_then(|r| r.strip_suffix("-split"))
+                .map(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                .unwrap_or(false)
+        })
+    }
+    let mut changes = Vec::new();
+    for (module, mod_out) in results.fields_mut() {
+        let module = module.clone();
+        for (name, entry) in mod_out.fields_mut() {
+            let gate = fs(entry, "sig_confidence").unwrap_or("none").to_string();
+            let usable = matches!(gate.as_str(), "medium" | "high");
+            let ev = evidence_of(entry);
+            let (display, basis) = if fs(entry, "export_kind") == Some("data") {
+                (gate.clone(), "data-export")
+            } else if fs(entry, "sig_source") == Some("unknown") {
+                ("low".to_string(), "unknown-source")
+            } else if fs(entry, "prototype")
+                .map(|p| p.contains("..."))
+                .unwrap_or(false)
+            {
+                ("low".to_string(), "stub-variadic-argc-unconfirmed")
+            } else if has_split(&ev) {
+                ("low".to_string(), "callsite-argc-split")
+            } else if agree_count(&ev) >= 5 {
+                ("high".to_string(), "callsites-agree>=5")
+            } else if agree_count(&ev) >= 1 {
+                ("medium".to_string(), "callsites-agree>=1")
+            } else if ev.iter().any(|t| {
+                t.starts_with("owncode:prologue-")
+                    || t.starts_with("owncode:stack-")
+            }) {
+                ("medium".to_string(), "owncode-argc-evidence")
+            } else {
+                ("low".to_string(), "no-callsite-or-owncode-argc-evidence")
+            };
+            entry.set("sig_usable", Json::Bool(usable));
+            entry.set("sig_confidence_gate", Json::Str(gate.clone()));
+            entry.set("sig_confidence", Json::Str(display.clone()));
+            if display != gate {
+                changes.push(obj(vec![
+                    ("module", Json::Str(module.clone())),
+                    ("name", Json::Str(name.clone())),
+                    ("gate_confidence", Json::Str(gate)),
+                    ("display_confidence", Json::Str(display)),
+                    ("sig_usable", Json::Bool(usable)),
+                    ("basis", Json::str(basis)),
+                ]));
+            }
+        }
+    }
+    changes
+}
+
 fn write_json(out_dir: &str, name: &str, value: &Json, sort_keys: bool) {
     let _ = std::fs::create_dir_all(out_dir);
     let text = value.to_pretty(sort_keys, sort_keys);
@@ -2582,6 +2678,20 @@ pub fn run_inference(
         &family_reconcile_held,
     );
 
+    // Confidence recalibration (display only; see
+    // recalibrate_confidence).  Must stay after every adoption
+    // layer: gates read the pre-recalibration tier.
+    let confidence_recalibration_changes = recalibrate_confidence(&mut results);
+    progress(&format!(
+        "confidence-recalibration: {} display tiers moved",
+        confidence_recalibration_changes.len()
+    ));
+    write_changes(
+        out_dir,
+        "confidence-recalibration-changes.json",
+        &confidence_recalibration_changes,
+    );
+
     // used / needed types + final writes
     let mut used_types: BTreeSet<String> = BTreeSet::new();
     let mut inferred_only: BTreeSet<String> = BTreeSet::new();
@@ -2695,7 +2805,9 @@ pub fn run_inference(
 
     let mut counts: Vec<(String, i64)> = Vec::new();
     let mut conf_counts: Vec<(String, i64)> = Vec::new();
+    let mut gate_counts: Vec<(String, i64)> = Vec::new();
     let mut func_counts: Vec<(String, i64)> = Vec::new();
+    let mut func_usable_count: i64 = 0;
     let mut bump = |list: &mut Vec<(String, i64)>, key: &str| {
         match list.iter_mut().find(|(k, _)| k == key) {
             Some((_, c)) => *c += 1,
@@ -2708,8 +2820,19 @@ pub fn run_inference(
             total += 1;
             bump(&mut counts, fs(entry, "sig_source").unwrap_or(""));
             bump(&mut conf_counts, fs(entry, "sig_confidence").unwrap_or(""));
+            bump(
+                &mut gate_counts,
+                fs(entry, "sig_confidence_gate").unwrap_or(""),
+            );
             if fs(entry, "export_kind") != Some("data") {
                 bump(&mut func_counts, fs(entry, "sig_confidence").unwrap_or(""));
+                if entry
+                    .get("sig_usable")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    func_usable_count += 1;
+                }
             }
         }
     }
@@ -2720,11 +2843,9 @@ pub fn run_inference(
                 .collect(),
         )
     };
-    let func_usable: i64 = func_counts
-        .iter()
-        .filter(|(k, _)| k == "high" || k == "medium")
-        .map(|(_, c)| *c)
-        .sum();
+    // Usable is the sig_usable contract flag, not the display
+    // tier distribution (recalibrated low can still be usable).
+    let func_usable: i64 = func_usable_count;
     let joint_summary = obj(vec![
         (
             "n_mode_pin_lifts",
@@ -2754,6 +2875,17 @@ pub fn run_inference(
         ("modules", Json::int(results.fields().len() as i64)),
         ("by_source", counter_json(&counts)),
         ("by_confidence", counter_json(&conf_counts)),
+        ("by_confidence_gate", counter_json(&gate_counts)),
+        (
+            "confidence_recalibration",
+            obj(vec![
+                ("applied", Json::Bool(true)),
+                (
+                    "changes",
+                    Json::int(confidence_recalibration_changes.len() as i64),
+                ),
+            ]),
+        ),
         ("function_by_confidence", counter_json(&func_counts)),
         ("function_usable", Json::int(func_usable)),
         (

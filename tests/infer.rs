@@ -118,3 +118,38 @@ fn twin_reconcile_specificity_merge() {
     assert_eq!(p, "BOOL Qux(void);");
     assert_eq!(changes.len(), 4);
 }
+
+#[test]
+fn confidence_recalibration_separates_usable() {
+    use wince_core::infer_run::recalibrate_confidence;
+    use wince_core::model::Entry;
+    let mut results = Json::parse(
+        r#"{"x.dll":{
+          "Strong":{"prototype":"DWORD Strong(DWORD a0);","sig_source":"inferred","sig_confidence":"medium","sig_evidence":["callsites:9-agree"]},
+          "Weak":{"prototype":"DWORD Weak(DWORD a0);","sig_source":"inferred","sig_confidence":"medium","sig_evidence":["owncode:stub"]},
+          "Unknown":{"prototype":"void * Unknown(DWORD a0);","sig_source":"unknown","sig_confidence":"medium","sig_evidence":[]},
+          "Variadic":{"prototype":"DWORD Variadic(void *, ...);","sig_source":"inferred","sig_confidence":"medium","sig_evidence":[]},
+          "Data":{"prototype":"DWORD Data;","sig_source":"unknown","sig_confidence":"low","sig_evidence":[],"export_kind":"data"}}}"#,
+    )
+    .unwrap();
+    let changes = recalibrate_confidence(&mut results);
+    let get = |k: &str, f: &str| {
+        results.get("x.dll").and_then(|m| m.get(k)).and_then(|e| e.get(f)).cloned()
+    };
+    assert_eq!(get("Strong", "sig_confidence"), Some(Json::str("high")));
+    assert_eq!(get("Weak", "sig_confidence"), Some(Json::str("low")));
+    assert_eq!(get("Unknown", "sig_confidence"), Some(Json::str("low")));
+    assert_eq!(get("Variadic", "sig_confidence"), Some(Json::str("low")));
+    assert_eq!(get("Data", "sig_confidence"), Some(Json::str("low")));
+    // Usable contract is the old gate value for every entry,
+    // including display-low ones; gate tier is preserved.
+    for k in ["Strong", "Weak", "Unknown", "Variadic"] {
+        assert_eq!(get(k, "sig_usable"), Some(Json::Bool(true)), "{k}");
+        assert_eq!(get(k, "sig_confidence_gate"), Some(Json::str("medium")), "{k}");
+        let e = Entry::from_json(results.get("x.dll").and_then(|m| m.get(k)).unwrap());
+        assert!(e.usable(), "{k}");
+        assert_eq!(e.tier_rank(), 2, "{k}");
+    }
+    assert_eq!(get("Data", "sig_usable"), Some(Json::Bool(false)));
+    assert_eq!(changes.len(), 4);
+}

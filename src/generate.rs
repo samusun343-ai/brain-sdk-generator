@@ -853,6 +853,12 @@ pub struct ResolvedExport {
     pub prototype: String,
     pub sig_source: String,
     pub sig_confidence: String,
+    /// Contract flag from inference (`sig_usable`); display
+    /// confidence is recalibrated and must not gate.
+    pub sig_usable: bool,
+    /// Pre-recalibration gate tier (`sig_confidence_gate`),
+    /// the duplicate-canonical ranking input.
+    pub sig_gate_confidence: String,
     pub sig_evidence: Vec<String>,
     pub c_name: String,
     pub c_name_is_placeholder: bool,
@@ -880,6 +886,8 @@ impl ResolvedExport {
             prototype: String::new(),
             sig_source: String::new(),
             sig_confidence: String::new(),
+            sig_usable: false,
+            sig_gate_confidence: String::new(),
             sig_evidence: Vec::new(),
             c_name: String::new(),
             c_name_is_placeholder: false,
@@ -1524,7 +1532,18 @@ fn is_void_star_placeholder(proto: &str) -> bool {
 }
 
 fn trusted_unknown_prototype(inf: &Json) -> bool {
-    if entry_str(inf, "sig_confidence", "") != "medium" {
+    // Gate on the usable contract, not display confidence
+    // (recalibrated unknown-source entries display low).
+    let usable = inf
+        .get("sig_usable")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| {
+            matches!(
+                entry_str(inf, "sig_confidence_gate", "").as_str(),
+                "medium" | "high"
+            ) || entry_str(inf, "sig_confidence", "") == "medium"
+        });
+    if !usable {
         return false;
     }
     let proto = entry_str(inf, "prototype", "");
@@ -1697,6 +1716,25 @@ fn fill_data_size(r: &mut ResolvedExport, inf_entry: &Json) {
         .and_then(|v| v.as_i64());
 }
 
+
+/// Copy the usable contract flag and gate tier from an inference
+/// entry.  Entries written before recalibration have neither;
+/// fall back to the old medium|high gate on display confidence.
+fn fill_sig_contract(r: &mut ResolvedExport, inf_entry: &Json) {
+    let gate = entry_str(inf_entry, "sig_confidence_gate", "");
+    r.sig_gate_confidence = if gate.is_empty() {
+        entry_str(inf_entry, "sig_confidence", "none")
+    } else {
+        gate
+    };
+    r.sig_usable = inf_entry
+        .get("sig_usable")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| {
+            matches!(r.sig_gate_confidence.as_str(), "medium" | "high")
+        });
+}
+
 pub fn resolve_export(
     module_name: &str,
     exp: &Export,
@@ -1795,7 +1833,9 @@ pub fn resolve_export(
                     force,
                 );
                 r.sig_source = "unknown".into();
-                r.sig_confidence = "medium".into();
+                r.sig_confidence =
+                    entry_str(inf_entry, "sig_confidence", "low");
+                fill_sig_contract(&mut r, inf_entry);
                 r.sig_evidence = ev;
                 r.sig_evidence.push(TRUSTED_UNKNOWN_MARKER.into());
                 r.c_name = c_name.clone();
@@ -1815,6 +1855,7 @@ pub fn resolve_export(
                 r.sig_source = "unknown".into();
                 r.sig_confidence =
                     entry_str(inf_entry, "sig_confidence", "low");
+                fill_sig_contract(&mut r, inf_entry);
                 r.sig_evidence = ev;
                 r.sig_evidence.push(SPLIT_ADJUDICATED_MARKER.into());
                 r.c_name = c_name.clone();
@@ -1847,6 +1888,7 @@ pub fn resolve_export(
                 r.sig_source = "unknown".into();
                 r.sig_confidence =
                     entry_str(inf_entry, "sig_confidence", "none");
+                fill_sig_contract(&mut r, inf_entry);
                 r.sig_evidence = ev;
                 r.c_name = c_name.clone();
                 r.c_name_is_placeholder = placeholder;
@@ -1879,6 +1921,7 @@ pub fn resolve_export(
                 );
                 r.sig_source = "unknown".into();
                 r.sig_confidence = "low".into();
+                fill_sig_contract(&mut r, inf_entry);
                 r.sig_evidence = ev;
                 r.sig_evidence.push(KEPT_UNKNOWN_MARKER.into());
                 r.c_name = c_name.clone();
@@ -1922,6 +1965,7 @@ pub fn resolve_export(
         r.prototype = proto;
         r.sig_source = "inferred".into();
         r.sig_confidence = entry_str(inf_entry, "sig_confidence", "low");
+        fill_sig_contract(&mut r, inf_entry);
         r.sig_evidence = evidence_list(inf_entry.get("sig_evidence"));
         r.c_name = c_name.clone();
         r.c_name_is_placeholder = placeholder;
@@ -2018,7 +2062,9 @@ fn dup_rank(r: &ResolvedExport, device_evidence: bool) -> DupRank {
     } else {
         1
     };
-    let conf = match r.sig_confidence.as_str() {
+    // Rank by gate tier, not recalibrated display confidence:
+    // canonical choices must not move when display tiers do.
+    let conf = match r.sig_gate_confidence.as_str() {
         "high" => 3,
         "medium" => 2,
         "low" => 1,
@@ -2299,6 +2345,11 @@ pub fn normalize_duplicate_names(
             modules[canonical.0].exports[canonical.1].sig_source.clone();
         let canonical_conf =
             modules[canonical.0].exports[canonical.1].sig_confidence.clone();
+        let canonical_usable =
+            modules[canonical.0].exports[canonical.1].sig_usable;
+        let canonical_gate = modules[canonical.0].exports[canonical.1]
+            .sig_gate_confidence
+            .clone();
         struct Loser {
             mi: usize,
             ei: usize,
@@ -2352,6 +2403,8 @@ pub fn normalize_duplicate_names(
             r.prototype = canonical_proto.clone();
             r.sig_source = canonical_source.clone();
             r.sig_confidence = canonical_conf.clone();
+            r.sig_usable = canonical_usable;
+            r.sig_gate_confidence = canonical_gate.clone();
             rewritten += 1;
         }
         if let Some(ch) = choices.as_deref_mut() {
@@ -4825,6 +4878,9 @@ pub fn write_kit(
         Some(&mut named_split_choices),
     )?;
     let mut sig_counts: Vec<(String, i64)> = Vec::new();
+    let mut conf_counts: Vec<(String, i64)> = Vec::new();
+    let mut sig_usable_count: i64 = 0;
+    let mut sig_unknown_dup_normalized: i64 = 0;
     let (mut total, mut named, mut ordonly, mut fwd) = (0usize, 0usize, 0usize, 0usize);
     let mut callsites = 0usize;
     let mut data_exports = 0usize;
@@ -4838,6 +4894,23 @@ pub fn write_kit(
             match sig_counts.iter_mut().find(|(k, _)| *k == rexp.sig_source) {
                 Some((_, c)) => *c += 1,
                 None => sig_counts.push((rexp.sig_source.clone(), 1)),
+            }
+            match conf_counts
+                .iter_mut()
+                .find(|(k, _)| *k == rexp.sig_confidence)
+            {
+                Some((_, c)) => *c += 1,
+                None => conf_counts.push((rexp.sig_confidence.clone(), 1)),
+            }
+            if rexp.sig_usable {
+                sig_usable_count += 1;
+            }
+            if rexp
+                .sig_evidence
+                .iter()
+                .any(|e| e == "dup-normalized-from:unknown")
+            {
+                sig_unknown_dup_normalized += 1;
             }
             if rexp.export_kind == "data" {
                 data_exports += 1;
@@ -5138,6 +5211,27 @@ pub fn write_kit(
         ("exports_forwarders".into(), Json::int(fwd as i64)),
         ("sig_inferred".into(), Json::int(sig_count("inferred"))),
         ("sig_unknown".into(), Json::int(sig_count("unknown"))),
+        // Reconciliation with inference.json: unknown-source
+        // copies rewritten to a same-name canonical form are
+        // counted inferred above; inference unknown total is
+        // sig_unknown + sig_unknown_dup_normalized.
+        (
+            "sig_unknown_dup_normalized".into(),
+            Json::int(sig_unknown_dup_normalized),
+        ),
+        (
+            "sig_unknown_inference".into(),
+            Json::int(sig_count("unknown") + sig_unknown_dup_normalized),
+        ),
+        ("sig_usable".into(), Json::int(sig_usable_count)),
+        (
+            "sig_confidence".into(),
+            Json::Obj({
+                let mut rows = conf_counts.clone();
+                rows.sort();
+                rows.into_iter().map(|(k, c)| (k, Json::int(c))).collect()
+            }),
+        ),
         ("data_exports".into(), Json::int(data_exports as i64)),
         (
             "ghidra_second_opinions".into(),

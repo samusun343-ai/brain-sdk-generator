@@ -479,9 +479,18 @@ impl Entry {
         );
     }
 
+    /// Gate tier: the promotion-floor tier the inference layers
+    /// used (`sig_confidence_gate` once display confidence has
+    /// been recalibrated; the display tier before that).
+    pub fn gate_confidence(&self) -> Option<&str> {
+        self.get_str("sig_confidence_gate")
+            .or_else(|| self.confidence())
+    }
+
     /// Tier rank for demotion checks: high > medium > low > none.
+    /// Ranks the gate tier, not the recalibrated display tier.
     pub fn tier_rank(&self) -> i32 {
-        match self.confidence() {
+        match self.gate_confidence() {
             Some("high") => 3,
             Some("medium") => 2,
             Some("low") => 1,
@@ -489,8 +498,17 @@ impl Entry {
         }
     }
 
+    /// Whether the signature crossed the promotion floor and is
+    /// usable as a declaration.  This is the contract flag
+    /// (`sig_usable`) written by the final recalibration step;
+    /// before that step it falls back to the gate tier.  Display
+    /// confidence (`sig_confidence`) is recalibrated from
+    /// evidence volume afterwards and must not gate anything.
     pub fn usable(&self) -> bool {
-        matches!(self.confidence(), Some("medium") | Some("high"))
+        if let Some(b) = self.get("sig_usable").and_then(|v| v.as_bool()) {
+            return b;
+        }
+        matches!(self.gate_confidence(), Some("medium") | Some("high"))
     }
 
     pub fn to_json(&self) -> Json {
