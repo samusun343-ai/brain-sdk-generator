@@ -3286,6 +3286,34 @@ pub fn infer_one(
                                 "arg{pos}:consts-{}",
                                 list.join(",")
                             ));
+                            // Morphology of the observed set:
+                            // bitmask (powers of two and their
+                            // combinations), enum (small dense
+                            // range), sentinel (contains -1 or
+                            // a large magic), else plain values.
+                            // Observed-only; no names invented.
+                            let shape = if vals
+                                .iter()
+                                .any(|v| *v == -1 || *v > 0xFFFF)
+                            {
+                                "sentinel"
+                            } else if vals.iter().all(|v| *v >= 0)
+                                && vals.iter().filter(|v| **v > 0 && (**v & (**v - 1)) == 0).count() >= 2
+                                && vals.iter().max().copied().unwrap_or(0) >= 8
+                            {
+                                "bitmask"
+                            } else if vals.iter().all(|v| *v >= 0)
+                                && vals.iter().max().copied().unwrap_or(0)
+                                    - vals.iter().min().copied().unwrap_or(0)
+                                    <= 16
+                            {
+                                "enum"
+                            } else {
+                                "values"
+                            };
+                            evidence.push(format!(
+                                "arg{pos}:const-shape-{shape}"
+                            ));
                         }
                     }
                 }

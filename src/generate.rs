@@ -3534,6 +3534,13 @@ fn header_comment(rexp: &ResolvedExport) -> String {
             exp_name, exp.ordinal
         ));
     }
+    if rexp
+        .sig_evidence
+        .iter()
+        .any(|e| e == "layers:final-witness:stub-variadic")
+    {
+        lines.push("/* STUB-VARIADIC: the export is a kernel trap stub; its argument count is unconfirmed, so the declaration is variadic by construction, not because the function is known to take varargs. */".into());
+    }
     if rexp.export_kind == "data" {
         let sec = if rexp.data_section.is_empty() {
             ".data"
