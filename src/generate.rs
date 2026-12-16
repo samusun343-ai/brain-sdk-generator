@@ -862,6 +862,10 @@ pub struct ResolvedExport {
     pub export_kind: String,
     pub data_declaration: String,
     pub data_section: String,
+    pub data_size_ub: Option<i64>,
+    pub data_size_ub_basis: String,
+    pub data_size_exact: Option<i64>,
+    pub data_vtable_entries: Option<i64>,
     pub naming_comment: String,
     pub named_declaration: String,
     pub naming_status: String,
@@ -885,6 +889,10 @@ impl ResolvedExport {
             export_kind: "function".into(),
             data_declaration: String::new(),
             data_section: String::new(),
+            data_size_ub: None,
+            data_size_ub_basis: String::new(),
+            data_size_exact: None,
+            data_vtable_entries: None,
             naming_comment: String::new(),
             named_declaration: String::new(),
             naming_status: String::new(),
@@ -1674,6 +1682,21 @@ fn forwarder_name_map(modules: &[KitModule]) -> ForwarderNames {
     out
 }
 
+fn fill_data_size(r: &mut ResolvedExport, inf_entry: &Json) {
+    r.data_size_ub = inf_entry.get("data_size_ub").and_then(|v| v.as_i64());
+    r.data_size_ub_basis = inf_entry
+        .get("data_size_ub_basis")
+        .filter(|v| v.truthy())
+        .map(py_str)
+        .unwrap_or_default();
+    r.data_size_exact = inf_entry
+        .get("data_size_exact")
+        .and_then(|v| v.as_i64());
+    r.data_vtable_entries = inf_entry
+        .get("data_vtable_entries")
+        .and_then(|v| v.as_i64());
+}
+
 pub fn resolve_export(
     module_name: &str,
     exp: &Export,
@@ -1837,6 +1860,7 @@ pub fn resolve_export(
                     .filter(|v| v.truthy())
                     .map(py_str)
                     .unwrap_or_default();
+                fill_data_size(&mut r, inf_entry);
                 return r;
             }
             // Keep the inference prototype when one exists: the
@@ -1915,6 +1939,7 @@ pub fn resolve_export(
             .filter(|v| v.truthy())
             .map(py_str)
             .unwrap_or_default();
+        fill_data_size(&mut r, inf_entry);
         return r;
     }
     unknown(None, String::new(), retired())
@@ -3825,6 +3850,24 @@ fn header_comment(rexp: &ResolvedExport) -> String {
             ));
         }
     }
+    if rexp.export_kind == "data" {
+        if let (Some(exact), Some(entries)) =
+            (rexp.data_size_exact, rexp.data_vtable_entries)
+        {
+            lines.push(format!(
+                "/* DATA SIZE: exact {exact} bytes ({entries} vtable entries, content-scanned code pointers terminated by a non-code word); declaration stays an unsized byte array. */"
+            ));
+        } else if let Some(ub) = rexp.data_size_ub {
+            lines.push(format!(
+                "/* DATA SIZE: at most {ub} bytes (upper bound from {} distance; exact size is not recorded in the image, so the declaration stays an unsized byte array and sizeof must not be trusted). */",
+                if rexp.data_size_ub_basis == "section-end" {
+                    "section-end"
+                } else {
+                    "next-export"
+                }
+            ));
+        }
+    }
     if !rexp.ghidra_prototype.is_empty() {
         let proto = rexp.ghidra_prototype.replace("*/", "* /");
         if rexp.sig_evidence.iter().any(|e| e == "ghidra:disagree") {
@@ -5299,6 +5342,66 @@ pub fn write_kit(
         ),
         ("counts".into(), Json::Null),
         ("modules".into(), Json::Arr(module_rows)),
+        (
+            "data_exports".into(),
+            Json::Arr(
+                kit_modules
+                    .iter()
+                    .flat_map(|mi| {
+                        let km = &ai.modules[*mi];
+                        km.exports
+                            .iter()
+                            .filter(|r| r.export_kind == "data")
+                            .map(|r| {
+                                Json::Obj(vec![
+                                    ("module".into(), Json::Str(km.name.clone())),
+                                    (
+                                        "name".into(),
+                                        r.export
+                                            .name
+                                            .clone()
+                                            .map(Json::Str)
+                                            .unwrap_or(Json::Null),
+                                    ),
+                                    (
+                                        "ordinal".into(),
+                                        Json::int(r.export.ordinal as i64),
+                                    ),
+                                    (
+                                        "section".into(),
+                                        Json::Str(r.data_section.clone()),
+                                    ),
+                                    (
+                                        "size_ub".into(),
+                                        r.data_size_ub
+                                            .map(Json::int)
+                                            .unwrap_or(Json::Null),
+                                    ),
+                                    (
+                                        "size_ub_basis".into(),
+                                        Json::Str(
+                                            r.data_size_ub_basis.clone(),
+                                        ),
+                                    ),
+                                    (
+                                        "size_exact".into(),
+                                        r.data_size_exact
+                                            .map(Json::int)
+                                            .unwrap_or(Json::Null),
+                                    ),
+                                    (
+                                        "vtable_entries".into(),
+                                        r.data_vtable_entries
+                                            .map(Json::int)
+                                            .unwrap_or(Json::Null),
+                                    ),
+                                ])
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect(),
+            ),
+        ),
         (
             "dup_normalization".into(),
             Json::Arr(ai.dup_normalization_choices.clone()),

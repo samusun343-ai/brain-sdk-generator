@@ -9,6 +9,7 @@ use crate::infer::{evidence_of, farr, fb, fi, fs, obj, set_evidence, sorted_keys
 use crate::layers_agree::{owncode_map, retdec_promotion_blocked_r7, MeasuredArgc};
 use crate::layers_twin::SectionInfo;
 use crate::model::{parse_prototype, Json};
+use crate::pe::parse_pe;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 // ---------------------------------------------------------------------------
@@ -130,6 +131,183 @@ pub fn apply_data_reclassification(
         ]));
     }
     (reclassified, missing)
+}
+
+/// Data-export size bounds.  The exact size of a data export
+/// is not recorded anywhere in the image, but an upper bound
+/// is: the distance to the next export target in the same
+/// section (or to the section end).  Non-export globals in
+/// between make the bound loose, so it is recorded as a bound
+/// (`data_size_ub`), never as the size.  For vtable-form
+/// mangled exports (`??_7` / `??_8`) the content itself gives
+/// the exact size: consecutive words pointing into an
+/// executable section, terminated by a non-code word before
+/// the bound.  Declaration stays an unsized byte array; the
+/// bound/exact values surface in the header note and the
+/// manifest, so `sizeof` never overstates.
+pub fn apply_data_size_bounds(
+    inference: &mut Json,
+    analyses: &[Json],
+    modules: &[(String, Vec<u8>)],
+) -> Vec<Json> {
+    // Export target RVAs per module (forwarders excluded:
+    // their RVA points at a name string, not an object).
+    let mut rvas_by_module: HashMap<String, Vec<i64>> = HashMap::new();
+    let mut rva_by_key: HashMap<(String, String), i64> = HashMap::new();
+    for a in analyses {
+        let module = fs(a, "module").unwrap_or("").to_lowercase();
+        for e in farr(a, "exports") {
+            if !matches!(e.get("forwarder"), None | Some(Json::Null)) {
+                continue;
+            }
+            if let (Some(key), Some(rva)) = (fs(e, "key"), fi(e, "rva")) {
+                rvas_by_module.entry(module.clone()).or_default().push(rva);
+                rva_by_key.insert((module.clone(), key.to_string()), rva);
+            }
+        }
+    }
+    for rvas in rvas_by_module.values_mut() {
+        rvas.sort_unstable();
+        rvas.dedup();
+    }
+    let mut pe_by_module: HashMap<String, (crate::pe::PEFile, &[u8])> =
+        HashMap::new();
+    for (name, bytes) in modules {
+        if let Ok(pe) = parse_pe(bytes) {
+            pe_by_module.insert(name.to_lowercase(), (pe, bytes.as_slice()));
+        }
+    }
+    let mut changes = Vec::new();
+    for module in sorted_keys(inference) {
+        let keys = sorted_keys(inference.get(&module).unwrap());
+        for key in keys {
+            let entry = inference
+                .get(&module)
+                .and_then(|m| m.get(&key))
+                .cloned()
+                .unwrap();
+            if fs(&entry, "export_kind") != Some("data") {
+                continue;
+            }
+            let Some(&rva) = rva_by_key.get(&(module.to_lowercase(), key.clone()))
+            else {
+                continue;
+            };
+            let Some((pe, bytes)) = pe_by_module.get(&module.to_lowercase())
+            else {
+                continue;
+            };
+            let Some(section) = pe.sections.iter().find(|sec| {
+                let start = sec.virtual_address as i64;
+                let end = start + sec.raw_size.max(sec.virtual_size) as i64;
+                start <= rva && rva < end
+            }) else {
+                continue;
+            };
+            let sec_start = section.virtual_address as i64;
+            let sec_end =
+                sec_start + section.raw_size.max(section.virtual_size) as i64;
+            let next = rvas_by_module
+                .get(&module.to_lowercase())
+                .and_then(|rvas| {
+                    rvas.iter()
+                        .copied()
+                        .find(|r| *r > rva && *r < sec_end)
+                });
+            let (ub, basis) = match next {
+                Some(n) => (n - rva, "next-export"),
+                None => (sec_end - rva, "section-end"),
+            };
+            if ub <= 0 {
+                continue;
+            }
+            // Vtable content scan for vftable/vbtable exports.
+            let mut exact: Option<i64> = None;
+            let mut vtable_entries: Option<i64> = None;
+            if key.starts_with("??_7") || key.starts_with("??_8") {
+                let file_off = section.raw_offset as i64 + (rva - sec_start);
+                let mut count: i64 = 0;
+                let mut terminated = false;
+                while count * 4 + 4 <= ub {
+                    let off = (file_off + count * 4) as usize;
+                    if off + 4 > bytes.len() {
+                        break;
+                    }
+                    let word = u32::from_le_bytes([
+                        bytes[off],
+                        bytes[off + 1],
+                        bytes[off + 2],
+                        bytes[off + 3],
+                    ]);
+                    // Code pointer: VA (thumb bit allowed)
+                    // into an executable section.
+                    let target = (word & !1).wrapping_sub(pe.image_base) as i64;
+                    let is_code = word != 0
+                        && pe.sections.iter().any(|sec| {
+                            sec.characteristics & 0x2000_0000 != 0
+                                && target >= sec.virtual_address as i64
+                                && target
+                                    < sec.virtual_address as i64
+                                        + sec.raw_size.max(sec.virtual_size)
+                                            as i64
+                        });
+                    if !is_code {
+                        terminated = true;
+                        break;
+                    }
+                    count += 1;
+                }
+                if terminated && count >= 1 {
+                    exact = Some(count * 4);
+                    vtable_entries = Some(count);
+                }
+            }
+            let mut new_record = entry.clone();
+            new_record.set("data_rva", Json::int(rva));
+            new_record.set("data_size_ub", Json::int(ub));
+            new_record.set("data_size_ub_basis", Json::str(basis));
+            if let Some(exact) = exact {
+                new_record.set("data_size_exact", Json::int(exact));
+            }
+            if let Some(n) = vtable_entries {
+                new_record.set("data_vtable_entries", Json::int(n));
+            }
+            let mut evidence = evidence_of(&entry);
+            let tag = format!("data:size-ub-{ub}");
+            if !evidence.contains(&tag) {
+                evidence.push(tag);
+            }
+            if let Some(exact) = exact {
+                let tag = format!("data:size-exact-{exact}");
+                if !evidence.contains(&tag) {
+                    evidence.push(tag);
+                }
+            }
+            set_evidence(&mut new_record, evidence);
+            if let Some(e) =
+                inference.get_mut(&module).and_then(|m| m.get_mut(&key))
+            {
+                *e = new_record;
+            }
+            changes.push(obj(vec![
+                ("module", Json::str(&module)),
+                ("export", Json::str(&key)),
+                ("rva", Json::int(rva)),
+                ("section", Json::str(&section.name)),
+                ("data_size_ub", Json::int(ub)),
+                ("data_size_ub_basis", Json::str(basis)),
+                (
+                    "data_size_exact",
+                    exact.map(Json::int).unwrap_or(Json::Null),
+                ),
+                (
+                    "data_vtable_entries",
+                    vtable_entries.map(Json::int).unwrap_or(Json::Null),
+                ),
+            ]));
+        }
+    }
+    changes
 }
 
 // ---------------------------------------------------------------------------

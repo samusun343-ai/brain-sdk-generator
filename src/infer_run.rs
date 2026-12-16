@@ -31,7 +31,8 @@ use crate::layers_internal::{
     apply_jumpthrough_forwarding, apply_setup_tailcall_rewrite,
 };
 use crate::layers_misc::{
-    apply_alias_adjudication, apply_data_reclassification, apply_proto_corrections,
+    apply_alias_adjudication, apply_data_reclassification,
+    apply_data_size_bounds, apply_proto_corrections,
     apply_tier_floor_corrections, apply_transfer_read_corrections, build_alias_groups,
     build_evidence_bundles, build_transfer_read_evidence, classify_data_exports, FlatRow,
 };
@@ -1972,6 +1973,20 @@ pub fn run_inference(
         "round24-mangled-data-changes.json",
         &mangled_data_changes,
     );
+    // Data-export size upper bounds (next-export distance)
+    // and vtable exact sizes, now that both data classes
+    // (section and mangled) are marked.
+    let data_size_changes =
+        apply_data_size_bounds(&mut results, &analyses, &modules);
+    progress(&format!(
+        "data-size-bounds: {} data exports bounded",
+        data_size_changes.len()
+    ));
+    write_changes(
+        out_dir,
+        "data-size-bounds-changes.json",
+        &data_size_changes,
+    );
 
     // ROM module Mods shared by trap/dynreg/dispatch/round30/stub/fw.
     let rom_mods: Vec<Mod> = modules
@@ -2824,6 +2839,13 @@ pub fn run_inference(
         ("measured_twin_late", measured_twin_late_summary),
         ("twin_ceiling", twin_ceiling_summary),
         ("mangled_data", mangled_data_summary),
+        (
+            "data_size_bounds",
+            obj(vec![
+                ("applied", Json::Bool(true)),
+                ("changes", Json::int(data_size_changes.len() as i64)),
+            ]),
+        ),
         ("trap_dispatch", trap_dispatch_summary),
         ("dynamic_registration", dynamic_registration_summary),
         ("stub_impl", stub_impl_summary),
