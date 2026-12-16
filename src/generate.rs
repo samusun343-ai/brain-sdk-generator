@@ -1186,6 +1186,7 @@ const TRUSTED_UNKNOWN_SOURCES: &[&str] = &[
 ];
 const TRUSTED_UNKNOWN_MARKER: &str = "trusted-unknown-prototype";
 const SPLIT_ADJUDICATED_MARKER: &str = "split-adjudicated-prototype";
+const KEPT_UNKNOWN_MARKER: &str = "kept-unknown-prototype";
 
 fn trusted_qemu_pass(tag: &str) -> bool {
     // ^v5:source:round\d+:test\d+(:pass)?$
@@ -1570,6 +1571,31 @@ pub fn resolve_export(
                     .filter(|v| v.truthy())
                     .map(py_str)
                     .unwrap_or_default();
+                return r;
+            }
+            // Keep the inference prototype when one exists: the
+            // layers derived an argc/type form even though the
+            // source stayed unknown.  Discarding it to a
+            // void*(void) placeholder makes a correct call
+            // uncompilable; keeping it under the UNKNOWN mark
+            // at low confidence states the weakness honestly.
+            let proto = entry_str(inf_entry, "prototype", "");
+            if !proto.trim().is_empty() && !is_void_star_placeholder(&proto) {
+                let mut r = ResolvedExport::new(exp.clone());
+                r.prototype = sanitize_proto_name(
+                    &norm_proto(&proto),
+                    &c_name,
+                    force,
+                );
+                r.sig_source = "unknown".into();
+                r.sig_confidence = "low".into();
+                r.sig_evidence = ev;
+                r.sig_evidence.push(KEPT_UNKNOWN_MARKER.into());
+                r.c_name = c_name.clone();
+                r.c_name_is_placeholder = placeholder;
+                r.ghidra_prototype = ghidra;
+                r.retired_conflict_prototype = retired.0;
+                r.retired_conflict_source = retired.1;
                 return r;
             }
             return unknown(Some(ev), ghidra, retired);
@@ -3469,6 +3495,15 @@ fn header_comment(rexp: &ResolvedExport) -> String {
     {
         lines.push(format!(
             "/* UNKNOWN SIGNATURE ({}, {}): {} @{} -- sig_source unknown; prototype kept from the inference file under the split-adjudication rule (see resolve_export): this copy's form was adjudicated genuinely different from its twin's, so it is NOT converged onto the twin -- not a placeholder */",
+            rexp.sig_confidence, ev, exp_name, exp.ordinal
+        ));
+    } else if rexp
+        .sig_evidence
+        .iter()
+        .any(|e| e == KEPT_UNKNOWN_MARKER)
+    {
+        lines.push(format!(
+            "/* UNKNOWN SIGNATURE ({}, {}): {} @{} -- sig_source unknown; inference prototype kept at low confidence, not a placeholder; treat argc/types as unconfirmed */",
             rexp.sig_confidence, ev, exp_name, exp.ordinal
         ));
     } else if rexp.export_kind == "data" {
