@@ -5403,6 +5403,84 @@ pub fn write_kit(
             ),
         ),
         (
+            "export_prototypes".into(),
+            Json::Arr({
+                // Per-export summary verify recomputes from
+                // def + header: def name, ordinal, DATA flag,
+                // declared name, return/parameter types and
+                // the declaration line hash.  Catches ordinal,
+                // argc and type swaps that count checks miss.
+                let mut rows: Vec<Json> = Vec::new();
+                for (mi, header) in
+                    kit_modules.iter().zip(module_headers.iter())
+                {
+                    let km = &ai.modules[*mi];
+                    let mut decl_lines: std::collections::HashMap<
+                        String,
+                        String,
+                    > = std::collections::HashMap::new();
+                    for line in header.lines() {
+                        let line = line.trim();
+                        if line.starts_with("extern ")
+                            && !line.starts_with("extern \"")
+                        {
+                            if let Some((name, _, _)) =
+                                crate::verify::decl_summary(line)
+                            {
+                                decl_lines
+                                    .insert(name, line.to_string());
+                            }
+                        }
+                    }
+                    for r in &km.exports {
+                        let exp = &r.export;
+                        let def_name = if let Some(name) = &exp.name {
+                            name.clone()
+                        } else if !r.c_name_is_placeholder {
+                            r.c_name.clone()
+                        } else {
+                            format!("Ordinal_{}", exp.ordinal)
+                        };
+                        let line = decl_lines
+                            .get(&r.c_name)
+                            .cloned()
+                            .unwrap_or_default();
+                        let (_, ret, types) =
+                            crate::verify::decl_summary(&line)
+                                .unwrap_or_default();
+                        rows.push(Json::Obj(vec![
+                            ("module".into(), Json::Str(km.name.clone())),
+                            ("def_name".into(), Json::Str(def_name)),
+                            (
+                                "decl_name".into(),
+                                Json::Str(r.c_name.clone()),
+                            ),
+                            (
+                                "ordinal".into(),
+                                Json::int(exp.ordinal as i64),
+                            ),
+                            (
+                                "data".into(),
+                                Json::Bool(r.export_kind == "data"),
+                            ),
+                            ("return_type".into(), Json::Str(ret)),
+                            (
+                                "param_types".into(),
+                                Json::Arr(
+                                    types.into_iter().map(Json::Str).collect(),
+                                ),
+                            ),
+                            (
+                                "decl_sha256".into(),
+                                Json::Str(sha256_hex(line.as_bytes())),
+                            ),
+                        ]));
+                    }
+                }
+                rows
+            }),
+        ),
+        (
             "dup_normalization".into(),
             Json::Arr(ai.dup_normalization_choices.clone()),
         ),

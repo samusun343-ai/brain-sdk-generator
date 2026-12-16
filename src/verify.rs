@@ -6,6 +6,7 @@
 //! subset of the new kit (modulo provenance exclusions).
 
 use crate::model::Json;
+use crate::sha256::sha256_hex;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -130,6 +131,68 @@ fn header_declarations(text: &str) -> Vec<String> {
         }
     }
     names
+}
+
+/// Structured summary of one `extern ...;` declaration line:
+/// (declared name, return type, parameter types).  Parameter
+/// types are the type part of each parameter (name stripped);
+/// `...` stays, a `(void)` list is empty, data arrays give
+/// return type "unsigned char" and no parameters.  Shared by
+/// the generator (manifest export_prototypes) and verify
+/// (recomputed from the header text), so a swapped ordinal,
+/// argc or type in either def or header disagrees with the
+/// recorded summary.
+pub fn decl_summary(line: &str) -> Option<(String, String, Vec<String>)> {
+    let line = line.trim();
+    let rest = line.strip_prefix("extern ")?.trim_start();
+    if rest.starts_with('"') {
+        return None;
+    }
+    if let Some(name) = find_ident_before(rest, '[') {
+        // Data array: extern unsigned char NAME[];
+        let ret = rest[..rest.find(&name)?].trim().to_string();
+        return Some((name, ret, Vec::new()));
+    }
+    let name = find_ident_before(rest, '(')?;
+    let ret = rest[..rest.find(&name)?].trim().to_string();
+    let open = rest.find('(')?;
+    let close = rest.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let inner = rest[open + 1..close].trim();
+    let mut types = Vec::new();
+    if !inner.is_empty() && inner != "void" {
+        for param in split_top_level_commas(inner) {
+            let param = param.trim();
+            if param == "..." {
+                types.push("...".to_string());
+                continue;
+            }
+            let toks: Vec<&str> = param.split_whitespace().collect();
+            let ty = if toks.len() >= 2 {
+                toks[..toks.len() - 1].join(" ")
+            } else {
+                param.to_string()
+            };
+            types.push(ty);
+        }
+    }
+    Some((name, ret, types))
+}
+
+/// Declaration lines of a header keyed by declared name.
+fn header_decl_lines(text: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with("extern ") && !line.starts_with("extern \"") {
+            if let Some((name, _, _)) = decl_summary(line) {
+                out.insert(name, line.to_string());
+            }
+        }
+    }
+    out
 }
 
 fn naming_pairs(text: &str) -> Vec<(String, String)> {
@@ -606,6 +669,145 @@ pub fn verify_kit(
         failures.push(format!(
             "header prototype total {total_hdr} != def total {total_def}"
         ));
+    }
+    // Export-prototype summary cross-check: the manifest
+    // records every export's def name, ordinal, DATA flag,
+    // declared name, return/parameter types and a hash of the
+    // declaration line.  Recomputing from def + header catches
+    // ordinal swaps, argc/type swaps and declaration edits
+    // that count and name-set checks cannot.  Older kits
+    // without the summary skip this check.
+    if let Some(summary) = manifest
+        .get("export_prototypes")
+        .and_then(|v| v.as_arr())
+    {
+        if summary.len() as i64 != json_i64(counts.get("exports_total")) {
+            failures.push(format!(
+                "manifest export_prototypes has {} rows, exports_total is {}",
+                summary.len(),
+                json_i64(counts.get("exports_total"))
+            ));
+        }
+        // Per-module def and header maps, built once.
+        let mut def_maps: HashMap<String, HashMap<String, (u32, bool)>> =
+            HashMap::new();
+        let mut hdr_maps: HashMap<String, HashMap<String, String>> =
+            HashMap::new();
+        for module in &modules {
+            let name = json_str(module.get("name"));
+            let def_name = json_str(module.get("def"));
+            let header_name = json_str(module.get("header"));
+            let (_, defs) =
+                parse_def(&read_text_lossy(&kit.join("def").join(&def_name)));
+            def_maps.insert(
+                name.clone(),
+                defs.into_iter()
+                    .map(|(n, o, _, d)| (n, (o, d)))
+                    .collect(),
+            );
+            hdr_maps.insert(
+                name,
+                header_decl_lines(&read_text_lossy(
+                    &kit.join("include").join(&header_name),
+                )),
+            );
+        }
+        let mut mismatches: Vec<String> = Vec::new();
+        for row in summary {
+            let module = json_str(row.get("module"));
+            let def_name = json_str(row.get("def_name"));
+            let decl_name = json_str(row.get("decl_name"));
+            let ordinal = json_i64(row.get("ordinal"));
+            let data = row.get("data").map(|v| v.truthy()).unwrap_or(false);
+            match def_maps
+                .get(&module)
+                .and_then(|m| m.get(&def_name))
+            {
+                Some((o, d)) if *o as i64 == ordinal && *d == data => {}
+                Some((o, d)) => mismatches.push(format!(
+                    "{module}:{def_name} def ordinal/DATA {o}/{d} != summary {ordinal}/{data}"
+                )),
+                None => mismatches.push(format!(
+                    "{module}:{def_name} in summary but not in def"
+                )),
+            }
+            match hdr_maps
+                .get(&module)
+                .and_then(|m| m.get(&decl_name))
+            {
+                Some(line) => {
+                    if sha256_hex(line.trim().as_bytes())
+                        != json_str(row.get("decl_sha256"))
+                    {
+                        mismatches.push(format!(
+                            "{module}:{decl_name} declaration differs from summary: {line}"
+                        ));
+                    } else if let Some((_, ret, types)) = decl_summary(line) {
+                        let want_types: Vec<String> = row
+                            .get("param_types")
+                            .and_then(|v| v.as_arr())
+                            .map(|a| {
+                                a.iter()
+                                    .map(|t| {
+                                        t.as_str().unwrap_or("").to_string()
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if ret != json_str(row.get("return_type"))
+                            || types != want_types
+                        {
+                            mismatches.push(format!(
+                                "{module}:{decl_name} return/param types differ from summary"
+                            ));
+                        }
+                    }
+                }
+                None => mismatches.push(format!(
+                    "{module}:{decl_name} in summary but not declared in header"
+                )),
+            }
+            if mismatches.len() >= 5 {
+                break;
+            }
+        }
+        if !mismatches.is_empty() {
+            failures.push(format!(
+                "export prototype summary mismatch: {mismatches:?}"
+            ));
+        }
+    }
+    // Data-export size records: manifest data_exports must
+    // agree with the DATA count and carry a size bound (or an
+    // exact vtable size) per row.
+    if let Some(rows) = manifest.get("data_exports").and_then(|v| v.as_arr()) {
+        if rows.len() as i64 != json_i64(counts.get("data_exports")) {
+            failures.push(format!(
+                "manifest data_exports has {} rows, counts.data_exports is {}",
+                rows.len(),
+                json_i64(counts.get("data_exports"))
+            ));
+        }
+        for row in rows {
+            let ub = json_i64(row.get("size_ub"));
+            let exact = json_i64(row.get("size_exact"));
+            if ub <= 0 && exact <= 0 {
+                failures.push(format!(
+                    "data export {}:{} has no size bound or exact size",
+                    json_str(row.get("module")),
+                    json_str(row.get("name"))
+                ));
+                break;
+            }
+            if exact > 0 && ub > 0 && exact > ub {
+                failures.push(format!(
+                    "data export {}:{} exact size {exact} exceeds upper bound {ub}",
+                    json_str(row.get("module")),
+                    json_str(row.get("name"))
+                ));
+                break;
+            }
+        }
     }
     // Type-vocabulary check: every type token used in a module
     // header declaration must be defined by wince_types.h (or
@@ -1158,40 +1360,53 @@ pub fn verify_kit(
     if headers.is_empty() {
         failures.push("no headers to compile".into());
     }
+    // Compile every header as both C and C++: the kit is
+    // included from both, and a declaration that only parses
+    // as C (or loses its extern "C" guard) breaks C++ users.
     let mut compile_failures: Vec<String> = Vec::new();
     for hdr in &headers {
-        let output = std::process::Command::new(&clang)
-            .args(CLANG_FLAGS)
-            .arg("-I")
-            .arg(&inc_dir)
-            .arg(hdr)
-            .output();
-        let (ok, stderr) = match output {
-            Ok(out) => (
-                out.status.success(),
-                String::from_utf8_lossy(&out.stderr).into_owned(),
-            ),
-            Err(e) => (false, e.to_string()),
-        };
-        if !ok {
-            let hdr_name = hdr
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            compile_failures.push(hdr_name.clone());
-            let first_lines: Vec<&str> =
-                stderr.trim().lines().take(3).collect();
-            failures.push(format!(
-                "header does not compile: {hdr_name}: {first_lines:?}"
-            ));
+        for lang in ["c", "c++"] {
+            let output = std::process::Command::new(&clang)
+                .args(CLANG_FLAGS)
+                .arg("-x")
+                .arg(lang)
+                .arg("-I")
+                .arg(&inc_dir)
+                .arg(hdr)
+                .output();
+            let (ok, stderr) = match output {
+                Ok(out) => (
+                    out.status.success(),
+                    String::from_utf8_lossy(&out.stderr).into_owned(),
+                ),
+                Err(e) => (false, e.to_string()),
+            };
+            if !ok {
+                let hdr_name = hdr
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                compile_failures.push(format!("{hdr_name} ({lang})"));
+                let first_lines: Vec<&str> =
+                    stderr.trim().lines().take(3).collect();
+                failures.push(format!(
+                    "header does not compile as {lang}: {hdr_name}: {first_lines:?}"
+                ));
+            }
         }
     }
     if !compile_failures.is_empty() {
         failures.push(format!(
-            "{} headers failed to compile",
+            "{} header compilations failed",
             compile_failures.len()
         ));
     }
+    // Import-library / link stage: every def must build an
+    // import library with llvm-dlltool, and a smoke object
+    // referencing sample exports must link against them.
+    // Skipped when the LLVM tools are not available (the def
+    // and summary checks above still apply).
+    verify_link_stage(kit, &modules, &clang, &mut failures);
     if let Some(old_kit) = old_kit {
         let old_def_dir = Path::new(old_kit).join("def");
         if !old_def_dir.exists() {
@@ -1311,4 +1526,233 @@ pub fn verify_kit(
         }
     }
     (failures.is_empty(), failures)
+}
+
+fn find_tool(candidates: &[&str], clang: &str) -> Option<PathBuf> {
+    for cand in candidates {
+        if let Some(p) = which(cand) {
+            return Some(p);
+        }
+    }
+    // Sibling of the resolved clang binary (llvm-dlltool sits
+    // next to clang-18 in LLVM installs).
+    if let Some(clang_path) = which(clang) {
+        // Resolve symlinks: /usr/local/bin/clang may point
+        // into the LLVM install dir that holds llvm-dlltool.
+        let clang_path = std::fs::canonicalize(&clang_path)
+            .unwrap_or(clang_path);
+        if let Some(dir) = clang_path.parent() {
+            for cand in candidates {
+                let p = dir.join(cand);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn verify_link_stage(
+    kit: &Path,
+    modules: &[Json],
+    clang: &str,
+    failures: &mut Vec<String>,
+) {
+    let Some(dlltool) = find_tool(&["llvm-dlltool-18", "llvm-dlltool"], clang)
+    else {
+        return;
+    };
+    // Scratch dir: system temp, falling back to inside the
+    // kit (removed afterwards) when temp is unavailable.
+    let pid = std::process::id();
+    // Probe with a real write: a full tmpfs still allows
+    // creating the directory, and dlltool would then fail
+    // with IO errors that look like def breakage.
+    let usable = |dir: &Path| -> bool {
+        if std::fs::create_dir_all(dir).is_err() {
+            return false;
+        }
+        let probe = dir.join(".probe");
+        let ok = std::fs::write(&probe, vec![0u8; 1 << 20]).is_ok();
+        let _ = std::fs::remove_file(&probe);
+        ok
+    };
+    let mut scratch = std::env::temp_dir().join(format!("wince-verify-{pid}"));
+    if !usable(&scratch) {
+        let _ = std::fs::remove_dir_all(&scratch);
+        scratch = kit.join(format!(".verify-tmp-{pid}"));
+        if !usable(&scratch) {
+            let _ = std::fs::remove_dir_all(&scratch);
+            return;
+        }
+    }
+    let result = verify_link_stage_inner(kit, modules, clang, &dlltool, &scratch);
+    let _ = std::fs::remove_dir_all(&scratch);
+    failures.extend(result);
+}
+
+fn verify_link_stage_inner(
+    kit: &Path,
+    modules: &[Json],
+    clang: &str,
+    dlltool: &Path,
+    scratch: &Path,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    let mut libs: Vec<PathBuf> = Vec::new();
+    for module in modules {
+        let name = json_str(module.get("name"));
+        let def_name = json_str(module.get("def"));
+        if json_i64(module.get("exports")) == 0 {
+            continue;
+        }
+        let stem = def_name.trim_end_matches(".def");
+        let lib = scratch.join(format!("lib{stem}.lib"));
+        let output = std::process::Command::new(dlltool)
+            .arg("-m")
+            .arg("arm")
+            .arg("--output-lib")
+            .arg(&lib)
+            .arg("--input-def")
+            .arg(kit.join("def").join(&def_name))
+            .output();
+        match output {
+            Ok(out) if out.status.success() && lib.exists() => libs.push(lib),
+            Ok(out) => failures.push(format!(
+                "{name}: llvm-dlltool failed on {def_name}: {}",
+                String::from_utf8_lossy(&out.stderr)
+                    .trim()
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+            )),
+            Err(e) => failures.push(format!(
+                "{name}: llvm-dlltool could not run: {e}"
+            )),
+        }
+        if failures.len() >= 5 {
+            return failures;
+        }
+    }
+    // Link smoke: reference one named function export from
+    // each of the first few modules with unique names, so a
+    // def/header name break shows up as an unresolved symbol.
+    let Some(lld) = find_tool(&["lld-link", "ld.lld", "lld"], clang) else {
+        return failures;
+    };
+    let mut symbols: Vec<String> = Vec::new();
+    for module in modules {
+        if symbols.len() >= 8 {
+            break;
+        }
+        let def_name = json_str(module.get("def"));
+        let (_, defs) =
+            parse_def(&read_text_lossy(&kit.join("def").join(&def_name)));
+        if let Some((sym, _, _, _)) = defs.iter().find(|(n, _, nn, d)| {
+            // lld refuses to import DllMain (it is the DLL
+            // entry point, not an importable symbol).
+            !nn && !d && n != "DllMain"
+                && n.chars()
+                    .next()
+                    .map(|c| c.is_ascii_alphabetic() || c == '_')
+                    .unwrap_or(false)
+                && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !symbols.contains(n)
+        }) {
+            symbols.push(sym.clone());
+        }
+    }
+    if symbols.is_empty() {
+        return failures;
+    }
+    let mut src = String::new();
+    for sym in &symbols {
+        src.push_str(&format!("extern char {sym};\n"));
+    }
+    src.push_str("void *verify_refs[] = {");
+    for sym in &symbols {
+        src.push_str(&format!("(void *)&{sym},"));
+    }
+    src.push_str("};\nvoid *verify_entry(void) { return verify_refs[0]; }\n");
+    let src_path = scratch.join("verify_refs.c");
+    let obj_path = scratch.join("verify_refs.obj");
+    if std::fs::write(&src_path, &src).is_err() {
+        return failures;
+    }
+    let compile = std::process::Command::new(clang)
+        .args([
+            "--target=thumbv7-windows-msvc",
+            "-ffreestanding",
+            "-fshort-wchar",
+            "-c",
+        ])
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&obj_path)
+        .output();
+    match compile {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            failures.push(format!(
+                "link smoke object does not compile: {}",
+                String::from_utf8_lossy(&out.stderr)
+                    .trim()
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+            ));
+            return failures;
+        }
+        Err(e) => {
+            failures.push(format!("link smoke compile could not run: {e}"));
+            return failures;
+        }
+    }
+    // lld decides its flavor from argv[0]; invoke through an
+    // lld-link symlink when the binary is named ld.lld/lld.
+    let linker = if lld
+        .file_name()
+        .map(|n| n == "lld-link")
+        .unwrap_or(false)
+    {
+        lld.clone()
+    } else {
+        let link = scratch.join("lld-link");
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(&lld, &link);
+        }
+        if link.exists() {
+            link
+        } else {
+            lld.clone()
+        }
+    };
+    let exe_path = scratch.join("verify_refs.exe");
+    let mut cmd = std::process::Command::new(&linker);
+    cmd.arg("/machine:arm")
+        .arg("/subsystem:console")
+        .arg("/entry:verify_entry")
+        .arg(format!("/out:{}", exe_path.display()))
+        .arg(&obj_path);
+    for lib in &libs {
+        cmd.arg(lib);
+    }
+    match cmd.output() {
+        Ok(out) if out.status.success() && exe_path.exists() => {}
+        Ok(out) => failures.push(format!(
+            "link smoke failed ({} symbols against {} import libs): {}",
+            symbols.len(),
+            libs.len(),
+            String::from_utf8_lossy(&out.stderr)
+                .lines()
+                .filter(|l| l.contains("error"))
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(" | ")
+        )),
+        Err(e) => failures.push(format!("link smoke could not run: {e}")),
+    }
+    failures
 }
