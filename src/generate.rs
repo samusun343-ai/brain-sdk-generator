@@ -2073,8 +2073,58 @@ fn ret_determined(prototype: &str) -> i64 {
     }
 }
 
-/// `(sig, real_impl, no_ghidra_disagree, conf, dev, determined, proto)`
-type DupRank = (i64, i64, i64, i64, i64, i64, String);
+/// `(sig, real_impl, no_ghidra_disagree, conf, dev, determined,
+/// specificity, evidence_volume, proto)`.  Specificity and
+/// evidence volume sit before the prototype string so
+/// canonical choice between otherwise equal copies follows
+/// the more specific form backed by more image evidence
+/// (agreeing callsites, owncode argc evidence), not
+/// lexicographic order.  Tag count is deliberately not
+/// evidence volume: stub/wrapper copies accumulate layer
+/// tags without stronger support (precision3 R9 trial).
+type DupRank = (i64, i64, i64, i64, i64, i64, i64, i64, String);
+
+fn dup_specificity(r: &ResolvedExport) -> i64 {
+    fn spec(t: &str) -> i64 {
+        match t {
+            "HANDLE" | "FARPROC" | "LPWSTR" | "LPSTR" | "LPCTSTR"
+            | "LPCSTR" | "LPCWSTR" => 3,
+            "LPVOID" | "LPCVOID" => 2,
+            "LONG" | "BOOL" => 1,
+            t if t.starts_with("WINCE_KIT_OPAQUE_MIN") => 2,
+            _ => 0,
+        }
+    }
+    let Some((ret, params, _)) = parse_named_prototype(&r.prototype) else {
+        return 0;
+    };
+    spec(&ret) + params.iter().map(|(t, _)| spec(t)).sum::<i64>()
+}
+
+fn dup_evidence_volume(r: &ResolvedExport) -> i64 {
+    let mut agree = 0i64;
+    let mut owncode_argc = 0i64;
+    for t in &r.sig_evidence {
+        if let Some(rest) = t.strip_prefix("callsites:") {
+            if let Some(n) = rest.strip_suffix("-agree") {
+                if let Ok(n) = n.parse::<i64>() {
+                    agree = agree.max(n);
+                }
+            }
+        }
+        if t.starts_with("owncode:prologue-")
+            || t.starts_with("owncode:stack-")
+            // A forwarding body is argc evidence too: the
+            // passthrough set records how many parameters it
+            // passes on unchanged.
+            || t.contains("wrapper-forward")
+            || t.contains("passthrough")
+        {
+            owncode_argc = 1;
+        }
+    }
+    agree.min(20) * 4 + owncode_argc * 8
+}
 
 fn dup_rank(r: &ResolvedExport, device_evidence: bool) -> DupRank {
     let sig = match r.sig_source.as_str() {
@@ -2113,6 +2163,8 @@ fn dup_rank(r: &ResolvedExport, device_evidence: bool) -> DupRank {
         conf,
         dev,
         determined,
+        dup_specificity(r),
+        dup_evidence_volume(r),
         r.prototype.clone(),
     )
 }
@@ -2131,17 +2183,19 @@ fn dup_reason(
         "higher confidence",
         "stronger device evidence",
         "determined return beats placeholder",
+        "more specific types",
+        "stronger evidence volume",
         "prototype tie-break",
     ];
-    let w = [wr.0, wr.1, wr.2, wr.3, wr.4, wr.5];
-    let l = [lr.0, lr.1, lr.2, lr.3, lr.4, lr.5];
-    for i in 0..6 {
+    let w = [wr.0, wr.1, wr.2, wr.3, wr.4, wr.5, wr.6, wr.7];
+    let l = [lr.0, lr.1, lr.2, lr.3, lr.4, lr.5, lr.6, lr.7];
+    for i in 0..8 {
         if w[i] != l[i] {
             return labels[i];
         }
     }
-    if wr.6 != lr.6 {
-        return labels[6];
+    if wr.8 != lr.8 {
+        return labels[8];
     }
     "identical rank (first seen)"
 }

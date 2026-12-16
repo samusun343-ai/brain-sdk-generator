@@ -3523,6 +3523,18 @@ pub fn infer_one(
             }
         }
     }
+    // Stack-argument witness census for wide signatures:
+    // how many stack slots the body reads and how many
+    // agreeing callsites back the declared argc.  Recorded
+    // so argc>=5 declarations without callsite agreement
+    // carry their (single-witness) basis explicitly.
+    if let Some(a) = argc.filter(|a| *a >= 5) {
+        let stack_read = fi(own, "argc_stack").unwrap_or(0);
+        evidence.push(format!(
+            "argc-witness:declared-{a}-stack-read-{stack_read}-agree-{}",
+            agreeing.len()
+        ));
+    }
     if strong_adopted {
         evidence.push("callsites:addr-literal".to_string());
     }
