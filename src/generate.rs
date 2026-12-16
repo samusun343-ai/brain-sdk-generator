@@ -2201,7 +2201,11 @@ fn dup_reason(
 }
 
 pub fn guard(stem: &str) -> String {
-    let mut out = String::from("WINCE_");
+    // Module guards live in their own namespace so a module
+    // whose stem matches an umbrella header (kernel, driver,
+    // wince, windows) cannot suppress the umbrella, or the
+    // reverse, depending on include order.
+    let mut out = String::from("WINCE_MODULE_");
     for c in stem.chars() {
         if c.is_ascii_alphanumeric() {
             out.push(c.to_ascii_uppercase());
@@ -5913,7 +5917,7 @@ pub fn write_kit(
         &(mod_lines.join("\n") + "\n"),
     )?;
     let build_script = format!(
-        "#!/bin/sh\n# build-import-libs.sh -- build WinCE import libraries from def/*.def\n# {TOOL_VERSION}. Run from the DevKit output directory.\n# Usage: sh build-import-libs.sh [lib-output-dir]\nset -u\nOUTDIR=\"${{1:-lib}}\"\nDLLTOOL=\"\"\nfor t in llvm-dlltool-18 llvm-dlltool; do\n  if command -v \"$t\" >/dev/null 2>&1; then DLLTOOL=\"$t\"; break; fi\ndone\nif [ -z \"$DLLTOOL\" ]; then\n  echo \"llvm-dlltool not found. Install LLVM (llvm-dlltool) and retry.\"\n  echo \"Manual form per module:\"\n  echo \"  llvm-dlltool -m arm --output-lib lib<mod>.lib --input-def def/<mod>.def\"\n  exit 1\nfi\nmkdir -p \"$OUTDIR\"\nfor def in def/*.def; do\n  [ -e \"$def\" ] || continue\n  base=$(basename \"$def\" .def)\n  if [ \"$base\" = \"ALL\" ]; then continue; fi\n  echo \"$DLLTOOL -m arm --output-lib $OUTDIR/lib$base.lib --input-def $def\"\n  \"$DLLTOOL\" -m arm --output-lib \"$OUTDIR/lib$base.lib\" --input-def \"$def\" || echo \"FAILED: $def\"\ndone\necho \"Done. Import libraries are in $OUTDIR.\"\n"
+        "#!/bin/sh\n# build-import-libs.sh -- build WinCE import libraries from def/*.def\n# {TOOL_VERSION}. Run from the DevKit output directory.\n# Usage: sh build-import-libs.sh [lib-output-dir]\nset -u\nOUTDIR=\"${{1:-lib}}\"\nDLLTOOL=\"\"\nfor t in llvm-dlltool-18 llvm-dlltool; do\n  if command -v \"$t\" >/dev/null 2>&1; then DLLTOOL=\"$t\"; break; fi\ndone\nif [ -z \"$DLLTOOL\" ]; then\n  echo \"llvm-dlltool not found. Install LLVM (llvm-dlltool) and retry.\"\n  echo \"Manual form per module:\"\n  echo \"  llvm-dlltool -m arm --output-lib lib<mod>.lib --input-def def/<mod>.def\"\n  exit 1\nfi\nmkdir -p \"$OUTDIR\"\nFAILED=0\nfor def in def/*.def; do\n  [ -e \"$def\" ] || continue\n  base=$(basename \"$def\" .def)\n  if [ \"$base\" = \"ALL\" ]; then continue; fi\n  echo \"$DLLTOOL -m arm --output-lib $OUTDIR/lib$base.lib --input-def $def\"\n  \"$DLLTOOL\" -m arm --output-lib \"$OUTDIR/lib$base.lib\" --input-def \"$def\" || {{ echo \"FAILED: $def\"; FAILED=$((FAILED+1)); }}\ndone\nif [ \"$FAILED\" -ne 0 ]; then echo \"$FAILED import librar(ies) failed.\"; exit 1; fi\necho \"Done. Import libraries are in $OUTDIR.\"\n"
     );
     let script_path = out.join("build-import-libs.sh");
     write_text(&script_path, &build_script)?;
@@ -5995,7 +5999,7 @@ pub fn write_kit(
         ),
         (
             "headers-compile".into(),
-            "PASS (checked by verify.py; see below)".into(),
+            "PASS (checked by the verify stage; see below)".into(),
         ),
         (
             "sig".into(),

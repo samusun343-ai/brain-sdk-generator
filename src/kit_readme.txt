@@ -135,7 +135,9 @@ Signatures
 Each prototype carries a comment marking its provenance:
 INFERRED (code evidence, with its
 confidence and the evidence that supports it) or UNKNOWN
-(no evidence; declared as void* Ordinal_N(void)). There is
+(declared with the best device-derived form available, or
+as void* Ordinal_N(void) when no form could be derived;
+the comment says which). There is
 no dictionary in this tool: every signature comes from the
 device image itself (own code, call sites, IR lifting,
 call-graph propagation), never from documentation.

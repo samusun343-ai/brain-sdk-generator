@@ -1360,6 +1360,99 @@ pub fn verify_kit(
     if headers.is_empty() {
         failures.push("no headers to compile".into());
     }
+    // Header guards must be unique: a module header whose
+    // guard equals an umbrella header's guard silently
+    // suppresses whichever is included second, and a plain
+    // compile of each header alone cannot see that.
+    {
+        let mut guards: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for hdr in &headers {
+            let Ok(text) = std::fs::read_to_string(hdr) else {
+                continue;
+            };
+            let name = hdr
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            for line in text.lines().take(40) {
+                if let Some(g) = line.trim().strip_prefix("#ifndef ") {
+                    let g = g.trim().to_string();
+                    if let Some(prev) = guards.insert(g.clone(), name.clone()) {
+                        failures.push(format!(
+                            "header guard {g} shared by {prev} and {name}"
+                        ));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    // Include-order and macro-mode combinations: each TU
+    // must compile and the umbrella guards must actually be
+    // defined afterwards (a suppressed umbrella compiles
+    // cleanly, so visibility is checked explicitly).
+    {
+        let combos: &[(&str, &str)] = &[
+            (
+                "umbrellas-forward",
+                "#include \"windows.h\"\n#include \"wince_kernel.h\"\n#include \"wince_driver.h\"\n#ifndef WINCE_WINDOWS_H\n#error windows umbrella suppressed\n#endif\n#ifndef WINCE_KERNEL_H\n#error kernel umbrella suppressed\n#endif\n#ifndef WINCE_DRIVER_H\n#error driver umbrella suppressed\n#endif\n",
+            ),
+            (
+                "umbrellas-reverse",
+                "#include \"wince_driver.h\"\n#include \"wince_kernel.h\"\n#include \"windows.h\"\n#ifndef WINCE_WINDOWS_H\n#error windows umbrella suppressed\n#endif\n#ifndef WINCE_KERNEL_H\n#error kernel umbrella suppressed\n#endif\n#ifndef WINCE_DRIVER_H\n#error driver umbrella suppressed\n#endif\n",
+            ),
+            (
+                "strict-opaque",
+                "#define WINCE_KIT_STRICT_OPAQUE 1\n#include \"windows.h\"\n",
+            ),
+            (
+                "kernel-decls",
+                "#define WINCE_KIT_KERNEL_DECLS 1\n#include \"wince_kernel.h\"\n",
+            ),
+            (
+                "posix-decls",
+                "#define WINCE_KIT_POSIX_DECLS 1\n#include \"windows.h\"\n",
+            ),
+            (
+                "lean-and-mean",
+                "#define WIN32_LEAN_AND_MEAN 1\n#include \"windows.h\"\n",
+            ),
+        ];
+        let scratch = std::env::temp_dir()
+            .join(format!("wince-verify-combos-{}", std::process::id()));
+        if std::fs::create_dir_all(&scratch).is_ok() {
+            for (name, body) in combos {
+                let tu = scratch.join(format!("{name}.c"));
+                if std::fs::write(&tu, body).is_err() {
+                    continue;
+                }
+                let output = std::process::Command::new(&clang)
+                    .args(CLANG_FLAGS)
+                    .arg("-x")
+                    .arg("c")
+                    .arg("-I")
+                    .arg(&inc_dir)
+                    .arg(&tu)
+                    .output();
+                let ok = matches!(&output, Ok(out) if out.status.success());
+                if !ok {
+                    let detail = match &output {
+                        Ok(out) => String::from_utf8_lossy(&out.stderr)
+                            .lines()
+                            .take(3)
+                            .collect::<Vec<_>>()
+                            .join(" | "),
+                        Err(e) => e.to_string(),
+                    };
+                    failures.push(format!(
+                        "include combination {name} does not compile: {detail}"
+                    ));
+                }
+            }
+            let _ = std::fs::remove_dir_all(&scratch);
+        }
+    }
     // Compile every header as both C and C++: the kit is
     // included from both, and a declaration that only parses
     // as C (or loses its extern "C" guard) breaks C++ users.
