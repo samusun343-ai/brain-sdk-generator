@@ -3234,13 +3234,15 @@ pub fn infer_one(
                         consts["const:0"], consts["const:1"]
                     ));
                     // Two witnesses: callers only ever pass the
-                    // literals 0/1, and the body tests the
+                    // literals 0/1 (both values seen; the count
+                    // floor is 2 because the body witness is the
+                    // discriminating one), and the body tests the
                     // parameter against zero without using it as
                     // a scalar (flags/counts are masked or
                     // compared to other constants).  Either alone
                     // is ambiguous; together they are the
                     // boolean-parameter pattern.
-                    if consts["const:0"] + consts["const:1"] >= 4
+                    if consts["const:0"] + consts["const:1"] >= 2
                         && ints(farr(own, "arg_test0")).contains(&pos)
                         && !body_scalar.contains(&pos)
                     {

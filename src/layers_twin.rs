@@ -1943,6 +1943,53 @@ pub fn apply_twin_reconcile(results: &mut Json) -> Vec<Json> {
             }
             let a_ev = evidence_of(&a);
             let b_ev = evidence_of(&b);
+            // Third-copy agreement: copies of the same export
+            // name in other modules (outside this twin pair)
+            // with the same argc.  When they unanimously carry
+            // one return type and at least one is high
+            // confidence with a boolish body, that settles a
+            // BOOL-vs-DWORD twin disagreement the pair's own
+            // evidence cannot (the BOOL side may only carry
+            // joint-tag evidence below the two-witness bar).
+            let third_copy_ret: Option<String> = {
+                let mut rets: BTreeSet<String> = BTreeSet::new();
+                let mut strong = false;
+                for other_mod in sorted_keys(results) {
+                    if other_mod == mod_ || other_mod == twin_mod {
+                        continue;
+                    }
+                    let Some(e) = results.get(&other_mod).and_then(|m| m.get(&key))
+                    else {
+                        continue;
+                    };
+                    if fs(e, "export_kind") == Some("data") {
+                        continue;
+                    }
+                    let proto = fs(e, "prototype").unwrap_or("");
+                    if proto.contains("...") {
+                        continue;
+                    }
+                    let (r, _t, ac) = parse_prototype(proto.trim_end_matches(';'));
+                    if ac != a_argc {
+                        continue;
+                    }
+                    if let Some(r) = r {
+                        if fs(e, "sig_confidence") == Some("high")
+                            && evidence_of(e)
+                                .iter()
+                                .any(|t| t == "owncode:returns-boolish")
+                        {
+                            strong = true;
+                        }
+                        rets.insert(r);
+                    }
+                }
+                if strong && rets.len() == 1 {
+                    rets.into_iter().next()
+                } else {
+                    None
+                }
+            };
             // Placeholder inheritance: one side carries no typed
             // signature of its own (unknown source or void*
             // return); adopt the twin's prototype wholesale.
@@ -1990,20 +2037,42 @@ pub fn apply_twin_reconcile(results: &mut Json) -> Vec<Json> {
                             if bool_return_evidence(bool_ev) {
                                 return ("BOOL".to_string(), "BOOL".to_string());
                             }
+                            if pos.is_none() {
+                                if let Some(r) = &third_copy_ret {
+                                    if r == x || r == y {
+                                        return (r.clone(), r.clone());
+                                    }
+                                }
+                            }
                             return keep;
                         }
                         // Constant-set evidence on the DWORD
-                        // side proves a scalar; an LPVOID on
-                        // the twin side is the error.
+                        // side proves a scalar; a pointer-like
+                        // specific type (LPVOID / HANDLE /
+                        // FARPROC / string pointer) on the twin
+                        // side is the error, not just LPVOID.
                         if let Some(p) = pos {
+                            let pointer_like = |t: &str| {
+                                matches!(
+                                    t,
+                                    "LPVOID"
+                                        | "LPCVOID"
+                                        | "HANDLE"
+                                        | "FARPROC"
+                                        | "LPWSTR"
+                                        | "LPSTR"
+                                        | "LPCTSTR"
+                                        | "LPCSTR"
+                                )
+                            };
                             if x == "DWORD"
-                                && y == "LPVOID"
+                                && pointer_like(y)
                                 && const_scalar_guard(&a_ev, p)
                             {
                                 return ("DWORD".to_string(), "DWORD".to_string());
                             }
                             if y == "DWORD"
-                                && x == "LPVOID"
+                                && pointer_like(x)
                                 && const_scalar_guard(&b_ev, p)
                             {
                                 return ("DWORD".to_string(), "DWORD".to_string());

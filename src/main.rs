@@ -1281,6 +1281,7 @@ fn fw(emmc: &str, inference: &str, detail_path: &str, owncode_out: &str, rules_c
             "placeholder_cycle_ghidra_zero" => fw_::apply_placeholder_cycle_ghidra_zero,
             "gpa_slot_callsite" => fw_::apply_gpa_slot_callsite,
             "ensemble_witness" => fw_::apply_ensemble_witness,
+            "aw_pair_donor" => fw_::apply_aw_pair_donor,
             "stub_variadic" => fw_::apply_stub_variadic,
             other => panic!("unknown fw rule {other}"),
         }

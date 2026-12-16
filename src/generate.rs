@@ -3539,7 +3539,11 @@ fn header_comment(rexp: &ResolvedExport) -> String {
         .iter()
         .any(|e| e == "layers:final-witness:stub-variadic")
     {
-        lines.push("/* STUB-VARIADIC: the export is a kernel trap stub; its argument count is unconfirmed, so the declaration is variadic by construction, not because the function is known to take varargs. */".into());
+        if exp_name.contains("Reserved") {
+            lines.push("/* STUB-VARIADIC (reserved slot): the export is a stub that reads no arguments and its name marks it as reserved; its argument count is unconfirmed, so the declaration is variadic by construction, not because the function is known to take varargs. */".into());
+        } else {
+            lines.push("/* STUB-VARIADIC: the export is a stub that reads no arguments; its argument count is unconfirmed (no in-image caller or donor fixes it), so the declaration is variadic by construction, not because the function is known to take varargs. */".into());
+        }
     }
     if rexp.export_kind == "data" {
         let sec = if rexp.data_section.is_empty() {

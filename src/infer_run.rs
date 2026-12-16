@@ -2500,6 +2500,7 @@ pub fn run_inference(
             ("gpa_slot_callsite", fw::apply_gpa_slot_callsite),
             ("ensemble_witness", fw::apply_ensemble_witness),
             ("same_name_donor_2", fw::apply_same_name_donor_transfer),
+            ("aw_pair_donor", fw::apply_aw_pair_donor),
             ("stub_variadic", fw::apply_stub_variadic),
         ];
         let mut results_typed = Results::from_json(&results);

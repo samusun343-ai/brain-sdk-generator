@@ -7146,6 +7146,140 @@ pub fn apply_ensemble_witness(
     (changes, held, stats)
 }
 
+/// A/W pair donor: a placeholder stub whose name ends in `A`
+/// while every usable fixed-argc copy of the `W` counterpart
+/// (same stem, trailing W) agrees on one argc.  On the fixed
+/// population in this image the A-side argc matched the W donor
+/// in every measured case, while the reverse direction had
+/// exceptions, so only the A side is adopted.  Only the argc is
+/// taken from the donor: argument types stay generic DWORD
+/// (the string slots differ between the pair) and the return
+/// type follows the stub's own evidence, as in stub-variadic.
+pub fn apply_aw_pair_donor(
+    results: &mut Results,
+    inputs: &FwInputs,
+) -> RuleOut {
+    const TAG: &str = "layers:final-witness:aw-pair-donor";
+    const MECH: &str = "aw-pair-donor";
+    let empty_own = OwnCode {
+        wrapper_shape: "none".to_string(),
+        ..Default::default()
+    };
+    let mut changes = Vec::new();
+    let mut held: Vec<Json> = Vec::new();
+    for module in sorted_modules(results) {
+        for key in sorted_keys(results, &module) {
+            if !key.ends_with('A') || key.len() < 2 || !is_identifier(&key) {
+                continue;
+            }
+            let s = snap(results, &module, &key);
+            if !low_none(&s)
+                || !is_placeholder_proto(s.proto.as_deref(), &key)
+                || stream_entry_verb(&key).is_some()
+            {
+                continue;
+            }
+            let own = own_of(inputs, &module, &key).unwrap_or(&empty_own);
+            let clean_stub = own.is_stub
+                && own.rbw_regs.is_empty()
+                && own.arg_deref.is_empty()
+                && own.arg_deref_transfer.is_empty()
+                && own.stack_ptr.is_empty()
+                && own.spill_addrtake_slots.is_empty()
+                && own.passthrough_argc.is_none()
+                && !own.is_thunk
+                && !own.is_tailcall_alias
+                && !own.saw_tailcall
+                && own.tail_b_target_va.is_none();
+            if !clean_stub
+                || agree_n(&s.evidence) != 0
+                || nand_agree_n(&s.evidence) != 0
+                || s.evidence.iter().any(|t| t.contains("split"))
+                || blocked_excl(&s.evidence, &["conflict"])
+            {
+                continue;
+            }
+            let donor_key = format!("{}W", &key[..key.len() - 1]);
+            let mut donor_argcs: BTreeSet<i64> = BTreeSet::new();
+            let mut donor_high = false;
+            let mut donor_count = 0i64;
+            for (_m2, entries) in &results.modules {
+                if let Some((_, e2)) = entries.iter().find(|(kk, _)| kk == &donor_key) {
+                    if e2.usable()
+                        && e2.get_str("export_kind") != Some("data")
+                        && !e2.prototype().unwrap_or("").contains("...")
+                    {
+                        if let Some(a2) = filed_argc_of(e2).filter(|a| *a > 0) {
+                            donor_argcs.insert(a2);
+                            donor_count += 1;
+                            if e2.confidence() == Some("high") {
+                                donor_high = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if donor_argcs.is_empty() {
+                continue;
+            }
+            if donor_argcs.len() != 1 || !donor_high {
+                held.push(obj(vec![
+                    ("module", Json::str(&module)),
+                    ("export", Json::str(&key)),
+                    ("mechanism", Json::str(MECH)),
+                    (
+                        "reason",
+                        Json::str(if donor_argcs.len() != 1 {
+                            "aw-donor-argc-disagreement"
+                        } else {
+                            "aw-donor-no-high-confidence-copy"
+                        }),
+                    ),
+                    (
+                        "donor_argcs",
+                        jarr_i64(&donor_argcs.iter().copied().collect::<Vec<_>>()),
+                    ),
+                ]));
+                continue;
+            }
+            let argc = *donor_argcs.iter().next().unwrap();
+            let ret = if s.evidence.iter().any(|t| t == "owncode:no-retval")
+                && !own.returns_value
+            {
+                "void"
+            } else {
+                "DWORD"
+            };
+            let args: Vec<String> =
+                (0..argc).map(|i| format!("DWORD a{i}")).collect();
+            let new_proto = format!("{ret} {key}({});", args.join(", "));
+            changes.push(obj(vec![
+                ("module", Json::str(&module)),
+                ("export", Json::str(&key)),
+                ("mechanism", Json::str(MECH)),
+                ("donor_export", Json::str(&donor_key)),
+                ("donor_argc", Json::int(argc)),
+                ("donor_copies", Json::int(donor_count)),
+                ("old_prototype", jopt_str(&s.proto)),
+                ("new_prototype", Json::str(&new_proto)),
+                ("old_tier", jopt_str(&s.confidence)),
+                ("new_tier", Json::str("medium")),
+                ("tags_added", Json::Arr(vec![Json::str(TAG)])),
+            ]));
+            promote_medium(
+                results,
+                &module,
+                &key,
+                s.evidence.clone(),
+                TAG,
+                Some(new_proto),
+            );
+        }
+    }
+    let stats = stats_for(MECH, &changes, &held);
+    (changes, held, stats)
+}
+
 pub fn apply_stub_variadic(
     results: &mut Results,
     inputs: &FwInputs,
