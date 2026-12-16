@@ -107,7 +107,16 @@ SDK content.  CRITICAL_SECTION is opaque storage: declare
 instances, pass pointers, never touch fields.  Structs
 beyond these conventional shapes are not emitted, because
 their layouts are not derivable from image evidence;
-pass such objects as LPVOID.  String-pointer parameters
+pass such objects as LPVOID.  One exception in form only:
+LPVOID parameters the body dereferences at a dense column
+of field offsets spanning at least 16 bytes are declared
+WINCE_KIT_OPAQUE_MIN16/32/64/128/256 * (bucket = observed
+size lower bound, never the exact struct size).  By
+default that type is void, so the declaration is exactly
+LPVOID; define WINCE_KIT_STRICT_OPAQUE before any kit
+header to make it an opaque union of at least the named
+size, so passing an unrelated pointer needs a cast.
+Fields must not be touched either way.  String-pointer parameters
 are declared const (LPCWSTR / LPCSTR): whether a callee
 writes through the pointer is not derivable, the const
 form accepts both literals and mutable buffers, and the

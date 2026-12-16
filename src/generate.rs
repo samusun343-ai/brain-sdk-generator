@@ -240,6 +240,32 @@ fn wince_types_h(os_version: &str) -> String {
         out.push_str(def);
         out.push('\n');
     }
+    // Opaque minimum-size struct types (opt-in strictness).
+    // Some LPVOID parameters are dereferenced at a dense
+    // column of field offsets spanning at least N bytes
+    // (deref census in the evidence comments); those
+    // declarations name WINCE_KIT_OPAQUE_MIN<N> * instead of
+    // LPVOID.  By default the type is void, so the
+    // declaration is exactly LPVOID and nothing changes.
+    // Defining WINCE_KIT_STRICT_OPAQUE before any kit header
+    // makes it an opaque union of at least N bytes (MIN is a
+    // lower bound from observed accesses, never the exact
+    // struct size), so passing an unrelated pointer needs a
+    // cast.  Fields must not be touched either way.
+    out.push_str(
+        "\n/* Opaque minimum-size types: see WINCE_KIT_STRICT_OPAQUE\n   in the kit README.  Default is void (declaration is\n   LPVOID); strict mode is an opaque union of at least\n   the named size. */\n#ifdef WINCE_KIT_STRICT_OPAQUE\n",
+    );
+    for n in [16, 32, 64, 128, 256] {
+        out.push_str(&format!(
+            "typedef union {{ void *_align[{}]; unsigned char _bytes[{n}]; }} WINCE_KIT_OPAQUE_MIN{n};\n",
+            n / 4
+        ));
+    }
+    out.push_str("#else\n");
+    for n in [16, 32, 64, 128, 256] {
+        out.push_str(&format!("typedef void WINCE_KIT_OPAQUE_MIN{n};\n"));
+    }
+    out.push_str("#endif\n");
     out.push_str(
         "\n#ifdef __cplusplus\n} /* extern \"C\" */\n#endif\n\n#endif /* DEVKIT_WINCE_TYPES_H */\n",
     );
@@ -3979,6 +4005,91 @@ fn is_placeholder_param_name(name: &str) -> bool {
         && name[1..].bytes().all(|b| b.is_ascii_digit())
 }
 
+
+/// Opaque minimum-size bucket for an LPVOID parameter from
+/// its deref census tags, or None.  Dense struct shape only:
+/// size lower bound 16..=256, a 4-byte access width, at
+/// least four distinct field offsets, and no gap over 32
+/// bytes between successive offsets (a sparse far access is
+/// a buffer tail, not a field column).  The bucket is the
+/// largest power of two not exceeding the lower bound.
+fn opaque_bucket(evidence: &[String], pos: usize) -> Option<i64> {
+    let size_prefix = format!("arg{pos}:deref-size>=");
+    let off_prefix = format!("arg{pos}:deref-offsets-");
+    let mut size_lb: Option<i64> = None;
+    let mut width4 = false;
+    let mut offsets: Option<i64> = None;
+    let mut max_gap: Option<i64> = None;
+    for t in evidence {
+        if let Some(rest) = t.strip_prefix(&size_prefix) {
+            // "<size>-widths-<w,...>-<dirs>"
+            let mut parts = rest.splitn(2, "-widths-");
+            size_lb = parts.next().and_then(|v| v.parse().ok());
+            if let Some(widths) = parts.next() {
+                let widths = widths.rsplit('-').nth(1).unwrap_or(widths);
+                width4 = widths.split(',').any(|w| w == "4");
+            }
+        }
+        if let Some(rest) = t.strip_prefix(&off_prefix) {
+            // "<count>-maxgap-<gap>"
+            let mut parts = rest.splitn(2, "-maxgap-");
+            offsets = parts.next().and_then(|v| v.parse().ok());
+            max_gap = parts.next().and_then(|v| v.parse().ok());
+        }
+    }
+    let size_lb = size_lb?;
+    if !(16..=256).contains(&size_lb) || !width4 {
+        return None;
+    }
+    if offsets.unwrap_or(0) < 4 || max_gap.unwrap_or(i64::MAX) > 32 {
+        return None;
+    }
+    let mut bucket = 16;
+    while bucket * 2 <= size_lb && bucket < 256 {
+        bucket *= 2;
+    }
+    Some(bucket)
+}
+
+/// Rewrite dense-struct LPVOID parameters to the opaque
+/// minimum-size type.  Default expansion is void *, i.e.
+/// LPVOID; see wince_types.h.
+fn apply_opaque_types(proto: &str, rexp: &ResolvedExport) -> String {
+    let Some((ret, params, _name)) = parse_named_prototype(proto) else {
+        return proto.to_string();
+    };
+    if !params.iter().any(|(t, _)| t == "LPVOID") {
+        return proto.to_string();
+    }
+    let mut changed = false;
+    let new_params: Vec<String> = params
+        .iter()
+        .enumerate()
+        .map(|(pos, (t, name))| {
+            if t == "LPVOID" {
+                if let Some(bucket) = opaque_bucket(&rexp.sig_evidence, pos) {
+                    changed = true;
+                    return format!("WINCE_KIT_OPAQUE_MIN{bucket} *{name}");
+                }
+            }
+            if name.is_empty() {
+                t.clone()
+            } else {
+                format!("{t} {name}")
+            }
+        })
+        .collect();
+    if !changed {
+        return proto.to_string();
+    }
+    let params = if new_params.is_empty() {
+        "void".to_string()
+    } else {
+        new_params.join(", ")
+    };
+    format!("{ret} {}({params})", rexp.c_name)
+}
+
 fn named_parts(
     rexp: &ResolvedExport,
     convention: &str,
@@ -4060,7 +4171,8 @@ fn named_parts(
         return Ok((named, comment, decl));
     }
     let named = name_export(rexp, convention)?;
-    let proto = sanitize_proto_name(
+    let proto = apply_opaque_types(
+        &sanitize_proto_name(
         named
             .prototype()
             .trim_end()
@@ -4068,6 +4180,8 @@ fn named_parts(
             .trim_end(),
         &rexp.c_name,
         rexp.export.forwarder.is_some(),
+        ),
+        rexp,
     );
     let mut comment = named.format_comment();
     let kept_lines = |proto: &str, marker: &str| -> Vec<String> {
@@ -4880,6 +4994,7 @@ pub fn write_kit(
     let mut sig_counts: Vec<(String, i64)> = Vec::new();
     let mut conf_counts: Vec<(String, i64)> = Vec::new();
     let mut sig_usable_count: i64 = 0;
+    let mut opaque_arg_positions: i64 = 0;
     let mut sig_unknown_dup_normalized: i64 = 0;
     let (mut total, mut named, mut ordonly, mut fwd) = (0usize, 0usize, 0usize, 0usize);
     let mut callsites = 0usize;
@@ -4905,6 +5020,10 @@ pub fn write_kit(
             if rexp.sig_usable {
                 sig_usable_count += 1;
             }
+            opaque_arg_positions += rexp
+                .named_declaration
+                .matches("WINCE_KIT_OPAQUE_MIN")
+                .count() as i64;
             if rexp
                 .sig_evidence
                 .iter()
@@ -5224,6 +5343,10 @@ pub fn write_kit(
             Json::int(sig_count("unknown") + sig_unknown_dup_normalized),
         ),
         ("sig_usable".into(), Json::int(sig_usable_count)),
+        (
+            "opaque_arg_positions".into(),
+            Json::int(opaque_arg_positions),
+        ),
         (
             "sig_confidence".into(),
             Json::Obj({

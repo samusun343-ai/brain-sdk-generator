@@ -3433,6 +3433,7 @@ pub fn infer_one(
                 let mut size_lb: i64 = 0;
                 let mut widths: BTreeSet<i64> = BTreeSet::new();
                 let mut dirs: BTreeSet<&str> = BTreeSet::new();
+                let mut offsets: BTreeSet<i64> = BTreeSet::new();
                 for d in farr(own, "arg_deref_detail") {
                     let Some(d) = d.as_str() else { continue };
                     let parts: Vec<&str> = d.split(':').collect();
@@ -3449,6 +3450,7 @@ pub fn infer_one(
                     }
                     if off >= 0 {
                         size_lb = size_lb.max(off + w);
+                        offsets.insert(off);
                     }
                     widths.insert(w);
                     dirs.insert(parts[3]);
@@ -3460,6 +3462,22 @@ pub fn infer_one(
                         "arg{pos}:deref-size>={size_lb}-widths-{}-{}",
                         wlist.join(","),
                         dirs.iter().copied().collect::<Vec<_>>().join("")
+                    ));
+                    // Field-layout density: distinct offset
+                    // count and the largest gap between
+                    // successive offsets.  A dense field column
+                    // (struct shape) separates from a sparse
+                    // far access (buffer tail / array) here;
+                    // size_lb alone cannot.
+                    let offs: Vec<i64> = offsets.iter().copied().collect();
+                    let max_gap = offs
+                        .windows(2)
+                        .map(|w| w[1] - w[0])
+                        .max()
+                        .unwrap_or(0);
+                    evidence.push(format!(
+                        "arg{pos}:deref-offsets-{}-maxgap-{max_gap}",
+                        offs.len()
                     ));
                 }
             }
