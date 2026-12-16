@@ -5788,6 +5788,80 @@ pub fn write_kit(
             }),
         ),
         (
+            // Observed constant sets and return-comparison
+            // values, structured.  Observed only: the set is
+            // what callers in this image were seen to pass,
+            // never a closed enum, and no names are invented.
+            "observed_constants".into(),
+            Json::Arr({
+                let mut rows: Vec<Json> = Vec::new();
+                for mi in &kit_modules {
+                    let km = &ai.modules[*mi];
+                    for r in &km.exports {
+                        for t in &r.sig_evidence {
+                            let mut push = |kind: &str,
+                                            pos: Option<i64>,
+                                            values: Vec<i64>,
+                                            shape: Option<String>| {
+                                rows.push(Json::Obj(vec![
+                                    ("module".into(), Json::Str(km.name.clone())),
+                                    ("name".into(), Json::Str(r.c_name.clone())),
+                                    ("ordinal".into(), Json::int(r.export.ordinal as i64)),
+                                    ("kind".into(), Json::str(kind)),
+                                    ("pos".into(), pos.map(Json::int).unwrap_or(Json::Null)),
+                                    ("values".into(), Json::Arr(values.into_iter().map(Json::int).collect())),
+                                    ("shape".into(), shape.map(Json::Str).unwrap_or(Json::Null)),
+                                    ("observed_only".into(), Json::Bool(true)),
+                                ]));
+                            };
+                            if let Some(rest) = t.strip_prefix("arg") {
+                                if let Some((pos, rest)) = rest.split_once(':') {
+                                    if let Ok(pos) = pos.parse::<i64>() {
+                                        if let Some(vals) = rest.strip_prefix("consts-") {
+                                            push("arg-consts", Some(pos),
+                                                vals.split(',').filter_map(|v| v.parse().ok()).collect(), None);
+                                        } else if let Some(shape) = rest.strip_prefix("const-shape-") {
+                                            push("arg-const-shape", Some(pos), Vec::new(), Some(shape.to_string()));
+                                        } else if let Some(pair) = rest.strip_prefix("bool-consts-") {
+                                            let counts: Vec<i64> = pair.split('-').filter_map(|v| v.parse().ok()).collect();
+                                            push("arg-bool-consts", Some(pos), counts, None);
+                                        }
+                                    }
+                                }
+                            } else if let Some(rest) = t.strip_prefix("retval:cmp-") {
+                                let vals: Vec<i64> = rest.split(',')
+                                    .filter_map(|p| p.split_once('x'))
+                                    .filter_map(|(v, _)| v.parse().ok())
+                                    .collect();
+                                push("retval-cmp", None, vals, None);
+                            }
+                        }
+                    }
+                }
+                rows
+            }),
+        ),
+        (
+            "forwarders".into(),
+            Json::Arr({
+                let mut rows: Vec<Json> = Vec::new();
+                for mi in &kit_modules {
+                    let km = &ai.modules[*mi];
+                    for r in &km.exports {
+                        if let Some(target) = &r.export.forwarder {
+                            rows.push(Json::Obj(vec![
+                                ("module".into(), Json::Str(km.name.clone())),
+                                ("name".into(), Json::Str(r.c_name.clone())),
+                                ("ordinal".into(), Json::int(r.export.ordinal as i64)),
+                                ("target".into(), Json::Str(target.clone())),
+                            ]));
+                        }
+                    }
+                }
+                rows
+            }),
+        ),
+        (
             "dup_normalization".into(),
             Json::Arr(ai.dup_normalization_choices.clone()),
         ),

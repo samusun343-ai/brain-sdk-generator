@@ -777,6 +777,95 @@ pub fn verify_kit(
             ));
         }
     }
+    // Manifest internal consistency: summary rows are unique
+    // per (module, ordinal) and (module, def_name), data
+    // rows match the summary's DATA rows exactly, observed
+    // constants reference real exports, and the forwarder
+    // list matches its count.  Count-only checks let a
+    // duplicated row hide a deleted one.
+    if let Some(summary) = manifest
+        .get("export_prototypes")
+        .and_then(|v| v.as_arr())
+    {
+        let mut seen_ord: HashSet<(String, i64)> = HashSet::new();
+        let mut seen_def: HashSet<(String, String)> = HashSet::new();
+        let mut data_keys: HashSet<(String, i64)> = HashSet::new();
+        let mut export_keys: HashSet<(String, i64)> = HashSet::new();
+        for row in summary {
+            let module = json_str(row.get("module"));
+            let ordinal = json_i64(row.get("ordinal"));
+            if !seen_ord.insert((module.clone(), ordinal)) {
+                failures.push(format!(
+                    "manifest export_prototypes duplicates {module} ordinal {ordinal}"
+                ));
+                break;
+            }
+            if !seen_def.insert((module.clone(), json_str(row.get("def_name")))) {
+                failures.push(format!(
+                    "manifest export_prototypes duplicates {module} def name {}",
+                    json_str(row.get("def_name"))
+                ));
+                break;
+            }
+            export_keys.insert((module.clone(), ordinal));
+            if row.get("data").map(|v| v.truthy()).unwrap_or(false) {
+                data_keys.insert((module, ordinal));
+            }
+        }
+        if let Some(rows) = manifest.get("data_exports").and_then(|v| v.as_arr()) {
+            let row_keys: HashSet<(String, i64)> = rows
+                .iter()
+                .map(|r| (json_str(r.get("module")), json_i64(r.get("ordinal"))))
+                .collect();
+            if row_keys.len() != rows.len() || row_keys != data_keys {
+                failures.push(
+                    "manifest data_exports rows do not match summary DATA rows"
+                        .into(),
+                );
+            }
+        }
+        if let Some(rows) = manifest
+            .get("observed_constants")
+            .and_then(|v| v.as_arr())
+        {
+            for row in rows {
+                let key = (json_str(row.get("module")), json_i64(row.get("ordinal")));
+                if !export_keys.contains(&key) {
+                    failures.push(format!(
+                        "manifest observed_constants references unknown export {} ordinal {}",
+                        key.0, key.1
+                    ));
+                    break;
+                }
+                if row.get("observed_only").map(|v| v.truthy()) != Some(true) {
+                    failures.push(
+                        "manifest observed_constants row lacks observed_only"
+                            .into(),
+                    );
+                    break;
+                }
+            }
+        }
+        if let Some(rows) = manifest.get("forwarders").and_then(|v| v.as_arr()) {
+            if rows.len() as i64 != json_i64(counts.get("exports_forwarders")) {
+                failures.push(format!(
+                    "manifest forwarders has {} rows, counts.exports_forwarders is {}",
+                    rows.len(),
+                    json_i64(counts.get("exports_forwarders"))
+                ));
+            }
+            for row in rows {
+                let key = (json_str(row.get("module")), json_i64(row.get("ordinal")));
+                if !export_keys.contains(&key) {
+                    failures.push(format!(
+                        "manifest forwarders references unknown export {} ordinal {}",
+                        key.0, key.1
+                    ));
+                    break;
+                }
+            }
+        }
+    }
     // Data-export size records: manifest data_exports must
     // agree with the DATA count and carry a size bound (or an
     // exact vtable size) per row.
