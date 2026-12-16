@@ -2956,6 +2956,20 @@ pub fn infer_one(
     if n_strings != 0 {
         evidence.push(format!("strings:{n_strings}"));
     }
+    if !sites.is_empty() {
+        // Return-use census: how many callsites exist and how
+        // many ignore the return value.  Recorded for every
+        // export so return-type gates can be calibrated
+        // against the full population, not only adopters.
+        let ignored = sites
+            .iter()
+            .filter(|s| fb(s.site, "retval_ignored"))
+            .count();
+        evidence.push(format!("retval:sites-{}", sites.len()));
+        if ignored > 0 {
+            evidence.push(format!("retval:ignored-{ignored}"));
+        }
+    }
     if sites.iter().any(|s| fb(s.site, "retval_checked_null")) {
         evidence.push("retval:checked-null".to_string());
     }
@@ -3247,6 +3261,20 @@ pub fn infer_one(
             // evidence for now; typing from it needs the body
             // test pattern as a second witness.
             if arg_types[&pos] == "DWORD" {
+                // Caller-side generation census for every DWORD
+                // position, not only bool-consts positions: the
+                // enum control group needs the same tags or the
+                // condmov/byteload false-positive rate cannot be
+                // measured from the artifacts.
+                let boolgen = agreeing_boolgen(pos);
+                let condmov = boolgen.get("condmov").copied().unwrap_or(0);
+                let byteload = boolgen.get("byteload").copied().unwrap_or(0);
+                if condmov > 0 {
+                    evidence.push(format!("arg{pos}:boolgen-condmov-{condmov}"));
+                }
+                if byteload > 0 {
+                    evidence.push(format!("arg{pos}:boolgen-byteload-{byteload}"));
+                }
                 let consts = agreeing_consts(pos);
                 if consts.len() == 2
                     && consts.contains_key("const:0")
@@ -3292,19 +3320,6 @@ pub fn infer_one(
                     // 0/1, so condmov + bool-consts still
                     // mis-types those.  Byte loads likewise:
                     // small enums load the same way.
-                    let boolgen = agreeing_boolgen(pos);
-                    let condmov = boolgen.get("condmov").copied().unwrap_or(0);
-                    let byteload =
-                        boolgen.get("byteload").copied().unwrap_or(0);
-                    if condmov > 0 {
-                        evidence
-                            .push(format!("arg{pos}:boolgen-condmov-{condmov}"));
-                    }
-                    if byteload > 0 {
-                        evidence.push(format!(
-                            "arg{pos}:boolgen-byteload-{byteload}"
-                        ));
-                    }
                     if consts["const:0"] + consts["const:1"] >= 2
                         && (test0 || test0_ext)
                         && !arith_veto
@@ -4250,6 +4265,14 @@ pub fn apply_handle_arg_flow(results: &mut Json, analyses: &[Json]) -> Vec<Json>
     }
     let mut changes = Vec::new();
     for ((module, key, pos), (handle_in, total_in)) in inflow {
+        // Inflow census for every consumer position, adopted
+        // or not, so the gate threshold can be calibrated
+        // against the non-adopted population.
+        if let Some(e) = results.get_mut(&module).and_then(|m| m.get_mut(&key)) {
+            let mut ev = evidence_of(e);
+            ev.push(format!("arg{pos}:flow-inflow-{handle_in}-{total_in}"));
+            set_evidence(e, ev);
+        }
         if handle_in < 2 || handle_in * 2 < total_in {
             continue;
         }
