@@ -16,7 +16,8 @@ use crate::dispatch::OwncodeMap;
 use crate::extras::{collect_extra_modules, global_va_map_and_ce_version, ExtraModule};
 use crate::final_witness::{CallSite as FwCallSite, FwInputs};
 use crate::infer::{
-    analysis_json, apply_placeholder_twin_transfer, apply_twin_transfer_rule, evidence_of,
+    analysis_json, apply_handle_arg_flow, apply_placeholder_twin_transfer,
+    apply_twin_transfer_rule, evidence_of,
     farr, fi, fs, is_jumpthrough_stub, norm_type, obj, set_evidence,
 };
 use crate::layers_agree::{
@@ -48,7 +49,7 @@ use crate::layers_twin::{
     apply_deref_guard, apply_m1_cap, apply_mangled_data_reclassification,
     apply_twin_agreement_promotion, apply_twin_body_ceiling,
     apply_twin_jumpthrough_adjudication_rule, apply_twin_owncode_agreement_rule,
-    apply_twin_type_transfer_rule, SectionInfo,
+    apply_twin_reconcile, apply_twin_type_transfer_rule, SectionInfo,
 };
 use crate::model::{parse_prototype, Json, Results};
 use crate::msvc_demangle::{
@@ -2437,6 +2438,15 @@ pub fn run_inference(
                 })
                 .collect()
         });
+    // Handle-argument typing from HANDLE-producer flow (needs
+    // the callsite analyses; twin reconciliation afterwards
+    // spreads the specific type to the twin copy).
+    let handle_arg_changes = apply_handle_arg_flow(&mut results, &layer_analyses);
+    progress(&format!(
+        "handle-arg-flow: {} argument positions typed",
+        handle_arg_changes.len()
+    ));
+    write_changes(out_dir, "handle-arg-flow-changes.json", &handle_arg_changes);
     drop(layer_analyses);
     rss_trim();
     rss_trace("pre-fw");
@@ -2513,6 +2523,19 @@ pub fn run_inference(
         }
         results = results_typed.to_json();
     }
+
+    // Late twin reconciliation: slot-wise specificity merge of
+    // user/kernel twin prototypes (see layers_twin).
+    let twin_reconcile_changes = apply_twin_reconcile(&mut results);
+    progress(&format!(
+        "twin-reconcile: {} entries reconciled",
+        twin_reconcile_changes.len()
+    ));
+    write_changes(
+        out_dir,
+        "twin-reconcile-changes.json",
+        &twin_reconcile_changes,
+    );
 
     // used / needed types + final writes
     let mut used_types: BTreeSet<String> = BTreeSet::new();
@@ -2742,6 +2765,20 @@ pub fn run_inference(
         ("rule_e", rule_e_summary),
         ("twin_owncode_agreement", twin_owncode_summary),
         ("twin_type_transfer", twin_type_summary),
+        (
+            "handle_arg_flow",
+            obj(vec![
+                ("applied", Json::Bool(true)),
+                ("changes", Json::int(handle_arg_changes.len() as i64)),
+            ]),
+        ),
+        (
+            "twin_reconcile",
+            obj(vec![
+                ("applied", Json::Bool(true)),
+                ("changes", Json::int(twin_reconcile_changes.len() as i64)),
+            ]),
+        ),
         ("twin_jumpthrough_adjudication", twin_jumpthrough_summary),
         ("measured_twin_late", measured_twin_late_summary),
         ("twin_ceiling", twin_ceiling_summary),

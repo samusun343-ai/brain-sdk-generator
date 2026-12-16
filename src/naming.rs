@@ -1453,6 +1453,29 @@ fn classify_return(
     }
     let ret_use = positive_return_use(evidence);
     let ret_used = !ret_use.is_empty();
+    // A typed input return (HANDLE/BOOL/FARPROC/LPVOID/string)
+    // is an inference-stage determination with its own gates;
+    // the plausible pointer guess below (checked-null+stored)
+    // must not erase it.  Only placeholder returns are
+    // reclassified here.
+    if !PLACEHOLDER_RETURNS.contains(&input_ret) && input_ret != "void" {
+        let kind = if contains(HANDLE_TYPES, input_ret) {
+            "handle"
+        } else if input_ret == "BOOL" {
+            "bool"
+        } else if input_ret == "FARPROC" {
+            "function-pointer"
+        } else {
+            "pointer"
+        };
+        return (
+            input_ret.into(),
+            kind.into(),
+            vec![format!("input-type:{input_ret}")],
+            "plausible".into(),
+            String::new(),
+        );
+    }
     let has = |tag: &str| evidence.iter().any(|t| t == tag);
     if written.is_none() && !ret_used {
         if has("ir:function-retval-not-written") {

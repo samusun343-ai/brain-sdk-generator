@@ -2942,6 +2942,9 @@ pub fn infer_one(
     if sites.iter().any(|s| fb(s.site, "retval_checked_minus1")) {
         evidence.push("retval:checked-minus1".to_string());
     }
+    if fb(own, "returns_boolish") {
+        evidence.push("owncode:returns-boolish".to_string());
+    }
     // Return-value flow into a consumer argument (see
     // callsites::track_retval_flow).  A flow into a
     // destruction-verb consumer is generation/destruction
@@ -3261,6 +3264,24 @@ pub fn infer_one(
             {
                 arg_types.insert(pos, "FARPROC".to_string());
                 evidence.push(format!("arg{pos}:called"));
+            }
+            // Per-position body-use evidence tags: these scan
+            // results used to be consumed only inside the gates
+            // above and then discarded, which made the gates'
+            // rejections unmeasurable from the output.
+            if ints(farr(own, "arg_test0")).contains(&pos) {
+                evidence.push(format!("arg{pos}:test0"));
+            }
+            if body_scalar.contains(&pos) {
+                evidence.push(format!("arg{pos}:arith"));
+            }
+            if ints(farr(own, "arg_unsigned")).contains(&pos) {
+                evidence.push(format!("arg{pos}:unsigned-use"));
+            }
+            if ints(farr(own, "arg_signed")).contains(&pos)
+                && arg_types[&pos] != "LONG"
+            {
+                evidence.push(format!("arg{pos}:signed-use"));
             }
         }
         let eff_deref: Vec<i64> = if alias_used {
@@ -3737,4 +3758,129 @@ fn infer_signatures_renamed(
     apply_dyninv_static_rule(&mut results, &analyses);
     apply_alias_prefix_rule(&mut results, &analyses);
     (results, joint_stats)
+}
+
+/// Handle-argument typing from return-value flow: a consumer
+/// argument position that repeatedly receives the return value
+/// of HANDLE-typed producers is itself a handle.  This is the
+/// consumer-side counterpart of the HANDLE return rule; the
+/// flow pairing (not name morphology) is the evidence, so
+/// string/scalar consumers of the same verb shape are excluded
+/// by construction.  Gates: at least two handle inflows, handle
+/// inflows at least half of all inflows to the position, the
+/// current type is generic (DWORD/LPVOID), and no constant-set
+/// scalar evidence at the position.
+pub fn apply_handle_arg_flow(results: &mut Json, analyses: &[Json]) -> Vec<Json> {
+    let mut by_dll_ord: HashMap<(String, i64), &Json> = HashMap::new();
+    for a in analyses {
+        let module = fs(a, "module").unwrap_or("").to_string();
+        for e in farr(a, "exports") {
+            if let Some(ord) = fi(e, "ordinal") {
+                by_dll_ord.insert((module.clone(), ord), e);
+            }
+        }
+    }
+    // (consumer module, consumer key, pos) -> (handle inflow, total inflow)
+    let mut inflow: BTreeMap<(String, String, i64), (i64, i64)> = BTreeMap::new();
+    for a in analyses {
+        for cs in farr(a, "callsites") {
+            let dll = fs(cs, "target_dll").unwrap_or("").to_lowercase();
+            if dll.is_empty() {
+                continue;
+            }
+            let producer =
+                resolve_ordinal_key(&dll, fs(cs, "target_key").unwrap_or(""), &by_dll_ord);
+            let producer_is_handle = results
+                .get(&dll)
+                .and_then(|m| m.get(&producer))
+                .and_then(|e| fs(e, "prototype"))
+                .map(|p| p.starts_with("HANDLE "))
+                .unwrap_or(false);
+            for f in farr(cs, "retval_flow") {
+                let arr = match f.as_arr() {
+                    Some(arr) if arr.len() >= 3 => arr,
+                    _ => continue,
+                };
+                let cdll = arr[0].as_str().unwrap_or("").to_lowercase();
+                let consumer_raw = arr[1].as_str().unwrap_or("");
+                let pos = match arr[2].as_i64() {
+                    Some(p) if p >= 0 => p,
+                    _ => continue,
+                };
+                if cdll.is_empty() || consumer_raw.is_empty() {
+                    continue;
+                }
+                let consumer = resolve_ordinal_key(&cdll, consumer_raw, &by_dll_ord);
+                let entry = inflow.entry((cdll, consumer, pos)).or_insert((0, 0));
+                entry.1 += 1;
+                if producer_is_handle {
+                    entry.0 += 1;
+                }
+            }
+        }
+    }
+    let mut changes = Vec::new();
+    for ((module, key, pos), (handle_in, total_in)) in inflow {
+        if handle_in < 2 || handle_in * 2 < total_in {
+            continue;
+        }
+        let entry = match results.get(&module).and_then(|m| m.get(&key)) {
+            Some(e) => e.clone(),
+            None => continue,
+        };
+        if fs(&entry, "export_kind") == Some("data") {
+            continue;
+        }
+        let proto = fs(&entry, "prototype").unwrap_or("").to_string();
+        if proto.contains("...") {
+            continue;
+        }
+        let (ret, types, argc) = parse_prototype(proto.trim_end_matches(';'));
+        let (ret, argc) = match (ret, argc) {
+            (Some(r), Some(a)) => (r, a),
+            _ => continue,
+        };
+        if pos as usize >= argc || types.len() != argc {
+            continue;
+        }
+        let cur = &types[pos as usize];
+        if cur != "DWORD" && cur != "LPVOID" {
+            continue;
+        }
+        let ev = evidence_of(&entry);
+        let const_prefix = format!("arg{pos}:consts-");
+        let bool_prefix = format!("arg{pos}:bool-consts-");
+        if ev
+            .iter()
+            .any(|t| t.starts_with(&const_prefix) || t.starts_with(&bool_prefix))
+        {
+            continue;
+        }
+        let mut new_types = types.clone();
+        new_types[pos as usize] = "HANDLE".to_string();
+        let new_proto = build_inferred_prototype(&key, Some(argc as i64), &{
+            let mut m = BTreeMap::new();
+            for (i, t) in new_types.iter().enumerate() {
+                m.insert(i as i64, t.clone());
+            }
+            m
+        }, &ret);
+        changes.push(obj(vec![
+            ("module", Json::str(&module)),
+            ("export", Json::str(&key)),
+            ("pos", Json::int(pos)),
+            ("old_prototype", Json::str(&proto)),
+            ("new_prototype", Json::str(&new_proto)),
+            ("handle_inflow", Json::int(handle_in)),
+            ("total_inflow", Json::int(total_in)),
+            ("mechanism", Json::str("handle-arg-flow")),
+        ]));
+        if let Some(e) = results.get_mut(&module).and_then(|m| m.get_mut(&key)) {
+            e.set("prototype", Json::str(&new_proto));
+            let mut ev = evidence_of(e);
+            ev.push(format!("arg{pos}:handle-flow-{handle_in}"));
+            set_evidence(e, ev);
+        }
+    }
+    changes
 }

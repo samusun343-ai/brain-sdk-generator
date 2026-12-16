@@ -1806,3 +1806,225 @@ pub fn apply_mangled_data_reclassification(
     }
     changes
 }
+
+// ---------------------------------------------------------------------------
+// twin reconciliation (late): slot-wise specificity merge
+//
+// A user/kernel twin pair is the same API exported from both
+// spaces, so the signatures are the same; remaining prototype
+// disagreement is almost always evidence asymmetry (the kernel
+// copy has few in-image callers, so its slots stay at the
+// generic DWORD / placeholder void* while the user copy is
+// typed from call sites, or the reverse for own-code deref
+// evidence).  Merge per slot by specificity instead of picking
+// a whole-prototype winner, so specific slots from both sides
+// survive.  Guards: BOOL vs DWORD is not a specificity
+// difference (checked-null evidence is too weak to spread), a
+// small-integer constant set on the generic side is scalar
+// evidence that blocks pointer adoption at that slot, void
+// return is only overridden when retval-use evidence refutes
+// it, and argc conflicts are left alone.
+// ---------------------------------------------------------------------------
+
+fn specificity(t: &str) -> Option<i64> {
+    match t {
+        "DWORD" | "void *" => Some(0),
+        "LONG" => Some(1),
+        "LPVOID" => Some(2),
+        "HANDLE" | "FARPROC" | "LPWSTR" | "LPSTR" | "LPCTSTR" | "LPCSTR" => Some(3),
+        _ => None,
+    }
+}
+
+/// Scalar constant evidence at an argument position: an observed
+/// literal set of small integers including a value above 1, or a
+/// 0/1-only set.  Either refutes a pointer type at that slot.
+fn const_scalar_guard(evidence: &[String], pos: usize) -> bool {
+    let prefix = format!("arg{pos}:consts-");
+    let bool_prefix = format!("arg{pos}:bool-consts-");
+    for t in evidence {
+        if t.starts_with(&bool_prefix) {
+            return true;
+        }
+        if let Some(rest) = t.strip_prefix(&prefix) {
+            let vals: Vec<i64> = rest
+                .split(',')
+                .filter_map(|v| v.trim().parse::<i64>().ok())
+                .collect();
+            if vals.iter().any(|v| *v > 1) && vals.iter().all(|v| *v >= 0 && *v < 0x10000) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn retval_use_evidence(evidence: &[String]) -> bool {
+    evidence.iter().any(|t| {
+        t.starts_with("retval:flow-arg-")
+            || t == "retval:checked-null"
+            || t == "retval:checked-minus1"
+            || t == "retval:stored"
+            || t == "retval:returned"
+            || t == "retval:used-ptr"
+    })
+}
+
+pub fn apply_twin_reconcile(results: &mut Json) -> Vec<Json> {
+    let mut changes = Vec::new();
+    for mod_ in sorted_keys(results) {
+        if mod_.starts_with("k.") {
+            continue;
+        }
+        let twin_mod = format!("k.{mod_}");
+        if results.get(&twin_mod).is_none() {
+            continue;
+        }
+        let keys = sorted_keys(results.get(&mod_).unwrap());
+        for key in keys {
+            let a = match results.get(&mod_).and_then(|m| m.get(&key)) {
+                Some(e) => e.clone(),
+                None => continue,
+            };
+            let b = match results.get(&twin_mod).and_then(|m| m.get(&key)) {
+                Some(e) => e.clone(),
+                None => continue,
+            };
+            if fs(&a, "export_kind") == Some("data")
+                || fs(&b, "export_kind") == Some("data")
+            {
+                continue;
+            }
+            let a_proto = fs(&a, "prototype").unwrap_or("").to_string();
+            let b_proto = fs(&b, "prototype").unwrap_or("").to_string();
+            if a_proto == b_proto || a_proto.contains("...") || b_proto.contains("...") {
+                continue;
+            }
+            let a_src = fs(&a, "sig_source").unwrap_or("");
+            let b_src = fs(&b, "sig_source").unwrap_or("");
+            if a_src == "unknown" && b_src == "unknown" {
+                continue;
+            }
+            let (a_ret, a_types, a_argc) = parse_prototype(a_proto.trim_end_matches(';'));
+            let (b_ret, b_types, b_argc) = parse_prototype(b_proto.trim_end_matches(';'));
+            let (a_ret, b_ret) = match (a_ret, b_ret) {
+                (Some(x), Some(y)) => (x, y),
+                _ => continue,
+            };
+            if a_argc.is_none() || a_argc != b_argc || a_types.len() != b_types.len() {
+                continue;
+            }
+            let a_ev = evidence_of(&a);
+            let b_ev = evidence_of(&b);
+            // Placeholder inheritance: one side carries no typed
+            // signature of its own (unknown source or void*
+            // return); adopt the twin's prototype wholesale.
+            let a_placeholder = a_src == "unknown" || a_ret == "void *";
+            let b_placeholder = b_src == "unknown" || b_ret == "void *";
+            // Per-side merged (ret, types): guarded slots keep
+            // each side's own type instead of spreading or
+            // erasing the specific one.
+            let (merged_a, merged_b, mechanism) =
+                if a_placeholder && !b_placeholder && b_src == "inferred" {
+                    (
+                        (b_ret.clone(), b_types.clone()),
+                        (b_ret.clone(), b_types.clone()),
+                        "twin-reconcile-placeholder",
+                    )
+                } else if b_placeholder && !a_placeholder && a_src == "inferred" {
+                    (
+                        (a_ret.clone(), a_types.clone()),
+                        (a_ret.clone(), a_types.clone()),
+                        "twin-reconcile-placeholder",
+                    )
+                } else {
+                    let merge_slot = |x: &str,
+                                      y: &str,
+                                      pos: Option<usize>|
+                     -> (String, String) {
+                        let keep = (x.to_string(), y.to_string());
+                        if x == y {
+                            return keep;
+                        }
+                        if x == "void" || y == "void" {
+                            if retval_use_evidence(&a_ev) || retval_use_evidence(&b_ev) {
+                                let w = if x == "void" { y } else { x };
+                                return (w.to_string(), w.to_string());
+                            }
+                            return keep;
+                        }
+                        if x == "BOOL" || y == "BOOL" {
+                            return keep;
+                        }
+                        let (sx, sy) = match (specificity(x), specificity(y)) {
+                            (Some(sx), Some(sy)) => (sx, sy),
+                            _ => return keep,
+                        };
+                        if sx == sy {
+                            return keep;
+                        }
+                        let (winner, loser_ev) = if sx > sy {
+                            (x, &b_ev)
+                        } else {
+                            (y, &a_ev)
+                        };
+                        if let Some(p) = pos {
+                            if winner != "LONG" && const_scalar_guard(loser_ev, p) {
+                                return keep;
+                            }
+                        }
+                        (winner.to_string(), winner.to_string())
+                    };
+                    let (ra, rb) = merge_slot(&a_ret, &b_ret, None);
+                    let mut ta = Vec::new();
+                    let mut tb = Vec::new();
+                    for (i, (x, y)) in a_types.iter().zip(b_types.iter()).enumerate() {
+                        let (mx, my) = merge_slot(x, y, Some(i));
+                        ta.push(mx);
+                        tb.push(my);
+                    }
+                    ((ra, ta), (rb, tb), "twin-reconcile-merge")
+                };
+            for (m, entry, old_proto, old_ret, old_types, merged) in [
+                (&mod_, &a, &a_proto, &a_ret, &a_types, &merged_a),
+                (&twin_mod, &b, &b_proto, &b_ret, &b_types, &merged_b),
+            ] {
+                let (ret, merged_types) = merged;
+                if ret == old_ret && merged_types == old_types {
+                    continue;
+                }
+                let new_proto = build_prototype_r10(&key, ret, merged_types);
+                if &new_proto == old_proto {
+                    continue;
+                }
+                changes.push(obj(vec![
+                    ("module", Json::str(m)),
+                    ("export", Json::str(&key)),
+                    ("old_prototype", Json::str(old_proto)),
+                    ("new_prototype", Json::str(&new_proto)),
+                    ("mechanism", Json::str(mechanism)),
+                    (
+                        "twin",
+                        Json::str(&format!(
+                            "{}:{key}",
+                            if m == &mod_ { &twin_mod } else { &mod_ }
+                        )),
+                    ),
+                ]));
+                if let Some(e) = results.get_mut(m).and_then(|mm| mm.get_mut(&key)) {
+                    e.set("prototype", Json::str(&new_proto));
+                    if fs(entry, "sig_source") == Some("unknown") {
+                        e.set("sig_source", Json::str("inferred"));
+                    }
+                    let mut ev = evidence_of(e);
+                    let tag = format!("twin-reconcile:{}", &mechanism["twin-reconcile-".len()..]);
+                    if !ev.contains(&tag) {
+                        ev.push(tag);
+                    }
+                    set_evidence(e, ev);
+                }
+            }
+        }
+    }
+    changes
+}
