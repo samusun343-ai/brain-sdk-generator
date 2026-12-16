@@ -48,8 +48,8 @@ fn path_stem(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// `(library, [(name, ordinal, noname)])`
-pub fn parse_def(text: &str) -> (String, Vec<(String, u32, bool)>) {
+/// `(library, [(name, ordinal, noname, data)])`
+pub fn parse_def(text: &str) -> (String, Vec<(String, u32, bool, bool)>) {
     let mut library = String::new();
     let mut exports = Vec::new();
     let mut in_exports = false;
@@ -75,6 +75,7 @@ pub fn parse_def(text: &str) -> (String, Vec<(String, u32, bool)>) {
                             name.to_string(),
                             ordinal,
                             line.contains("NONAME"),
+                            line.split_whitespace().any(|t| t == "DATA"),
                         ));
                     }
                 }
@@ -460,14 +461,14 @@ pub fn verify_kit(
                 defs.len()
             ));
         }
-        let ordinals: HashSet<u32> = defs.iter().map(|(_, o, _)| *o).collect();
+        let ordinals: HashSet<u32> = defs.iter().map(|(_, o, _, _)| *o).collect();
         if ordinals.len() != defs.len() {
             failures.push(format!("{name}: duplicate ordinals in def"));
         }
         new_names
             .entry(name.to_lowercase())
             .or_default()
-            .extend(defs.iter().map(|(n, _, _)| n.clone()));
+            .extend(defs.iter().map(|(n, _, _, _)| n.clone()));
         total_def += defs.len();
         let hdr_text = read_text_lossy(&hdr_path);
         let decls = header_declarations(&hdr_text);
@@ -478,6 +479,58 @@ pub fn verify_kit(
             ));
         }
         total_hdr += decls.len();
+        // Name-set agreement between def and header: a renamed
+        // or swapped declaration passes count checks, so compare
+        // the actual names.  Mangled def names (leading '?')
+        // are declared demangled in the header, and ordinal-only
+        // exports are declared as Ordinal_<n>; both are exempt
+        // in the direction they cannot match.
+        {
+            let decl_set: HashSet<&str> = decls.iter().map(|d| d.as_str()).collect();
+            let def_set: HashSet<&str> =
+                defs.iter().map(|(n, _, _, _)| n.as_str()).collect();
+            let missing: Vec<&str> = defs
+                .iter()
+                .map(|(n, _, _, _)| n.as_str())
+                .filter(|n| !n.starts_with('?') && !decl_set.contains(n))
+                .collect();
+            if !missing.is_empty() {
+                failures.push(format!(
+                    "{name}: def names not declared in header: {:?}",
+                    &missing[..missing.len().min(5)]
+                ));
+            }
+            let extra: Vec<&str> = decls
+                .iter()
+                .map(|d| d.as_str())
+                .filter(|d| !d.starts_with("Ordinal_") && !def_set.contains(d))
+                .collect();
+            // Demangled declarations of mangled exports are the
+            // only legitimate extras; bound them by the mangled
+            // def count.
+            let mangled = defs.iter().filter(|(n, _, _, _)| n.starts_with('?')).count();
+            if extra.len() > mangled {
+                failures.push(format!(
+                    "{name}: header declarations not in def: {:?}",
+                    &extra[..extra.len().min(5)]
+                ));
+            }
+            // DATA agreement: def DATA entries must match the
+            // header's byte-array data declarations.
+            let def_data = defs.iter().filter(|(_, _, _, d)| *d).count();
+            let hdr_data = hdr_text
+                .lines()
+                .filter(|l| {
+                    let l = l.trim();
+                    l.starts_with("extern unsigned char ") && l.contains('[')
+                })
+                .count();
+            if def_data != hdr_data {
+                failures.push(format!(
+                    "{name}: def DATA count {def_data} != header data declarations {hdr_data}"
+                ));
+            }
+        }
         let sig_marks = hdr_text
             .lines()
             .filter(|line| {
@@ -1213,8 +1266,8 @@ pub fn verify_kit(
                 if candidates.is_empty() {
                     let named_old: Vec<&str> = old_exports
                         .iter()
-                        .filter(|(_, _, nn)| !nn)
-                        .map(|(n, _, _)| n.as_str())
+                        .filter(|(_, _, nn, _)| !nn)
+                        .map(|(n, _, _, _)| n.as_str())
                         .collect();
                     if !named_old.is_empty() {
                         let explained = ["dll", "exe", "cpl"].iter().any(
@@ -1238,7 +1291,7 @@ pub fn verify_kit(
                     .get(&json_str(candidates[0].get("name")).to_lowercase())
                     .cloned()
                     .unwrap_or_default();
-                for (oname, _ordinal, _noname) in &old_exports {
+                for (oname, _ordinal, _noname, _data) in &old_exports {
                     checked += 1;
                     if !have.contains(oname) {
                         missing.push(format!(

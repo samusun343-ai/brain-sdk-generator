@@ -498,6 +498,10 @@ impl ModuleContext {
     fn prerequisites(&self) -> &'static str {
         if self.stream_driver.is_some() {
             "stream-driver-registration"
+        } else if self.twin_of.is_some() {
+            // Kernel twin of a user-mode module: same API, the
+            // user-mode copy is the application surface.
+            "kernel-twin-of-user-mode"
         } else if self.kernel_space {
             "unknown"
         } else {
@@ -3992,7 +3996,7 @@ fn context_comment_lines(km: &KitModule, ctx: &ModuleContext) -> Vec<String> {
         lines.push(
             "   reach the driver through its registered device name.".into(),
         );
-    } else if ctx.kernel_space {
+    } else if ctx.kernel_space && ctx.twin_of.is_none() {
         lines.push(
             "   Prerequisites (initialization chain, registration,".into(),
         );
@@ -4254,6 +4258,9 @@ fn module_def(km: &KitModule) -> String {
         } else {
             format!("Ordinal_{} @{} NONAME", exp.ordinal, exp.ordinal)
         };
+        if rexp.export_kind == "data" {
+            line += " DATA";
+        }
         if let Some(forwarder) = &exp.forwarder {
             line += &format!("  ; forwarder to {forwarder}");
         }
