@@ -859,6 +859,28 @@ pub fn choose_arg_type(votes: &BTreeMap<String, i64>) -> &'static str {
     "DWORD"
 }
 
+/// String refinement for an LPVOID-majority parameter: strong
+/// (literal-address) site counts per type -> the string type, when
+/// at least two sites pass a string literal and they are at least
+/// 3% of the strong-address sites.  An LPVOID majority is mostly
+/// generic address evidence (a buffer address loaded from
+/// memory), which swamps the specific string-literal evidence;
+/// the floor keeps incidental string addresses passed to
+/// generic-buffer parameters from refining them.
+pub fn string_refinement(counts: &BTreeMap<String, i64>) -> Option<&'static str> {
+    let total: i64 = counts.values().sum();
+    let (t, n) = ["LPWSTR", "LPSTR"]
+        .iter()
+        .map(|t| (*t, counts.get(*t).copied().unwrap_or(0)))
+        .max_by_key(|(_, n)| *n)
+        .unwrap();
+    if n >= 2 && total > 0 && n * 100 >= total * 3 {
+        Some(t)
+    } else {
+        None
+    }
+}
+
 /// A callsite borrowed from the analyses, with the caller
 /// annotations `_infer_one` needs.  Borrowing instead of cloning
 /// every site (163k Json objects) into sites_by_target is a
@@ -2892,6 +2914,29 @@ pub fn infer_one(
         }
         out
     };
+    // Strong-hint site counts per type at a position (agreeing
+    // sites only), for the string refinement below.
+    let agreeing_strong_counts = |pos: i64| -> BTreeMap<String, i64> {
+        let mut out: BTreeMap<String, i64> = BTreeMap::new();
+        for s in &agreeing {
+            if let Some(v) = site_pos_map(s.site, "arg_strong", pos) {
+                match v {
+                    Json::Arr(items) => {
+                        for it in items {
+                            if let Some(t) = it.as_str() {
+                                *out.entry(t.to_string()).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                    Json::Str(t) => {
+                        *out.entry(t.clone()).or_insert(0) += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    };
     let agreeing_consts = |pos: i64| -> BTreeMap<String, i64> {
         let mut consts: BTreeMap<String, i64> = BTreeMap::new();
         for s in &agreeing {
@@ -2904,6 +2949,7 @@ pub fn infer_one(
         consts
     };
     let mut strong_adopted = false;
+    let mut string_refined = false;
     let mut deref_adopted = false;
     let mut transfer_deref_adopted = false;
     let mut const1_refuted = false;
@@ -2940,6 +2986,12 @@ pub fn infer_one(
                         strong_adopted = true;
                         break;
                     }
+                }
+            }
+            if arg_types[&pos] == "LPVOID" {
+                if let Some(t) = string_refinement(&agreeing_strong_counts(pos)) {
+                    arg_types.insert(pos, t.to_string());
+                    string_refined = true;
                 }
             }
         }
@@ -2981,6 +3033,9 @@ pub fn infer_one(
     }
     if strong_adopted {
         evidence.push("callsites:addr-literal".to_string());
+    }
+    if string_refined {
+        evidence.push("callsites:string-refine".to_string());
     }
     if deref_adopted {
         evidence.push("owncode:deref-ptr".to_string());

@@ -524,9 +524,17 @@ fn callsite_evidence(
     };
     let mut written: BTreeMap<i64, usize> = BTreeMap::new();
     let mut stack_offs: BTreeSet<i64> = BTreeSet::new();
-    let mut stack_writers: BTreeMap<i64, i64> = BTreeMap::new();
+    // Stack offset -> (source register, index of the store).  The
+    // store index matters: a stack argument's type evidence is the
+    // last write to the source register *before that store*, not
+    // the last write before the call.  Compilers reuse one scratch
+    // register to fill several stack slots, so keying every slot
+    // to the register's final value copies the final slot's type
+    // (e.g. a string literal address) onto earlier scalar slots.
+    let mut stack_writers: BTreeMap<i64, (i64, usize)> = BTreeMap::new();
     let mut window: Vec<(String, String)> = Vec::new();
     let lo = idx.saturating_sub(18);
+    let mut window_lo = idx;
     for j in (lo..idx).rev() {
         let (off, raw_mnemonic, op_str, _sz) = &insns[j];
         if let Some(floor) = floor_rva {
@@ -550,7 +558,7 @@ fn callsite_evidence(
                                 rest.bytes().take_while(|b| b.is_ascii_digit()).count();
                             if digits > 0 && rest[digits..].trim_start().starts_with(',') {
                                 if let Ok(n) = rest[..digits].parse::<i64>() {
-                                    stack_writers.insert(imm, n);
+                                    stack_writers.insert(imm, (n, j));
                                 }
                             }
                         }
@@ -561,6 +569,7 @@ fn callsite_evidence(
         for r in dest_regs(mnemonic, op_str) {
             written.entry(r as i64).or_insert(j);
         }
+        window_lo = j;
         window.push((mnemonic.to_string(), op_str.clone()));
         if is_prologue_tuple(mnemonic, op_str) {
             break;
@@ -624,14 +633,25 @@ fn callsite_evidence(
                 continue;
             }
             let pos = 4 + off / 4;
-            let reg = match stack_writers.get(off) {
-                Some(r) => *r,
+            let (reg, store_idx) = match stack_writers.get(off) {
+                Some(v) => *v,
                 None => continue,
             };
-            if !written.contains_key(&reg) || Some(reg) == dispatch_reg {
+            if Some(reg) == dispatch_reg {
                 continue;
             }
-            record(&mut cs, pos, written[&reg]);
+            // Last write to the source register before the store
+            // (see stack_writers).  No such write in the window
+            // means the value came from outside it: no evidence,
+            // rather than the register's unrelated final value.
+            let writer = (window_lo..store_idx).rev().find(|&j| {
+                dest_regs(base_mnemonic(&insns[j].1), &insns[j].2)
+                    .iter()
+                    .any(|r| *r as i64 == reg)
+            });
+            if let Some(j) = writer {
+                record(&mut cs, pos, j);
+            }
         }
     } else if stack_n > 0 {
         cs.argc = Some(4 + stack_n);

@@ -45,3 +45,31 @@ fn infer_signatures_empty_and_stub() {
         .expect("Foo entry");
     assert!(entry.get("prototype").and_then(|v| v.as_str()).is_some());
 }
+
+#[test]
+fn string_refinement_thresholds() {
+    use wince_core::infer::string_refinement;
+    let counts = |pairs: &[(&str, i64)]| -> BTreeMap<String, i64> {
+        pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    };
+    // Specific string evidence swamped by generic addresses.
+    assert_eq!(
+        string_refinement(&counts(&[("LPVOID", 62), ("LPWSTR", 13)])),
+        Some("LPWSTR")
+    );
+    assert_eq!(
+        string_refinement(&counts(&[("LPVOID", 53), ("LPSTR", 4)])),
+        Some("LPSTR")
+    );
+    // Incidental string address to a generic buffer: below floor.
+    assert_eq!(
+        string_refinement(&counts(&[("LPVOID", 157), ("LPWSTR", 2)])),
+        None
+    );
+    // A single site is not enough.
+    assert_eq!(
+        string_refinement(&counts(&[("LPVOID", 3), ("LPWSTR", 1)])),
+        None
+    );
+    assert_eq!(string_refinement(&counts(&[])), None);
+}
