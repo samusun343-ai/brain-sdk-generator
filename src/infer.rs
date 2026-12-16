@@ -2940,6 +2940,7 @@ pub fn infer_one(
     // pairing evidence for a handle return.
     let mut flow_args = 0i64;
     let mut flow_destroyed = 0i64;
+    let mut destroyer_kinds: BTreeMap<String, i64> = BTreeMap::new();
     for s in sites {
         for f in farr(s.site, "retval_flow") {
             if let Some(a) = f.as_arr() {
@@ -2949,6 +2950,7 @@ pub fn infer_one(
                     let consumer = resolve_ordinal_key(dll, consumer, by_dll_ord);
                     if destruction_verb(&consumer) {
                         flow_destroyed += 1;
+                        *destroyer_kinds.entry(consumer).or_insert(0) += 1;
                     }
                 }
             }
@@ -2959,6 +2961,15 @@ pub fn infer_one(
     }
     if flow_destroyed > 0 {
         evidence.push(format!("retval:destroyed-{flow_destroyed}"));
+        // Concentration of the destruction pairing: a real
+        // handle flows into one or two destroyer kinds, while a
+        // scalar that merely reaches destroyers through reused
+        // registers scatters across many.
+        let top = destroyer_kinds.values().copied().max().unwrap_or(0);
+        evidence.push(format!(
+            "retval:destroyer-kinds-{}-top-{top}",
+            destroyer_kinds.len()
+        ));
     }
     // Per-position types.
     let mut arg_types: BTreeMap<i64, String> = BTreeMap::new();
@@ -3140,7 +3151,7 @@ pub fn infer_one(
             arg_types.insert(pos, chosen.to_string());
             if arg_types[&pos] == "DWORD" {
                 let strong = agreeing_strong(pos);
-                for t in ["LPWSTR", "LPSTR", "LPVOID"] {
+                for t in ["LPWSTR", "LPSTR", "FARPROC", "LPVOID"] {
                     // A literal address passed to a parameter the
                     // body uses as a scalar does not make it a
                     // pointer (options/flags slots); string
@@ -3159,6 +3170,23 @@ pub fn infer_one(
                 if let Some(t) = string_refinement(&agreeing_strong_counts(pos)) {
                     arg_types.insert(pos, t.to_string());
                     string_refined = true;
+                }
+            }
+            // Constant-set evidence for a DWORD slot: only the
+            // literal values 0 and 1 ever passed (both seen) is
+            // the boolean-parameter pattern.  Recorded as
+            // evidence for now; typing from it needs the body
+            // test pattern as a second witness.
+            if arg_types[&pos] == "DWORD" {
+                let consts = agreeing_consts(pos);
+                if consts.len() == 2
+                    && consts.contains_key("const:0")
+                    && consts.contains_key("const:1")
+                {
+                    evidence.push(format!(
+                        "arg{pos}:bool-consts-{}-{}",
+                        consts["const:0"], consts["const:1"]
+                    ));
                 }
             }
         }
@@ -3230,21 +3258,24 @@ pub fn infer_one(
     };
     let mut ret = ret_known.unwrap_or("DWORD");
     // Handle return: a generation-verb function whose return
-    // value is checked against NULL, stored, and flows into a
-    // destruction-verb consumer at at least two sites and at
-    // least 2% of its agreeing call sites.  The flow pairing
-    // is what separates a handle from a BOOL/HRESULT return
-    // with the same verb shape: those are checked and stored
-    // too, but never destroyed.  The rate floor drops
-    // incidental alias flows (a length/count value that
-    // happens to reach a destroyer through a reused register).
+    // value is stored and flows into a destruction-verb
+    // consumer at at least two sites and at least 2% of its
+    // agreeing call sites.  The flow pairing is what
+    // separates a handle from a BOOL/HRESULT return with the
+    // same verb shape: those are stored too, but never
+    // destroyed.  A NULL check is not required: GDI-style
+    // handles are commonly stored and destroyed without one,
+    // and file-style handles are checked against -1 instead;
+    // requiring checked-null lost exactly those.  The rate
+    // floor drops incidental alias flows (a length/count
+    // value that happens to reach a destroyer through a
+    // reused register).
     if ret == "DWORD"
         && flow_destroyed >= 2
         && flow_destroyed * 50 >= n_arg_sites.max(1)
         && ["Create", "Open", "Load", "FindFirst", "Begin"]
             .iter()
             .any(|v| key.starts_with(v))
-        && sites.iter().any(|s| fb(s.site, "retval_checked_null"))
         && sites.iter().any(|s| fb(s.site, "retval_stored"))
     {
         ret = "HANDLE";

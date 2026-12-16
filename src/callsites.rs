@@ -201,6 +201,19 @@ fn section_containing(pe: &PEFile, rva: i64) -> bool {
     })
 }
 
+/// A literal address landing in an executable section is a code
+/// pointer (callback), not a generic data pointer.  The low bit
+/// is the Thumb state bit, not part of the address.
+fn code_section_containing(pe: &PEFile, rva: i64) -> bool {
+    let rva = rva & !1;
+    pe.sections.iter().any(|s| {
+        let span = s.raw_size.max(s.virtual_size) as i64;
+        s.characteristics & 0x2000_0000 != 0
+            && s.virtual_address as i64 <= rva
+            && rva < s.virtual_address as i64 + span
+    })
+}
+
 /// `_string_at_rva`: Some(true) = utf16, Some(false) = ascii.
 fn string_at_rva(pe: &PEFile, data: &[u8], rva: i64) -> Option<bool> {
     if rva < 0 {
@@ -287,6 +300,7 @@ fn arg_setup_hint(
     j: usize,
     is_thumb: bool,
     base_rva: i64,
+    func_starts: &BTreeSet<i64>,
 ) -> (Option<&'static str>, bool, Option<String>) {
     let (off, raw_mne, op_str, _sz) = &insns[j];
     if raw_mne == "ldr" && op_str.contains("[pc") {
@@ -302,8 +316,23 @@ fn arg_setup_hint(
             if let Some(utf16) = string_at_rva(pe, data, val_rva) {
                 return (Some(if utf16 { "LPWSTR" } else { "LPSTR" }), true, None);
             }
+            // Code-section residence alone is not enough: ROM
+            // text sections also hold string literals and
+            // constant data.  A callback address lands exactly
+            // on a known function start.
+            if code_section_containing(pe, val_rva)
+                && func_starts.contains(&(val_rva & !1))
+            {
+                return (Some("FARPROC"), true, None);
+            }
             if section_containing(pe, val_rva) {
                 return (Some("LPVOID"), true, None);
+            }
+            // A literal-pool word outside every section is a
+            // constant value; keep the value, not just its
+            // existence, so constant-set evidence survives.
+            if let Some(w) = word {
+                return (Some("DWORD"), false, Some(format!("const:{w}")));
             }
             return (Some("DWORD"), false, None);
         }
@@ -326,10 +355,7 @@ fn arg_setup_hint(
             if mne == "mvn" {
                 imm = (!imm as u32) as i32 as i64;
             }
-            if imm == 0 || imm == 1 {
-                return (Some("DWORD"), false, Some(format!("const:{imm}")));
-            }
-            return (Some("DWORD"), false, Some("const".into()));
+            return (Some("DWORD"), false, Some(format!("const:{}", imm as u32)));
         }
     }
     (hint, false, None)
@@ -529,6 +555,7 @@ fn callsite_evidence(
     base_rva: i64,
     floor_rva: Option<i64>,
     is_tail: bool,
+    func_starts: &BTreeSet<i64>,
 ) -> CallSite {
     let mut cs = CallSite {
         target_dll: target.0.clone(),
@@ -607,7 +634,7 @@ fn callsite_evidence(
         .collect();
     let record = |cs: &mut CallSite, pos: i64, j: usize| {
         let (hint, strong, const_kind) =
-            arg_setup_hint(pe, data, insns, j, is_thumb, base_rva);
+            arg_setup_hint(pe, data, insns, j, is_thumb, base_rva, func_starts);
         if let Some(hint) = hint {
             *cs.arg_types
                 .entry(pos)
@@ -1017,6 +1044,7 @@ pub fn scan_callsites(
                 base_rva,
                 floor_rva,
                 mnemonic == "b",
+                func_starts,
             );
             if mnemonic == "b" && cs.argc.is_none() {
                 continue;
