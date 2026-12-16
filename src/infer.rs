@@ -3975,6 +3975,220 @@ fn infer_signatures_renamed(
     (results, joint_stats)
 }
 
+/// Return typing from consumer-side flow: when a placeholder
+/// return value repeatedly flows into argument positions that
+/// are already typed HANDLE / BOOL / FARPROC / string-pointer,
+/// the consumer positions are a second witness for the
+/// producer's return type.  This is the reverse direction of
+/// the handle/BOOL argument-flow rules below; it runs first so
+/// consumer types it reads are not themselves flow-derived in
+/// the same pass.  Gates: the dominant typed consumer class
+/// has at least two inflows and at least half of all typed
+/// inflows, and return-use counter-evidence vetoes classes it
+/// contradicts (small-constant comparisons and boolish bodies
+/// veto pointer-like classes; dereference/destruction veto
+/// BOOL; a called return vetoes everything but FARPROC).
+/// LPVOID consumers are deliberately not a class: generic
+/// pointer parameters also carry scalars.
+pub fn apply_return_flow_typing(results: &mut Json, analyses: &[Json]) -> Vec<Json> {
+    fn consumer_class(t: &str) -> Option<&'static str> {
+        match t {
+            "HANDLE" => Some("HANDLE"),
+            "BOOL" => Some("BOOL"),
+            "FARPROC" => Some("FARPROC"),
+            "LPWSTR" | "LPCWSTR" | "LPCTSTR" => Some("LPWSTR"),
+            "LPSTR" | "LPCSTR" => Some("LPSTR"),
+            _ => None,
+        }
+    }
+    fn cmp_consts(ev: &[String]) -> Vec<(i64, i64)> {
+        let mut out = Vec::new();
+        for t in ev {
+            let Some(rest) = t.strip_prefix("retval:cmp-") else {
+                continue;
+            };
+            for part in rest.split(',') {
+                if let Some((v, n)) = part.split_once('x') {
+                    if let (Ok(v), Ok(n)) = (v.parse::<i64>(), n.parse::<i64>()) {
+                        out.push((v, n));
+                    }
+                }
+            }
+        }
+        out
+    }
+    let mut by_dll_ord: HashMap<(String, i64), &Json> = HashMap::new();
+    for a in analyses {
+        let module = fs(a, "module").unwrap_or("").to_string();
+        for e in farr(a, "exports") {
+            if let Some(ord) = fi(e, "ordinal") {
+                by_dll_ord.insert((module.clone(), ord), e);
+            }
+        }
+    }
+    // producer -> (total inflow, typed inflow by class,
+    // distinct consumer exports by class)
+    type FlowStats = (
+        i64,
+        BTreeMap<&'static str, i64>,
+        BTreeMap<&'static str, BTreeSet<(String, String)>>,
+    );
+    let mut outflow: BTreeMap<(String, String), FlowStats> = BTreeMap::new();
+    for a in analyses {
+        for cs in farr(a, "callsites") {
+            let dll = fs(cs, "target_dll").unwrap_or("").to_lowercase();
+            if dll.is_empty() {
+                continue;
+            }
+            let producer =
+                resolve_ordinal_key(&dll, fs(cs, "target_key").unwrap_or(""), &by_dll_ord);
+            for f in farr(cs, "retval_flow") {
+                let arr = match f.as_arr() {
+                    Some(arr) if arr.len() >= 3 => arr,
+                    _ => continue,
+                };
+                let cdll = arr[0].as_str().unwrap_or("").to_lowercase();
+                let consumer_raw = arr[1].as_str().unwrap_or("");
+                let pos = match arr[2].as_i64() {
+                    Some(p) if p >= 0 => p,
+                    _ => continue,
+                };
+                if cdll.is_empty() || consumer_raw.is_empty() {
+                    continue;
+                }
+                let consumer = resolve_ordinal_key(&cdll, consumer_raw, &by_dll_ord);
+                let entry = outflow
+                    .entry((dll.clone(), producer.clone()))
+                    .or_insert_with(|| (0, BTreeMap::new(), BTreeMap::new()));
+                entry.0 += 1;
+                let consumer_type = results
+                    .get(&cdll)
+                    .and_then(|m| m.get(&consumer))
+                    .and_then(|e| fs(e, "prototype"))
+                    .and_then(|p| {
+                        let (_ret, types, argc) =
+                            parse_prototype(p.trim_end_matches(';'));
+                        argc.and_then(|a| {
+                            if (pos as usize) < a {
+                                types.get(pos as usize).cloned()
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                if let Some(class) = consumer_type.as_deref().and_then(consumer_class) {
+                    *entry.1.entry(class).or_insert(0) += 1;
+                    entry
+                        .2
+                        .entry(class)
+                        .or_default()
+                        .insert((cdll.clone(), consumer.clone()));
+                }
+            }
+        }
+    }
+    let mut changes = Vec::new();
+    for ((module, key), (total, typed, consumers)) in outflow {
+        let typed_total: i64 = typed.values().sum();
+        let Some((&class, &count)) = typed.iter().max_by_key(|(_, n)| **n) else {
+            continue;
+        };
+        if count < 2 || count * 2 < typed_total {
+            continue;
+        }
+        let distinct = consumers.get(class).map(|s| s.len() as i64).unwrap_or(0);
+        // A single consumer export can be a register-reuse
+        // artifact repeated at many callsites, and a typed
+        // inflow that is a tiny share of all inflows is the
+        // same artifact against a scalar producer; both shapes
+        // produced false string returns in measurement.
+        if distinct < 2 || count * 5 < total {
+            continue;
+        }
+        let Some(entry) = results.get(&module).and_then(|m| m.get(&key)).cloned() else {
+            continue;
+        };
+        if fs(&entry, "export_kind") == Some("data") {
+            continue;
+        }
+        let proto = fs(&entry, "prototype").unwrap_or("").to_string();
+        let (ret, _types, _argc) = parse_prototype(proto.trim_end_matches(';'));
+        let Some(ret) = ret else { continue };
+        if ret != "DWORD" && ret != "void *" {
+            continue;
+        }
+        let ev = evidence_of(&entry);
+        let has = |tag: &str| ev.iter().any(|t| t == tag);
+        let has_prefix = |prefix: &str| ev.iter().any(|t| t.starts_with(prefix));
+        let cmps = cmp_consts(&ev);
+        let cmp_small_nonzero = cmps
+            .iter()
+            .any(|(v, n)| *n > 0 && *v > 0 && *v <= 65535);
+        let cmp_zero: i64 = cmps
+            .iter()
+            .filter(|(v, _)| *v == 0)
+            .map(|(_, n)| *n)
+            .sum();
+        let boolish = has("owncode:returns-boolish");
+        let checked_null = has("retval:checked-null");
+        let checked_minus1 = has("retval:checked-minus1");
+        let used_ptr = has("retval:used-ptr");
+        let destroyed = has_prefix("retval:destroyed-");
+        let called = has_prefix("retval:called-");
+        let supported = match class {
+            "HANDLE" => {
+                !boolish
+                    && !cmp_small_nonzero
+                    && !called
+                    && (checked_null || checked_minus1 || used_ptr || destroyed)
+            }
+            "BOOL" => {
+                !used_ptr
+                    && !destroyed
+                    && !checked_minus1
+                    && !called
+                    && (boolish || cmp_zero >= 2)
+            }
+            "FARPROC" => !boolish && !cmp_small_nonzero && (called || count >= 3),
+            "LPWSTR" | "LPSTR" => {
+                !boolish
+                    && !cmp_small_nonzero
+                    && !checked_minus1
+                    && !called
+                    && !destroyed
+                    && (checked_null || used_ptr || count >= 3)
+            }
+            _ => false,
+        };
+        if !supported {
+            continue;
+        }
+        let new_proto = if let Some(rest) = proto.strip_prefix("void *") {
+            format!("{class} {rest}")
+        } else {
+            format!("{class}{}", &proto["DWORD".len()..])
+        };
+        changes.push(obj(vec![
+            ("module", Json::str(&module)),
+            ("export", Json::str(&key)),
+            ("old_prototype", Json::str(&proto)),
+            ("new_prototype", Json::str(&new_proto)),
+            ("typed_inflow", Json::int(count)),
+            ("typed_total", Json::int(typed_total)),
+            ("total_inflow", Json::int(total)),
+            ("distinct_consumers", Json::int(distinct)),
+            ("mechanism", Json::str("return-flow-typing")),
+        ]));
+        if let Some(e) = results.get_mut(&module).and_then(|m| m.get_mut(&key)) {
+            e.set("prototype", Json::str(&new_proto));
+            let mut ev = evidence_of(e);
+            ev.push(format!("retval:flow-type-{class}-{count}"));
+            set_evidence(e, ev);
+        }
+    }
+    changes
+}
+
 /// Handle-argument typing from return-value flow: a consumer
 /// argument position that repeatedly receives the return value
 /// of HANDLE-typed producers is itself a handle.  This is the

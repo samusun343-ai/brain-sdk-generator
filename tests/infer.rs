@@ -187,3 +187,33 @@ fn bool_arg_flow_and_forward_witness() {
     assert_eq!(proto("EnumUse"), "DWORD EnumUse(DWORD a0);");
     assert_eq!(proto("Wrap"), "DWORD Wrap(BOOL a0);");
 }
+
+#[test]
+fn return_flow_typing_from_typed_consumers() {
+    use wince_core::infer::apply_return_flow_typing;
+    let mut results = Json::parse(
+        r#"{"x.dll":{
+          "Make":{"prototype":"DWORD Make(void);","sig_source":"inferred","sig_confidence":"medium","sig_evidence":["retval:checked-null","retval:stored"]},
+          "Status":{"prototype":"DWORD Status(void);","sig_source":"inferred","sig_confidence":"medium","sig_evidence":["retval:checked-null","retval:stored","retval:cmp-0x2,1x3"]},
+          "UseH":{"prototype":"DWORD UseH(HANDLE a0);","sig_source":"inferred","sig_confidence":"medium","sig_evidence":[]},
+          "UseH2":{"prototype":"DWORD UseH2(HANDLE a0);","sig_source":"inferred","sig_confidence":"medium","sig_evidence":[]}}}"#,
+    )
+    .unwrap();
+    let analyses = vec![Json::parse(
+        r#"{"module":"x.dll",
+            "exports":[{"key":"Make","ordinal":1},{"key":"Status","ordinal":2},{"key":"UseH","ordinal":3},{"key":"UseH2","ordinal":4}],
+            "callsites":[
+              {"target_dll":"x.dll","target_key":"Make","retval_flow":[["x.dll","UseH",0],["x.dll","UseH2",0]]},
+              {"target_dll":"x.dll","target_key":"Status","retval_flow":[["x.dll","UseH",0],["x.dll","UseH2",0]]}]}"#,
+    )
+    .unwrap()];
+    let changes = apply_return_flow_typing(&mut results, &analyses);
+    assert_eq!(changes.len(), 1);
+    let proto = |k: &str| {
+        results.get("x.dll").and_then(|m| m.get(k))
+            .and_then(|e| e.get("prototype")).and_then(|v| v.as_str()).unwrap().to_string()
+    };
+    assert_eq!(proto("Make"), "HANDLE Make(void);");
+    // Small-constant comparison vetoes the handle reading.
+    assert_eq!(proto("Status"), "DWORD Status(void);");
+}

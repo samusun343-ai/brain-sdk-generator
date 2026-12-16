@@ -17,7 +17,7 @@ use crate::extras::{collect_extra_modules, global_va_map_and_ce_version, ExtraMo
 use crate::final_witness::{CallSite as FwCallSite, FwInputs};
 use crate::infer::{
     analysis_json, apply_bool_arg_flow, apply_bool_forward_witness,
-    apply_bool_return, apply_handle_arg_flow,
+    apply_bool_return, apply_handle_arg_flow, apply_return_flow_typing,
     apply_placeholder_twin_transfer,
     apply_twin_transfer_rule, evidence_of,
     farr, fi, fs, is_jumpthrough_stub, norm_type, obj, set_evidence,
@@ -2555,6 +2555,16 @@ pub fn run_inference(
                 })
                 .collect()
         });
+    // Return typing from typed consumer positions first, so
+    // the consumer types it reads are not flow-derived in the
+    // same pass; the argument-flow rules below can then use
+    // the newly typed producers.
+    let return_flow_changes = apply_return_flow_typing(&mut results, &layer_analyses);
+    progress(&format!(
+        "return-flow-typing: {} returns typed",
+        return_flow_changes.len()
+    ));
+    write_changes(out_dir, "return-flow-typing-changes.json", &return_flow_changes);
     // Handle-argument typing from HANDLE-producer flow (needs
     // the callsite analyses; twin reconciliation afterwards
     // spreads the specific type to the twin copy).
