@@ -16,7 +16,8 @@ use crate::dispatch::OwncodeMap;
 use crate::extras::{collect_extra_modules, global_va_map_and_ce_version, ExtraModule};
 use crate::final_witness::{CallSite as FwCallSite, FwInputs};
 use crate::infer::{
-    analysis_json, apply_handle_arg_flow, apply_placeholder_twin_transfer,
+    analysis_json, apply_bool_return, apply_handle_arg_flow,
+    apply_placeholder_twin_transfer,
     apply_twin_transfer_rule, evidence_of,
     farr, fi, fs, is_jumpthrough_stub, norm_type, obj, set_evidence,
 };
@@ -2527,6 +2528,12 @@ pub fn run_inference(
 
     // Late twin reconciliation: slot-wise specificity merge of
     // user/kernel twin prototypes (see layers_twin).
+    let bool_return_changes = apply_bool_return(&mut results);
+    progress(&format!(
+        "bool-return: {} returns typed",
+        bool_return_changes.len()
+    ));
+    write_changes(out_dir, "bool-return-changes.json", &bool_return_changes);
     let twin_reconcile_changes = apply_twin_reconcile(&mut results);
     progress(&format!(
         "twin-reconcile: {} entries reconciled",

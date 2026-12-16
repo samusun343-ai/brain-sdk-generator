@@ -527,6 +527,15 @@ pub fn analysis_json(a: &ModuleAnalysis) -> Json {
                                 Json::Bool(cs.retval_called),
                             ),
                             (
+                                "retval_cmp_consts",
+                                Json::Arr(
+                                    cs.retval_cmp_consts
+                                        .iter()
+                                        .map(|v| Json::int(*v))
+                                        .collect(),
+                                ),
+                            ),
+                            (
                                 "retval_flow",
                                 Json::Arr(
                                     cs.retval_flow
@@ -2954,6 +2963,23 @@ pub fn infer_one(
     if fb(own, "returns_boolish") {
         evidence.push("owncode:returns-boolish".to_string());
     }
+    {
+        let mut cmp_consts: BTreeMap<i64, i64> = BTreeMap::new();
+        for s in sites {
+            for v in farr(s.site, "retval_cmp_consts") {
+                if let Some(v) = v.as_i64() {
+                    *cmp_consts.entry(v).or_insert(0) += 1;
+                }
+            }
+        }
+        if !cmp_consts.is_empty() {
+            let parts: Vec<String> = cmp_consts
+                .iter()
+                .map(|(v, n)| format!("{v}x{n}"))
+                .collect();
+            evidence.push(format!("retval:cmp-{}", parts.join(",")));
+        }
+    }
     // Return-value flow into a consumer argument (see
     // callsites::track_retval_flow).  A flow into a
     // destruction-verb consumer is generation/destruction
@@ -3925,6 +3951,97 @@ pub fn apply_handle_arg_flow(results: &mut Json, analyses: &[Json]) -> Vec<Json>
             let mut ev = evidence_of(e);
             ev.push(format!("arg{pos}:handle-flow-{handle_in}"));
             set_evidence(e, ev);
+        }
+    }
+    changes
+}
+
+/// BOOL return typing from two independent witnesses: the
+/// body returns boolish values (0/1-shaped) AND callers
+/// compare the return against 0 only, at least twice, with
+/// no counter-evidence (stored, flowed into an argument,
+/// destroyed, dereferenced, compared against -1, or called
+/// through).  Either witness alone is weak: boolish bodies
+/// include status/count returns, and a single zero test
+/// fits pointers and sizes.
+pub fn apply_bool_return(results: &mut Json) -> Vec<Json> {
+    let mut changes = Vec::new();
+    let modules: Vec<String> = match results {
+        Json::Obj(m) => m.iter().map(|(k, _)| k.clone()).collect(),
+        _ => return changes,
+    };
+    for module in modules {
+        let keys: Vec<String> = match results.get(&module) {
+            Some(Json::Obj(m)) => m.iter().map(|(k, _)| k.clone()).collect(),
+            _ => continue,
+        };
+        for key in keys {
+            let Some(e) = results.get(&module).and_then(|m| m.get(&key)) else {
+                continue;
+            };
+            if fs(e, "export_kind") == Some("data") {
+                continue;
+            }
+            let proto = fs(e, "prototype").unwrap_or("").to_string();
+            let (ret, _types, _argc) =
+                parse_prototype(proto.trim_end_matches(';'));
+            if ret.as_deref() != Some("DWORD") {
+                continue;
+            }
+            let ev = evidence_of(e);
+            if !ev.iter().any(|t| t == "owncode:returns-boolish") {
+                continue;
+            }
+            if ev.iter().any(|t| {
+                t.starts_with("retval:stored")
+                    || t.starts_with("retval:flow")
+                    || t.starts_with("retval:destroyed")
+                    || t.starts_with("retval:used-ptr")
+                    || t.starts_with("retval:checked-minus1")
+                    || t.starts_with("retval:called")
+            }) {
+                continue;
+            }
+            // retval:cmp-<v>x<n>[,<v>x<n>...]: only 0, total >= 2.
+            let mut cmp_total = 0i64;
+            let mut cmp_only_zero = true;
+            let mut saw_cmp = false;
+            for t in &ev {
+                let Some(rest) = t.strip_prefix("retval:cmp-") else {
+                    continue;
+                };
+                saw_cmp = true;
+                for part in rest.split(',') {
+                    let Some((v, n)) = part.split_once('x') else {
+                        cmp_only_zero = false;
+                        continue;
+                    };
+                    if v != "0" {
+                        cmp_only_zero = false;
+                    }
+                    cmp_total += n.parse::<i64>().unwrap_or(0);
+                }
+            }
+            if !saw_cmp || !cmp_only_zero || cmp_total < 2 {
+                continue;
+            }
+            let new_proto = format!("BOOL{}", &proto["DWORD".len()..]);
+            changes.push(obj(vec![
+                ("module", Json::str(&module)),
+                ("export", Json::str(&key)),
+                ("old_prototype", Json::str(&proto)),
+                ("new_prototype", Json::str(&new_proto)),
+                ("cmp_zero_count", Json::int(cmp_total)),
+                ("mechanism", Json::str("bool-return")),
+            ]));
+            if let Some(e) =
+                results.get_mut(&module).and_then(|m| m.get_mut(&key))
+            {
+                e.set("prototype", Json::str(&new_proto));
+                let mut ev = evidence_of(e);
+                ev.push("retval:bool-return".to_string());
+                set_evidence(e, ev);
+            }
         }
     }
     changes

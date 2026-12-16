@@ -38,6 +38,13 @@ pub struct CallSite {
     /// The return value is compared against -1 (the
     /// INVALID_HANDLE_VALUE pattern) shortly after the call.
     pub retval_checked_minus1: bool,
+    /// Constants the return value is compared against
+    /// (cmp/cmn immediate, cmn negated): the census that
+    /// distinguishes BOOL (only 0), HRESULT-style (0 and
+    /// sign), enum/status (several small values) and
+    /// sentinel patterns.  checked_null alone fires on any
+    /// cmp r0, so this is the precise form.
+    pub retval_cmp_consts: Vec<i64>,
     /// The caller calls through the returned value (blx/bx on
     /// a register holding it): a function-pointer return.
     pub retval_called: bool,
@@ -716,6 +723,11 @@ fn callsite_evidence(
         let mnemonic = base_mnemonic(raw_mnemonic);
         if matches!(mnemonic, "cmp" | "tst" | "teq") && op_str.starts_with("r0") {
             cs.retval_checked_null = true;
+            if mnemonic == "cmp" {
+                if let Some(v) = parse_imm(op_str) {
+                    cs.retval_cmp_consts.push(v);
+                }
+            }
         } else if matches!(mnemonic, "beq" | "bne" | "bhi" | "blo" | "bcs" | "bcc")
             && j <= idx + 3
         {
@@ -1152,6 +1164,11 @@ fn track_retval_flow(
                 if let Some(r) = reg_num(first) {
                     if alias.contains(&r) {
                         let imm = parse_imm(op_str);
+                        if let Some(v) = imm {
+                            sites[*site_idx]
+                                .retval_cmp_consts
+                                .push(if mnemonic == "cmn" { -v } else { v });
+                        }
                         if (mnemonic == "cmp" && imm == Some(-1))
                             || (mnemonic == "cmn" && imm == Some(1))
                         {
