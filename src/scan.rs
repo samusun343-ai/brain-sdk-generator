@@ -42,6 +42,11 @@ pub struct OwnCode {
     pub arg_deref: Vec<u8>,
     pub arg_deref_subidx: Vec<u8>,
     pub stack_ptr: Vec<i64>,
+    /// Parameter positions the body uses as a scalar (shift,
+    /// logical op, multiply, or compare against a nonzero
+    /// constant), as opposed to dereferencing it.  Register
+    /// args are 0..3, stack args 4+slot.
+    pub arg_arith: Vec<i64>,
     pub stack_sources: Vec<String>,
     pub rbw_regs: Vec<u8>,
     pub is_tailcall_alias: bool,
@@ -539,6 +544,7 @@ fn scan_body(
     let mut arg_deref: BTreeSet<u8> = BTreeSet::new();
     let mut arg_deref_subidx: BTreeSet<u8> = BTreeSet::new();
     let mut stack_ptr: BTreeSet<i64> = BTreeSet::new();
+    let mut arg_arith: BTreeSet<i64> = BTreeSet::new();
     let mut stack_loaded: HashMap<u8, i64> = HashMap::new();
     let mut spill_loaded: HashMap<u8, u8> = HashMap::new();
     let mut copy_of: HashMap<u8, u8> = HashMap::new();
@@ -1197,6 +1203,36 @@ fn scan_body(
                 }
             }
         }
+        // Scalar use of a parameter: shifts, logical ops,
+        // multiplies and compares against a nonzero constant
+        // operate on the value itself (coordinates, flags,
+        // double halves in soft-float helpers), where a pointer
+        // or handle is dereferenced, stored or compared to NULL.
+        // Add/subtract are excluded: pointer arithmetic is
+        // common.  Origins mirror the arg_deref tracking above.
+        let scalar_use = matches!(
+            mnemonic,
+            "lsl" | "lsr" | "asr" | "ror" | "and" | "orr" | "eor" | "bic"
+                | "mul" | "mla" | "umull" | "smull" | "umlal" | "smlal"
+                | "clz" | "rev" | "rev16" | "sxtb" | "sxth" | "uxtb" | "uxth"
+        ) || (matches!(mnemonic, "cmp" | "cmn" | "tst" | "teq")
+            && parse_imm(op_str).map(|v| v != 0).unwrap_or(false));
+        if scalar_use {
+            for r in &reads {
+                if !written_before.contains(r) && *r <= 3 {
+                    arg_arith.insert(*r as i64);
+                }
+                if let Some(v) = stack_loaded.get(r) {
+                    arg_arith.insert(4 + *v);
+                }
+                if let Some(v) = spill_loaded.get(r) {
+                    arg_arith.insert(*v as i64);
+                }
+                if let Some(v) = copy_of.get(r) {
+                    arg_arith.insert(*v as i64);
+                }
+            }
+        }
         let mut copy_set: HashSet<u8> = HashSet::new();
         if matches!(mnemonic, "mov" | "movs") {
             if let Some((dst_r, src_r)) = reg_reg_exact(op_str) {
@@ -1489,6 +1525,7 @@ fn scan_body(
     oc.arg_deref = arg_deref.into_iter().collect();
     oc.arg_deref_subidx = arg_deref_subidx.into_iter().collect();
     oc.stack_ptr = stack_ptr.into_iter().collect();
+    oc.arg_arith = arg_arith.into_iter().collect();
     oc.stack_sources = stack_sources.into_iter().collect();
     if let Some(m) = read_before_write.iter().max() {
         oc.argc_reg = Some(*m as i64 + 1);

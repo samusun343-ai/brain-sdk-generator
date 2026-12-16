@@ -168,6 +168,7 @@ pub fn owncode_json(oc: &OwnCode) -> Json {
         ),
         ("arg_deref".into(), jarr_u8(&oc.arg_deref)),
         ("stack_ptr".into(), jarr_i64(&oc.stack_ptr)),
+        ("arg_arith".into(), jarr_i64(&oc.arg_arith)),
         ("stack_sources".into(), jarr_str(&oc.stack_sources)),
         ("rbw_regs".into(), jarr_u8(&oc.rbw_regs)),
         ("is_tailcall_alias".into(), Json::Bool(oc.is_tailcall_alias)),
@@ -504,6 +505,25 @@ pub fn analysis_json(a: &ModuleAnalysis) -> Json {
                             ("retval_stored", Json::Bool(cs.retval_stored)),
                             ("retval_returned", Json::Bool(cs.retval_returned)),
                             ("retval_ignored", Json::Bool(cs.retval_ignored)),
+                            (
+                                "retval_checked_minus1",
+                                Json::Bool(cs.retval_checked_minus1),
+                            ),
+                            (
+                                "retval_flow",
+                                Json::Arr(
+                                    cs.retval_flow
+                                        .iter()
+                                        .map(|(d, k, pos)| {
+                                            Json::Arr(vec![
+                                                Json::str(d),
+                                                Json::str(k),
+                                                Json::int(*pos),
+                                            ])
+                                        })
+                                        .collect(),
+                                ),
+                            ),
                             ("strings", Json::int(cs.strings)),
                         ])
                     })
@@ -840,33 +860,57 @@ pub fn choose_argc(
     (Some(best), n_sites, best_n, !corroborated)
 }
 
+/// Choose a parameter type from call-site setup votes.  Only
+/// informative votes count toward the denominator: `fwd` (the
+/// value was forwarded from a register or stack slot of unknown
+/// origin) says nothing about the type, and the caller strips
+/// `const:0` votes from DWORD before calling (a literal 0 is as
+/// compatible with a NULL pointer/handle as with a zero scalar).
+/// Counting either diluted the informative votes and left
+/// handle/pointer parameters typed DWORD (e.g. a handle loaded
+/// from memory at a few sites, forwarded at hundreds).
+///
+/// A generic-address (LPVOID/FARPROC) majority must also be at
+/// least twice the remaining DWORD votes: a loaded value is
+/// weak pointer evidence (scalars are loaded from memory too),
+/// so a near tie against computed/constant scalar evidence is
+/// not enough.  String votes are specific (a string literal
+/// address) and keep the plain majority rule.
 pub fn choose_arg_type(votes: &BTreeMap<String, i64>) -> &'static str {
-    if votes.is_empty() {
+    let total: i64 = votes
+        .iter()
+        .filter(|(t, _)| t.as_str() != "fwd")
+        .map(|(_, c)| *c)
+        .sum();
+    if total == 0 {
         return "DWORD";
     }
-    let total: i64 = votes.values().sum();
     for t in ["LPWSTR", "LPSTR"] {
         if votes.get(t).copied().unwrap_or(0) >= 2.max(total / 2) {
             return t;
         }
     }
-    if votes.get("LPVOID").copied().unwrap_or(0) >= 2.max(total / 2) {
-        return "LPVOID";
-    }
-    if votes.get("FARPROC").copied().unwrap_or(0) >= 2.max(total / 2) {
-        return "FARPROC";
+    let dword = votes.get("DWORD").copied().unwrap_or(0);
+    for t in ["LPVOID", "FARPROC"] {
+        let n = votes.get(t).copied().unwrap_or(0);
+        if n >= 2.max(total / 2) && n >= 2 * dword {
+            return t;
+        }
     }
     "DWORD"
 }
 
 /// String refinement for an LPVOID-majority parameter: strong
 /// (literal-address) site counts per type -> the string type, when
-/// at least two sites pass a string literal and they are at least
-/// 3% of the strong-address sites.  An LPVOID majority is mostly
-/// generic address evidence (a buffer address loaded from
-/// memory), which swamps the specific string-literal evidence;
-/// the floor keeps incidental string addresses passed to
-/// generic-buffer parameters from refining them.
+/// string-literal sites are at least 3% of the strong-address
+/// sites.  An LPVOID majority is mostly generic address evidence
+/// (a buffer address loaded from memory), which swamps the
+/// specific string-literal evidence; the 3% floor keeps
+/// incidental string addresses passed to generic-buffer
+/// parameters from refining them (a single string site among
+/// thousands of address sites stays below it), while one string
+/// site among a handful of address sites is specific evidence
+/// the parameter is a string.
 pub fn string_refinement(counts: &BTreeMap<String, i64>) -> Option<&'static str> {
     let total: i64 = counts.values().sum();
     let (t, n) = ["LPWSTR", "LPSTR"]
@@ -874,7 +918,7 @@ pub fn string_refinement(counts: &BTreeMap<String, i64>) -> Option<&'static str>
         .map(|t| (*t, counts.get(*t).copied().unwrap_or(0)))
         .max_by_key(|(_, n)| *n)
         .unwrap();
-    if n >= 2 && total > 0 && n * 100 >= total * 3 {
+    if total > 0 && ((n >= 1 && n * 100 >= total * 3) || (n >= 5 && n * 1000 >= total * 5)) {
         Some(t)
     } else {
         None
@@ -950,6 +994,25 @@ pub const STREAM_DRIVER_VERBS: [&str; 12] = [
     "Init", "Deinit", "PreDeinit", "Open", "Close", "PreClose", "Read",
     "Write", "Seek", "IOControl", "PowerUp", "PowerDown",
 ];
+
+/// Destruction-verb morphology for return-value flow pairing:
+/// the consumer name starts with (or contains as a word) a verb
+/// that releases a created object.  Morphology only; no
+/// individual function names.
+pub fn destruction_verb(name: &str) -> bool {
+    const VERBS: [&str; 14] = [
+        "Close", "Delete", "Destroy", "Free", "Release", "Unmap",
+        "Deregister", "Unregister", "Remove", "Dispose", "Cleanup",
+        "Terminate", "Detach", "Unload",
+    ];
+    VERBS.iter().any(|v| {
+        name.starts_with(v)
+            || name.contains(&format!("_{v}"))
+            || name
+                .match_indices(v)
+                .any(|(i, _)| i > 0 && name.as_bytes()[i - 1].is_ascii_lowercase())
+    })
+}
 
 pub fn stream_entry_verb(export_name: &str) -> Option<&'static str> {
     STREAM_DRIVER_VERBS
@@ -2542,6 +2605,7 @@ pub fn infer_one(
     own: &Json,
     sites: &[SiteRef],
     pdb: Option<&str>,
+    by_dll_ord: &HashMap<(String, i64), &Json>,
 ) -> Json {
     let mut evidence: Vec<String> = Vec::new();
     if pdb.map(|s| !s.is_empty()).unwrap_or(false) {
@@ -2867,6 +2931,35 @@ pub fn infer_one(
     if sites.iter().any(|s| fb(s.site, "retval_returned")) {
         evidence.push("retval:returned".to_string());
     }
+    if sites.iter().any(|s| fb(s.site, "retval_checked_minus1")) {
+        evidence.push("retval:checked-minus1".to_string());
+    }
+    // Return-value flow into a consumer argument (see
+    // callsites::track_retval_flow).  A flow into a
+    // destruction-verb consumer is generation/destruction
+    // pairing evidence for a handle return.
+    let mut flow_args = 0i64;
+    let mut flow_destroyed = 0i64;
+    for s in sites {
+        for f in farr(s.site, "retval_flow") {
+            if let Some(a) = f.as_arr() {
+                if let Some(consumer) = a.get(1).and_then(|v| v.as_str()) {
+                    flow_args += 1;
+                    let dll = a.first().and_then(|v| v.as_str()).unwrap_or("");
+                    let consumer = resolve_ordinal_key(dll, consumer, by_dll_ord);
+                    if destruction_verb(&consumer) {
+                        flow_destroyed += 1;
+                    }
+                }
+            }
+        }
+    }
+    if flow_args > 0 {
+        evidence.push(format!("retval:flow-arg-{flow_args}"));
+    }
+    if flow_destroyed > 0 {
+        evidence.push(format!("retval:destroyed-{flow_destroyed}"));
+    }
     // Per-position types.
     let mut arg_types: BTreeMap<i64, String> = BTreeMap::new();
     let agreeing: Vec<SiteRef> = sites
@@ -2953,34 +3046,108 @@ pub fn infer_one(
     let mut deref_adopted = false;
     let mut transfer_deref_adopted = false;
     let mut const1_refuted = false;
+    // Body scalar-use positions (see scan::OwnCode::arg_arith):
+    // a parameter the body shifts/masks/multiplies is a scalar
+    // even when callers pass it loaded from memory, which votes
+    // LPVOID.  Dereferenced positions are exempt (a pointer can
+    // be masked for alignment and still be a pointer).
+    let body_scalar: BTreeSet<i64> = if alias_used {
+        BTreeSet::new()
+    } else {
+        let deref: BTreeSet<i64> = ints(farr(own, "arg_deref"))
+            .into_iter()
+            .chain(ints(farr(own, "stack_ptr")).into_iter().map(|s| 4 + s))
+            .collect();
+        ints(farr(own, "arg_arith"))
+            .into_iter()
+            .filter(|p| !deref.contains(p))
+            .collect()
+    };
     if let Some(argc_v) = argc.filter(|a| *a != 0) {
         for pos in 0..argc_v {
+            // Pool setup votes from every caller in the image.
+            // Restricting to ROM (toc) callers discarded most of
+            // the evidence for parameters mainly exercised by
+            // file/NAND callers, and a handful of toc sites could
+            // outvote hundreds of contrary file sites (scalar
+            // stack slots typed LPVOID on 4 toc votes against 38
+            // DWORD votes overall).
             let mut votes: BTreeMap<String, i64> = BTreeMap::new();
+            let mut toc_votes: BTreeMap<String, i64> = BTreeMap::new();
+            let mut const_zero: i64 = 0;
             for s in sites {
-                if s.caller_origin != "toc" {
-                    continue;
-                }
                 if let Some(m) = site_pos_map(s.site, "arg_types", pos) {
                     for (t, c) in m.fields() {
                         *votes.entry(t.clone()).or_insert(0) +=
                             c.as_i64().unwrap_or(0);
-                    }
-                }
-            }
-            if votes.is_empty() {
-                for s in sites {
-                    if let Some(m) = site_pos_map(s.site, "arg_types", pos) {
-                        for (t, c) in m.fields() {
-                            *votes.entry(t.clone()).or_insert(0) +=
+                        if s.caller_origin == "toc" {
+                            *toc_votes.entry(t.clone()).or_insert(0) +=
                                 c.as_i64().unwrap_or(0);
                         }
                     }
                 }
+                if let Some(m) = site_pos_map(s.site, "arg_consts", pos) {
+                    const_zero += m
+                        .get("const:0")
+                        .and_then(|c| c.as_i64())
+                        .unwrap_or(0);
+                }
             }
-            arg_types.insert(pos, choose_arg_type(&votes).to_string());
+            // A literal 0 is NULL-compatible: it is not scalar
+            // evidence, so it does not count as a DWORD vote.
+            if const_zero > 0 {
+                if let Some(d) = votes.get_mut("DWORD") {
+                    *d = (*d - const_zero).max(0);
+                }
+            }
+            let mut chosen = choose_arg_type(&votes);
+            if chosen == "LPVOID" {
+                // Loaded-value LPVOID votes are weak (scalars are
+                // loaded from memory too: coordinates, flags and
+                // double halves all arrive that way).  Two gates
+                // keep a pooled loaded-value majority from
+                // overriding the rest of the evidence:
+                // - literal-0 sites dominating the LPVOID votes
+                //   more than two to one is the scalar pattern
+                //   (a zero coordinate/flag), unless a literal
+                //   address is passed somewhere (strong);
+                // - ROM (toc) callers never passing a loaded
+                //   value here, while file callers do, is the
+                //   same pattern from the other side; a toc
+                //   LPVOID vote, a strong address, or no toc
+                //   evidence at all exempts the slot.
+                let lpvoid = votes.get("LPVOID").copied().unwrap_or(0);
+                let strong_counts = agreeing_strong_counts(pos);
+                let strong_lpvoid =
+                    strong_counts.get("LPVOID").copied().unwrap_or(0);
+                let toc_lpvoid =
+                    toc_votes.get("LPVOID").copied().unwrap_or(0);
+                let toc_informative: i64 = toc_votes
+                    .iter()
+                    .filter(|(t, _)| t.as_str() != "fwd")
+                    .map(|(_, c)| *c)
+                    .sum();
+                if body_scalar.contains(&pos)
+                    || (const_zero > 2 * lpvoid && strong_lpvoid == 0)
+                    || (toc_lpvoid < 2
+                        && strong_lpvoid == 0
+                        && (toc_informative > 0
+                            || (pos >= 1 && !toc_votes.is_empty())))
+                {
+                    chosen = "DWORD";
+                }
+            }
+            arg_types.insert(pos, chosen.to_string());
             if arg_types[&pos] == "DWORD" {
                 let strong = agreeing_strong(pos);
                 for t in ["LPWSTR", "LPSTR", "LPVOID"] {
+                    // A literal address passed to a parameter the
+                    // body uses as a scalar does not make it a
+                    // pointer (options/flags slots); string
+                    // literals remain specific evidence.
+                    if t == "LPVOID" && body_scalar.contains(&pos) {
+                        continue;
+                    }
                     if strong.contains(t) {
                         arg_types.insert(pos, t.to_string());
                         strong_adopted = true;
@@ -3061,7 +3228,28 @@ pub fn infer_one(
     } else {
         None
     };
-    let ret = ret_known.unwrap_or("DWORD");
+    let mut ret = ret_known.unwrap_or("DWORD");
+    // Handle return: a generation-verb function whose return
+    // value is checked against NULL, stored, and flows into a
+    // destruction-verb consumer at at least two sites and at
+    // least 2% of its agreeing call sites.  The flow pairing
+    // is what separates a handle from a BOOL/HRESULT return
+    // with the same verb shape: those are checked and stored
+    // too, but never destroyed.  The rate floor drops
+    // incidental alias flows (a length/count value that
+    // happens to reach a destroyer through a reused register).
+    if ret == "DWORD"
+        && flow_destroyed >= 2
+        && flow_destroyed * 50 >= n_arg_sites.max(1)
+        && ["Create", "Open", "Load", "FindFirst", "Begin"]
+            .iter()
+            .any(|v| key.starts_with(v))
+        && sites.iter().any(|s| fb(s.site, "retval_checked_null"))
+        && sites.iter().any(|s| fb(s.site, "retval_stored"))
+    {
+        ret = "HANDLE";
+        evidence.push("retval:handle-flow".to_string());
+    }
     let has_code_evidence = argc.is_some() || !sites.is_empty();
     let mut confidence: &'static str = if !has_code_evidence {
         "none"
@@ -3345,7 +3533,7 @@ fn infer_signatures_renamed(
                 .get(&(mod_name.clone(), key.clone()))
                 .map(|v| v.as_slice())
                 .unwrap_or(&[]);
-            let mut entry = infer_one(&mod_name, &key, e, own, sites, pdb.as_deref());
+            let mut entry = infer_one(&mod_name, &key, e, own, sites, pdb.as_deref(), &by_dll_ord);
             if renamed.contains(&(mod_name.clone(), key.clone())) {
                 let mut ev = evidence_of(&entry);
                 ev.push("name-from-fwd".to_string());

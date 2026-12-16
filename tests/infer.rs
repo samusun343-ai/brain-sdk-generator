@@ -66,9 +66,14 @@ fn string_refinement_thresholds() {
         string_refinement(&counts(&[("LPVOID", 157), ("LPWSTR", 2)])),
         None
     );
-    // A single site is not enough.
+    // A single string site among a handful of address sites is
+    // specific evidence; among thousands it is incidental.
     assert_eq!(
         string_refinement(&counts(&[("LPVOID", 3), ("LPWSTR", 1)])),
+        Some("LPWSTR")
+    );
+    assert_eq!(
+        string_refinement(&counts(&[("LPVOID", 5184), ("LPSTR", 1)])),
         None
     );
     assert_eq!(string_refinement(&counts(&[])), None);

@@ -12,7 +12,9 @@
 
 use crate::arm::{base_mnemonic, disasm_arm};
 use crate::opstr::format_operands;
-use crate::owncode::{dest_reg, dest_regs, parse_imm, reg_num, sp_offset, TextInsn};
+use crate::owncode::{
+    all_dest_regs, dest_reg, dest_regs, parse_imm, reg_num, sp_offset, TextInsn,
+};
 use crate::pe::{ascii_replace, Export, PEFile};
 use crate::thumb::disasm_thumb;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -33,6 +35,17 @@ pub struct CallSite {
     pub retval_stored: bool,
     pub retval_returned: bool,
     pub retval_ignored: bool,
+    /// The return value is compared against -1 (the
+    /// INVALID_HANDLE_VALUE pattern) shortly after the call.
+    pub retval_checked_minus1: bool,
+    /// Consumer call sites the return value flows into as an
+    /// argument: (target_dll, target_key, argument position).
+    /// Tracked through register copies and stack slots within
+    /// the caller, across intervening calls for callee-saved
+    /// registers.  This is the generation/destruction pairing
+    /// evidence: a created handle is later passed to its
+    /// destroyer, a BOOL/HRESULT return is not.
+    pub retval_flow: Vec<(String, String, i64)>,
     pub strings: i64,
 }
 
@@ -905,6 +918,7 @@ pub fn scan_callsites(
                 stub_map.insert(base_rva + *rva_off as i64, (dll.clone(), key));
             }
         }
+        let mut sweep_calls: Vec<(usize, (String, String), usize)> = Vec::new();
         for idx in 0..insns.len() {
             let (rva_off, raw_mnemonic, op_str, _sz) = &insns[idx];
             let mnemonic = base_mnemonic(raw_mnemonic);
@@ -1007,10 +1021,157 @@ pub fn scan_callsites(
             if mnemonic == "b" && cs.argc.is_none() {
                 continue;
             }
+            if mnemonic != "b" {
+                sweep_calls.push((idx, target.clone(), sites.len()));
+            }
             sites.push(cs);
         }
+        track_retval_flow(&insns, base_rva, &sorted_starts, &sweep_calls, &mut sites);
     }
     sites
+}
+
+/// Forward-track each call's return value (r0) through register
+/// copies and stack slots in the caller, recording consumer
+/// calls it reaches as an argument and -1 comparisons.  The
+/// window is bounded and stops at a return; intervening calls
+/// clobber r0-r3 aliases but callee-saved copies and stack
+/// slots survive, which is how a created handle reaches its
+/// destroyer later in the same function.
+fn track_retval_flow(
+    insns: &[TextInsn],
+    base_rva: i64,
+    func_starts: &[i64],
+    calls: &[(usize, (String, String), usize)],
+    sites: &mut [CallSite],
+) {
+    let call_at: HashMap<usize, &(String, String)> =
+        calls.iter().map(|(idx, t, _)| (*idx, t)).collect();
+    for (start, _target, site_idx) in calls {
+        let mut alias: HashSet<u8> = HashSet::from([0]);
+        let mut slots: HashMap<i64, usize> = HashMap::new();
+        // Do not track across the next known function start:
+        // the sweep is a whole section, and a value live at a
+        // return is not live in the following function.
+        let start_rva = base_rva + insns[*start].0 as i64;
+        let next_func = func_starts
+            .iter()
+            .copied()
+            .find(|f| *f > start_rva)
+            .unwrap_or(i64::MAX);
+        let mut end = (*start + 251).min(insns.len());
+        while end > *start + 1 && base_rva + insns[end - 1].0 as i64 >= next_func {
+            end -= 1;
+        }
+        for j in (*start + 1)..end {
+            let (_off, raw_mnemonic, op_str, _sz) = &insns[j];
+            let mnemonic = base_mnemonic(raw_mnemonic);
+            if (mnemonic == "bx" && op_str.trim() == "lr")
+                || (matches!(mnemonic, "pop" | "ldm" | "ldmia" | "ldmfd")
+                    && op_str.contains("pc"))
+                || (mnemonic == "mov" && op_str.trim() == "pc, lr")
+            {
+                break;
+            }
+            if let Some(consumer) = call_at.get(&j) {
+                if j != *start {
+                    for pos in 0..4u8 {
+                        if alias.contains(&pos) {
+                            sites[*site_idx].retval_flow.push((
+                                consumer.0.clone(),
+                                consumer.1.clone(),
+                                pos as i64,
+                            ));
+                        }
+                    }
+                    for (slot, stored_at) in &slots {
+                        if *slot >= 0 && *slot % 4 == 0 && *slot < 64
+                            && j - *stored_at <= 18
+                        {
+                            sites[*site_idx].retval_flow.push((
+                                consumer.0.clone(),
+                                consumer.1.clone(),
+                                4 + slot / 4,
+                            ));
+                        }
+                    }
+                }
+                alias.retain(|r| *r >= 4);
+                if alias.is_empty() && slots.is_empty() {
+                    break;
+                }
+                continue;
+            }
+            if matches!(mnemonic, "bl" | "blx") {
+                alias.retain(|r| *r >= 4);
+                if alias.is_empty() && slots.is_empty() {
+                    break;
+                }
+                continue;
+            }
+            if matches!(mnemonic, "cmp" | "cmn") {
+                let first = op_str.split(',').next().unwrap_or("").trim();
+                if let Some(r) = reg_num(first) {
+                    if alias.contains(&r) {
+                        let imm = parse_imm(op_str);
+                        if (mnemonic == "cmp" && imm == Some(-1))
+                            || (mnemonic == "cmn" && imm == Some(1))
+                        {
+                            sites[*site_idx].retval_checked_minus1 = true;
+                        }
+                    }
+                }
+                continue;
+            }
+            if mnemonic == "mov" {
+                let parts: Vec<&str> = op_str.split(',').collect();
+                if parts.len() == 2 {
+                    if let (Some(dst), Some(src)) =
+                        (reg_num(parts[0].trim()), reg_num(parts[1].trim()))
+                    {
+                        if alias.contains(&src) {
+                            alias.insert(dst);
+                        } else {
+                            alias.remove(&dst);
+                        }
+                        continue;
+                    }
+                }
+            }
+            if mnemonic == "str" && op_str.contains("[sp") {
+                if let (Some(src), Some(off)) = (
+                    op_str.split(',').next().and_then(|p| reg_num(p.trim())),
+                    sp_offset(op_str),
+                ) {
+                    if alias.contains(&src) {
+                        slots.insert(off, j);
+                    } else {
+                        slots.remove(&off);
+                    }
+                    continue;
+                }
+            }
+            if mnemonic == "ldr" && op_str.contains("[sp") {
+                if let (Some(dst), Some(off)) = (
+                    op_str.split(',').next().and_then(|p| reg_num(p.trim())),
+                    sp_offset(op_str),
+                ) {
+                    if slots.contains_key(&off) {
+                        alias.insert(dst);
+                    } else {
+                        alias.remove(&dst);
+                    }
+                    continue;
+                }
+            }
+            for r in all_dest_regs(mnemonic, op_str) {
+                alias.remove(&r);
+            }
+            if alias.is_empty() && slots.is_empty() {
+                break;
+            }
+        }
+    }
 }
 
 /// The per-module inputs `analyze_module` builds for the scan:
