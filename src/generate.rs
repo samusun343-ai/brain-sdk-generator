@@ -6,11 +6,22 @@
 //! matches the Python generator on the same inputs (golden-checked)
 //! except `wince_types.h`: instead of embedding the hand-written
 //! 1,525-line public type surface (`sdk/types.py`), the Rust
-//! generator derives it from the generated headers, emitting only
-//! the base typedefs they actually use (dependency closure over a
-//! small scalar/handle/pointer table).  Struct layouts are not
-//! hand-written knowledge the inference can support, so none are
-//! emitted; prototypes only ever use the coarse base types.
+//! generator emits a small basic-type table (scalar / handle /
+//! pointer typedefs plus a few conventional geometry/time
+//! structs).  The whole table is emitted, not only the subset the
+//! generated prototypes use: inference prototypes are coarse
+//! (DWORD / LPVOID / LPWSTR / BOOL / LPSTR / LPCTSTR / LPCVOID),
+//! so the semantic types existing WinCE code writes by hand
+//! (HWND, HMODULE, RECT, ...) never appear in them and a
+//! used-only closure leaves user code unable to name the values
+//! the kit's own declarations return.  Those semantic types are
+//! not derivable from image evidence (a handle is one word in a
+//! register either way); the table is the minimal conventional
+//! surface (names and meaning only, no SDK content), kept as a
+//! table by user decision (2026-12-14).  Struct layouts beyond
+//! the conventional geometry/time shapes are not knowledge the
+//! inference can support, so none are emitted;
+//! CRITICAL_SECTION is opaque storage only.
 
 use crate::b000ff::crc32;
 use crate::detect::detect_input;
@@ -37,10 +48,12 @@ pub const TOOL_VERSION: &str = "wince-analyzer 1.0";
 const REGISTRY_NOTE_NONE: &str = "No registry hives (system.hv / user.hv) were found in this image: neither on the FAT partitions nor among the ROM files. 0 keys / 0 values parsed. HKLM-only by construction: no HKCU data exists to include.";
 const KIT_README: &str = include_str!("kit_readme.txt");
 
-/// Minimal base-type definitions the inference/naming layers can
-/// emit.  `wince_types.h` is derived per kit: only definitions
-/// whose names appear in the generated module headers (plus their
-/// dependency closure) are written.
+/// Minimal basic-type surface emitted in full as
+/// `wince_types.h` (see module doc: the used-only closure left
+/// HWND/HMODULE/RECT/... undefined for user code because the
+/// coarse inferred prototypes never name them).  Conventional
+/// names and meaning only; no SDK content.  Order matters:
+/// a definition may reference earlier names only.
 const BASE_TYPE_DEFS: &[(&str, &str)] = &[
     ("VOID", "typedef void VOID;"),
     ("BYTE", "typedef unsigned char BYTE;"),
@@ -57,7 +70,16 @@ const BASE_TYPE_DEFS: &[(&str, &str)] = &[
     ("DOUBLE", "typedef double DOUBLE;"),
     ("UINT", "typedef unsigned int UINT;"),
     ("ULONG", "typedef unsigned int ULONG;"),
+    ("LONGLONG", "typedef long long LONGLONG;"),
+    ("ULONGLONG", "typedef unsigned long long ULONGLONG;"),
+    ("INT_PTR", "typedef int INT_PTR;"),
+    ("UINT_PTR", "typedef unsigned int UINT_PTR;"),
+    ("LONG_PTR", "typedef int LONG_PTR;"),
+    ("ULONG_PTR", "typedef unsigned int ULONG_PTR;"),
+    ("DWORD_PTR", "typedef ULONG_PTR DWORD_PTR;"),
+    ("SIZE_T", "typedef unsigned int SIZE_T;"),
     ("WCHAR", "typedef unsigned short WCHAR;"),
+    ("TCHAR", "typedef WCHAR TCHAR;"),
     ("HRESULT", "typedef LONG HRESULT;"),
     ("ATOM", "typedef WORD ATOM;"),
     ("COLORREF", "typedef DWORD COLORREF;"),
@@ -82,6 +104,9 @@ const BASE_TYPE_DEFS: &[(&str, &str)] = &[
     ("HIMAGELIST", "typedef void *HIMAGELIST;"),
     ("HPROPSHEETPAGE", "typedef void *HPROPSHEETPAGE;"),
     ("HINTERNET", "typedef void *HINTERNET;"),
+    ("HKEY", "typedef void *HKEY;"),
+    ("HRGN", "typedef void *HRGN;"),
+    ("SOCKET", "typedef UINT_PTR SOCKET;"),
     ("FARPROC", "typedef int (*FARPROC)(void);"),
     ("PVOID", "typedef void *PVOID;"),
     ("LPVOID", "typedef void *LPVOID;"),
@@ -117,6 +142,27 @@ const BASE_TYPE_DEFS: &[(&str, &str)] = &[
     ("SYSTEMTIME", "typedef struct _SYSTEMTIME { WORD wYear; WORD wMonth; WORD wDayOfWeek; WORD wDay; WORD wHour; WORD wMinute; WORD wSecond; WORD wMilliseconds; } SYSTEMTIME;"),
     ("LPFILETIME", "typedef FILETIME *LPFILETIME;"),
     ("LPSYSTEMTIME", "typedef SYSTEMTIME *LPSYSTEMTIME;"),
+    ("POINT", "typedef struct _POINT { LONG x; LONG y; } POINT;"),
+    ("SIZE", "typedef struct _SIZE { LONG cx; LONG cy; } SIZE;"),
+    ("RECT", "typedef struct _RECT { LONG left; LONG top; LONG right; LONG bottom; } RECT;"),
+    ("LPPOINT", "typedef POINT *LPPOINT;"),
+    ("LPSIZE", "typedef SIZE *LPSIZE;"),
+    ("LPRECT", "typedef RECT *LPRECT;"),
+    ("LPCRECT", "typedef const RECT *LPCRECT;"),
+    // Opaque storage only: the real layout is not derivable
+    // from image evidence, so user code must not touch fields.
+    // Generously sized (16 words) so a stack/static instance
+    // has room for whatever the OS writes through the pointer.
+    ("CRITICAL_SECTION", "typedef struct _CRITICAL_SECTION { void *_opaque[16]; } CRITICAL_SECTION;"),
+    ("LPCRITICAL_SECTION", "typedef CRITICAL_SECTION *LPCRITICAL_SECTION;"),
+    ("GUID", "typedef struct _GUID { DWORD Data1; WORD Data2; WORD Data3; BYTE Data4[8]; } GUID;"),
+    ("IID", "typedef GUID IID;"),
+    ("CLSID", "typedef GUID CLSID;"),
+    ("REFGUID", "typedef const GUID *REFGUID;"),
+    ("REFIID", "typedef const IID *REFIID;"),
+    ("REFCLSID", "typedef const CLSID *REFCLSID;"),
+    ("LARGE_INTEGER", "typedef union _LARGE_INTEGER { struct { DWORD LowPart; LONG HighPart; } u; LONGLONG QuadPart; } LARGE_INTEGER;"),
+    ("ULARGE_INTEGER", "typedef union _ULARGE_INTEGER { struct { DWORD LowPart; DWORD HighPart; } u; ULONGLONG QuadPart; } ULARGE_INTEGER;"),
 ];
 
 /// SDK-conventional version macro value from the image's OS
@@ -134,45 +180,15 @@ fn wince_version_macro(os_version: &str) -> Option<u32> {
     Some((major << 8) | minor)
 }
 
-/// Derive `wince_types.h` from the generated module headers:
-/// emit only the base typedefs they use, with dependency closure.
-fn derived_wince_types_h(module_headers: &[String], os_version: &str) -> String {
-    let mut used: HashSet<&str> = HashSet::new();
-    for header in module_headers {
-        for (name, _) in BASE_TYPE_DEFS {
-            if !used.contains(name)
-                && header
-                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .any(|tok| tok == *name)
-            {
-                used.insert(name);
-            }
-        }
-    }
-    // Dependency closure: a definition may reference earlier names.
-    loop {
-        let mut grew = false;
-        for (name, def) in BASE_TYPE_DEFS {
-            if used.contains(name) {
-                for (dep, _) in BASE_TYPE_DEFS {
-                    if dep != name
-                        && !used.contains(dep)
-                        && def
-                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                            .any(|tok| tok == *dep)
-                    {
-                        used.insert(dep);
-                        grew = true;
-                    }
-                }
-            }
-        }
-        if !grew {
-            break;
-        }
-    }
+/// Emit `wince_types.h`: the full basic-type table (see
+/// BASE_TYPE_DEFS) plus SDK-conventional compatibility macros.
+/// The table is emitted whole, not as a used-only closure:
+/// inferred prototypes use only coarse types, so a closure
+/// drops exactly the semantic types (HWND, RECT, ...) that
+/// existing WinCE code needs to name.
+fn wince_types_h(os_version: &str) -> String {
     let mut out = String::from(
-        "/* wince_types.h -- base types used by this kit's headers,\n   derived at generation time (only used typedefs are emitted). */\n#ifndef DEVKIT_WINCE_TYPES_H\n#define DEVKIT_WINCE_TYPES_H\n\n\
+        "/* wince_types.h -- basic types for this kit.\n   The inferred prototypes in the module headers use only\n   coarse types (DWORD / LPVOID / LPWSTR / ...): which\n   handle or struct a word really is cannot be derived\n   from the image.  This header therefore carries the\n   conventional basic surface (scalar / handle / pointer\n   typedefs, POINT / SIZE / RECT, FILETIME / SYSTEMTIME,\n   GUID, opaque CRITICAL_SECTION storage) so existing\n   WinCE code can name the values the kit declares.\n   Names and meaning only; no SDK content.  Structs\n   beyond these conventional shapes are not emitted:\n   their layouts are not derivable from image evidence,\n   and CRITICAL_SECTION fields must not be touched. */\n#ifndef DEVKIT_WINCE_TYPES_H\n#define DEVKIT_WINCE_TYPES_H\n\n\
          /* Kernel-space modules (ImageBase in the kernel half of\n   the address space) cannot be imported by user-mode code.\n   Their kernel-only declarations carry WINCE_KIT_KERNEL_DECL,\n   a deprecated-attribute warning on use, so calling a\n   kernel-only export from user mode is flagged at compile\n   time.  Kernel-mode / driver code that legitimately uses\n   them defines WINCE_KIT_KERNEL_DECLS before including any\n   kit header to silence the warning; defining\n   WINCE_KIT_NO_KERNEL_DECLS instead omits kernel-space\n   module declarations entirely. */\n\
          #if defined(WINCE_KIT_KERNEL_DECLS) || \\\n    !(defined(__clang__) || defined(__GNUC__))\n\
          #define WINCE_KIT_KERNEL_DECL\n\
@@ -186,10 +202,15 @@ fn derived_wince_types_h(module_headers: &[String], os_version: &str) -> String 
     // calling-convention spellings (empty under AAPCS), TEXT()
     // for the Unicode-only API, and TRUE/FALSE.  Each is
     // defined only when the compiler/user has not defined it.
+    // UNDER_CE is a presence flag with value 1 -- the value
+    // the WinCE toolchain driver predefines -- so the
+    // effective value is the same with and without that
+    // toolchain; the OS version itself is _WIN32_WCE
+    // (0x0600 for CE 6.0), derived from the image.
+    out.push_str("#ifndef UNDER_CE\n#define UNDER_CE 1\n#endif\n");
     if let Some(version) = wince_version_macro(os_version) {
         out.push_str(&format!(
-            "#ifndef UNDER_CE\n#define UNDER_CE 0x{version:04X}\n#endif\n\
-             #ifndef _WIN32_WCE\n#define _WIN32_WCE 0x{version:04X}\n#endif\n"
+            "#ifndef _WIN32_WCE\n#define _WIN32_WCE 0x{version:04X}\n#endif\n"
         ));
     }
     out.push_str(
@@ -198,15 +219,30 @@ fn derived_wince_types_h(module_headers: &[String], os_version: &str) -> String 
          #ifndef APIENTRY\n#define APIENTRY WINAPI\n#endif\n\
          #ifndef TEXT\n#define TEXT(s) L##s\n#endif\n\
          #ifndef TRUE\n#define TRUE 1\n#endif\n\
-         #ifndef FALSE\n#define FALSE 0\n#endif\n\n",
+         #ifndef FALSE\n#define FALSE 0\n#endif\n\
+         #ifndef INVALID_HANDLE_VALUE\n#define INVALID_HANDLE_VALUE ((HANDLE)-1)\n#endif\n\
+         #ifndef INVALID_SOCKET\n#define INVALID_SOCKET ((SOCKET)-1)\n#endif\n\
+         #ifndef SOCKET_ERROR\n#define SOCKET_ERROR (-1)\n#endif\n\n",
     );
+    out.push_str("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
     for (name, def) in BASE_TYPE_DEFS {
-        if used.contains(name) {
-            out.push_str(def);
-            out.push('\n');
+        if *name == "WCHAR" {
+            // In C++ wchar_t is a distinct builtin type and a
+            // wide literal does not convert to unsigned short*;
+            // WCHAR must be wchar_t there or every LPCWSTR
+            // parameter rejects literals.  Same 2-byte type on
+            // this target either way.
+            out.push_str(
+                "#ifdef __cplusplus\ntypedef wchar_t WCHAR;\n#else\ntypedef unsigned short WCHAR;\n#endif\n",
+            );
+            continue;
         }
+        out.push_str(def);
+        out.push('\n');
     }
-    out.push_str("\n#endif /* DEVKIT_WINCE_TYPES_H */\n");
+    out.push_str(
+        "\n#ifdef __cplusplus\n} /* extern \"C\" */\n#endif\n\n#endif /* DEVKIT_WINCE_TYPES_H */\n",
+    );
     out
 }
 
@@ -243,7 +279,121 @@ const CRT_DECL_NAMES: &[&str] = &[
     "wprintf", "_lrotl", "_lrotr", "_rotl", "_rotl64", "_rotr",
     "_rotr64", "_stricmp", "_strnicmp", "_wcsicmp", "_wcsnicmp",
     "stricmp", "strnicmp", "strdup", "_strdup", "wcsdup", "_wcsdup",
+    // <wctype.h> family: the device exports a few of these
+    // (iswctype / towlower / towupper) with coarse inferred
+    // prototypes that conflict with the C library's own
+    // declarations in either include order -- and, through
+    // <cwctype>, with C++ <string>.  Public standard names,
+    // same class of table as the rest of CRT_DECL_NAMES.
+    "iswalnum", "iswalpha", "iswblank", "iswcntrl", "iswctype",
+    "iswdigit", "iswgraph", "iswlower", "iswprint", "iswpunct",
+    "iswspace", "iswupper", "iswxdigit", "towctrans", "towlower",
+    "towupper", "wctrans", "wctype",
+    // <errno.h>: the name is a macro in the C library, so a
+    // device data export of the same name can never be
+    // declared alongside it (see CRT_MACRO_NAMES).
+    "errno",
 ];
+/// C-library names that are macros, not declarations: a device
+/// export with one of these names is additionally wrapped in
+/// `#ifndef <name>` so including the CRT header first (which
+/// defines the macro) makes the kit declaration inert instead
+/// of a syntax error, even for a standalone module header.
+const CRT_MACRO_NAMES: &[&str] = &["errno", "stdin", "stdout", "stderr"];
+
+/// Is this export name part of the C library surface rather
+/// than the OS API surface?  Two general rules, no per-name
+/// device knowledge: the public standard / MSVC CRT name
+/// table above, and the C standard's reserved namespace --
+/// identifiers beginning with an underscore are reserved to
+/// the implementation, and on this device every such export
+/// is a CRT/compiler-runtime helper (_snprintf, _fileno,
+/// _itoa, ... declared by <io.h>/<stdio.h> with types the
+/// coarse inferred prototype conflicts with).  Umbrella
+/// headers suppress these declarations; a module header
+/// included standalone still declares them.
+fn is_crt_decl_name(name: &str) -> bool {
+    name.starts_with('_') || CRT_DECL_NAMES.contains(&name)
+}
+
+/// String-pointer parameter types whose constness the image
+/// evidence does not establish, mapped to their const form.
+/// Inference marks a parameter LPWSTR/LPSTR when call sites
+/// pass a string pointer; whether the callee writes through
+/// it is not derivable, and the non-const form makes the
+/// common case -- passing a string literal, above all from
+/// C++ where the conversion is ill-formed -- need a cast.
+/// Declaring the parameter const-pointer is ABI-identical
+/// and caller-compatible both ways (a mutable buffer still
+/// converts to const-pointer), so existing WinCE code
+/// compiles as written.  The trade-off is stated in the kit
+/// README: passing a literal to a function that actually
+/// writes through the pointer is no longer caught.  Return
+/// types are untouched (the caller may write through a
+/// returned buffer), as are callback parameters.
+const CONST_STRING_PARAM: &[(&str, &str)] = &[
+    ("LPWSTR", "LPCWSTR"),
+    ("LPSTR", "LPCSTR"),
+    ("LPTSTR", "LPCTSTR"),
+    ("LPOLESTR", "LPCOLESTR"),
+    ("PWSTR", "PCWSTR"),
+    ("PSTR", "PCSTR"),
+];
+
+/// Apply CONST_STRING_PARAM to a generated declaration's
+/// top-level parameter list.
+fn const_string_params(decl: &str) -> String {
+    let (Some(open), Some(close)) = (decl.find('('), decl.rfind(')'))
+    else {
+        return decl.to_string();
+    };
+    if close <= open {
+        return decl.to_string();
+    }
+    let params = &decl[open + 1..close];
+    let mut parts: Vec<String> = Vec::new();
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    for ch in params.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(cur.clone());
+                cur = String::new();
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(ch);
+    }
+    parts.push(cur);
+    let parts: Vec<String> = parts
+        .iter()
+        .map(|param| {
+            let trimmed = param.trim_start();
+            for (from, to) in CONST_STRING_PARAM {
+                if let Some(rest) = trimmed.strip_prefix(from) {
+                    if rest.is_empty()
+                        || rest.starts_with(|c: char| {
+                            c.is_whitespace() || c == '*'
+                        })
+                    {
+                        let lead = &param[..param.len() - trimmed.len()];
+                        return format!("{lead}{to}{rest}");
+                    }
+                }
+            }
+            param.clone()
+        })
+        .collect();
+    format!(
+        "{}({}){}",
+        &decl[..open],
+        parts.join(","),
+        &decl[close + 1..]
+    )
+}
 const INTRINSIC_DECL_NAMES: &[&str] = &[
     "_lrotl", "_lrotr", "_rotl", "_rotl64", "_rotr", "_rotr64",
     "_byteswap_ushort", "_byteswap_ulong", "_byteswap_uint64",
@@ -3920,6 +4070,13 @@ fn module_header(
     }
     lines.push("#include \"wince_types.h\"".into());
     lines.push(String::new());
+    // C linkage for every declaration in the header, so C++
+    // code includes it as written (no user-side extern "C"
+    // wrapper).  Nesting inside a user wrapper is legal.
+    lines.push("#ifdef __cplusplus".into());
+    lines.push("extern \"C\" {".into());
+    lines.push("#endif".into());
+    lines.push(String::new());
     for rexp in &km.exports {
         let exp = &rexp.export;
         let mut block: Vec<String> = vec![header_comment(rexp)];
@@ -3951,6 +4108,9 @@ fn module_header(
                 rexp.c_name
             ));
         }
+        // String-pointer parameters get their const form
+        // (constness not derivable; see CONST_STRING_PARAM).
+        let declaration = const_string_params(&declaration);
         // Kernel-only names (not also declared by a user-space
         // module, so legitimate user-mode calls through the
         // twin are never warned about) carry the deprecated
@@ -3988,11 +4148,20 @@ fn module_header(
                 ),
             ));
         }
-        if CRT_DECL_NAMES.contains(&rexp.c_name.as_str()) {
+        if is_crt_decl_name(&rexp.c_name) {
             guards.push((
                 "#ifndef WINCE_KIT_NO_CRT_DECLS".into(),
                 format!(
                     "#endif /* CRT name {}: declared by the C library headers; see WINCE_KIT_NO_CRT_DECLS */",
+                    rexp.c_name
+                ),
+            ));
+        }
+        if CRT_MACRO_NAMES.contains(&rexp.c_name.as_str()) {
+            guards.push((
+                format!("#ifndef {}", rexp.c_name),
+                format!(
+                    "#endif /* CRT macro name {}: the C library header defines it as a macro; this declaration is inert then */",
                     rexp.c_name
                 ),
             ));
@@ -4039,6 +4208,10 @@ fn module_header(
         }
         lines.push(String::new());
     }
+    lines.push("#ifdef __cplusplus".into());
+    lines.push("} /* extern \"C\" */".into());
+    lines.push("#endif".into());
+    lines.push(String::new());
     if stem_lower == "winsock" {
         lines.push("#endif /* _WINSOCKAPI_ */".into());
     }
@@ -4239,7 +4412,7 @@ fn filter_kit_modules(
 
 fn windows_h_text() -> String {
     format!(
-        "/* windows.h -- generated by {TOOL_VERSION}.\n   Conventional user-mode umbrella header for this kit:\n   includes wince.h, the kit's umbrella over every\n   user-space per-module header.  Kernel-space and driver\n   modules are deliberately not included (SDK/WDK split):\n   kernel-mode / driver code includes wince_kernel.h /\n   wince_driver.h explicitly.  Macro controls follow SDK\n   practice: WIN32_LEAN_AND_MEAN keeps the Winsock 1.1\n   header out (include winsock2.h before windows.h for\n   Winsock 2); NOMINMAX is honored by construction (this\n   kit never defines min/max macros).  The declarations\n   behind it are the kit's own device-derived ones, never\n   the official SDK's. */\n#ifndef WINCE_WINDOWS_H\n#define WINCE_WINDOWS_H\n\n#include \"wince.h\"\n\n#endif /* WINCE_WINDOWS_H */\n"
+        "/* windows.h -- generated by {TOOL_VERSION}.\n   Conventional user-mode umbrella header for this kit:\n   includes wince.h, the kit's umbrella over every\n   user-space per-module header.  Kernel-space and driver\n   modules are deliberately not included (SDK/WDK split):\n   kernel-mode / driver code includes wince_kernel.h /\n   wince_driver.h explicitly.  Macro controls follow SDK\n   practice: WIN32_LEAN_AND_MEAN keeps both Winsock\n   headers (1.1 and 2) out -- include winsock2.h\n   explicitly, before or after windows.h, for Winsock 2;\n   NOMINMAX is honored by construction (this kit never\n   defines min/max macros).  With the kit include\n   directory on the search path this header is the\n   windows.h that is found, ahead of any toolchain floor\n   header of the same name: that is deliberate, the kit\n   is the full per-device surface (basic types included,\n   see wince_types.h), and the two must not be mixed in\n   one translation unit.  The declarations behind it are\n   the kit's own device-derived ones, never the official\n   SDK's. */\n#ifndef WINCE_WINDOWS_H\n#define WINCE_WINDOWS_H\n\n#include \"wince.h\"\n\n#endif /* WINCE_WINDOWS_H */\n"
     )
 }
 
@@ -4334,7 +4507,7 @@ pub fn write_kit(
     }
     write_text(
         &inc.join("wince_types.h"),
-        &derived_wince_types_h(&module_headers, &ai.os_version),
+        &wince_types_h(&ai.os_version),
     )?;
     for (mi, header) in kit_modules.iter().zip(module_headers.iter()) {
         let km = &ai.modules[*mi];
@@ -4379,10 +4552,12 @@ pub fn write_kit(
         "#endif".into(),
         String::new(),
         "/* Macro controls, SDK-style: WIN32_LEAN_AND_MEAN keeps".into(),
-        "   the Winsock 1.1 header out of windows.h (include".into(),
-        "   winsock2.h explicitly, before windows.h, for Winsock".into(),
-        "   2; winsock2.h defines _WINSOCKAPI_ which also blocks".into(),
-        "   the 1.1 header).  NOMINMAX is honored by construction:".into(),
+        "   both Winsock headers out of windows.h (include".into(),
+        "   winsock2.h explicitly, before or after windows.h,".into(),
+        "   for Winsock 2; winsock2.h defines _WINSOCKAPI_ which".into(),
+        "   also blocks the 1.1 header).  Without LEAN, windows.h".into(),
+        "   carries winsock2.h like the rest of the user surface.".into(),
+        "   NOMINMAX is honored by construction:".into(),
         "   this kit never defines min/max macros. */".into(),
         "#include \"wince_types.h\"".into(),
         String::new(),
@@ -4408,7 +4583,17 @@ pub fn write_kit(
         if Some(&hdr) == winsock1.as_ref() {
             continue;
         }
-        wince_h.push(format!("#include \"{hdr}\""));
+        // Winsock 2 follows the same LEAN rule as 1.1: under
+        // WIN32_LEAN_AND_MEAN neither Winsock header comes in
+        // through windows.h; the user includes winsock2.h
+        // explicitly (either order works).
+        if hdr == "winsock2.h" {
+            wince_h.push("#ifndef WIN32_LEAN_AND_MEAN".into());
+            wince_h.push(format!("#include \"{hdr}\""));
+            wince_h.push("#endif /* !WIN32_LEAN_AND_MEAN: winsock2.h */".into());
+        } else {
+            wince_h.push(format!("#include \"{hdr}\""));
+        }
     }
     wince_h.push(String::new());
     wince_h.push("#endif /* WINCE_H */".into());
@@ -5200,6 +5385,55 @@ mod tests {
             assert!(POSIX_DECL_NAMES.contains(&name));
         }
         assert!(!POSIX_DECL_NAMES.contains(&"CreateFileW"));
+    }
+
+    #[test]
+    fn header_surface() {
+        // The full basic-type table is emitted, including the
+        // semantic types the coarse prototypes never name.
+        let types = wince_types_h("6.0");
+        for name in [
+            "HWND", "HMODULE", "HANDLE", "HINSTANCE", "UINT",
+            "LONG", "RECT", "POINT", "CRITICAL_SECTION",
+            "SOCKET", "TCHAR", "FILETIME", "GUID",
+        ] {
+            assert!(
+                types.contains(&format!("{name};"))
+                    || types.contains(&format!(" {name} ")),
+                "wince_types.h lacks {name}"
+            );
+        }
+        // UNDER_CE is the presence flag 1 (matching the
+        // toolchain predefine); the version is _WIN32_WCE.
+        assert!(types.contains("#define UNDER_CE 1"));
+        assert!(types.contains("#define _WIN32_WCE 0x0600"));
+        assert!(types.contains("extern \"C\""));
+        // CRT suppression: standard table, wctype family,
+        // errno, and the reserved underscore namespace; OS
+        // names stay declared.
+        for name in ["printf", "iswctype", "towlower", "errno",
+                     "_snprintf", "_fileno", "_itoa"] {
+            assert!(is_crt_decl_name(name), "{name}");
+        }
+        for name in ["CreateWindowExW", "MessageBoxW", "WSAStartup"] {
+            assert!(!is_crt_decl_name(name), "{name}");
+        }
+        // String parameters take the const form; return types
+        // and non-string parameters are untouched.
+        assert_eq!(
+            const_string_params(
+                "extern LPVOID MessageBoxW(DWORD a0, LPWSTR pwsz, LPWSTR pwsz2, DWORD a3);"
+            ),
+            "extern LPVOID MessageBoxW(DWORD a0, LPCWSTR pwsz, LPCWSTR pwsz2, DWORD a3);"
+        );
+        assert_eq!(
+            const_string_params("extern LPWSTR GetCommandLineW(void);"),
+            "extern LPWSTR GetCommandLineW(void);"
+        );
+        assert_eq!(
+            const_string_params("extern unsigned char errno[];"),
+            "extern unsigned char errno[];"
+        );
     }
 
     #[test]

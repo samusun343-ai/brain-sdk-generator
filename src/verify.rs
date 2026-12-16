@@ -655,6 +655,62 @@ pub fn verify_kit(
     }
     if !kit.join("include").join("wince_types.h").exists() {
         failures.push("include/wince_types.h missing".into());
+    } else {
+        // Basic-type surface: existing WinCE code names these
+        // types even though the coarse inferred prototypes do
+        // not; a used-only closure once dropped all of them
+        // and no check noticed.  UNDER_CE is the presence
+        // flag 1, the version macro is _WIN32_WCE.
+        let types = read_text_lossy(
+            &kit.join("include").join("wince_types.h"),
+        );
+        for name in [
+            "HWND", "HMODULE", "HANDLE", "HINSTANCE", "UINT",
+            "RECT", "POINT", "CRITICAL_SECTION", "SOCKET",
+        ] {
+            if !types.contains(&format!("{name};"))
+                && !types.contains(&format!(" {name} "))
+            {
+                failures.push(format!(
+                    "include/wince_types.h lacks basic type {name}"
+                ));
+            }
+        }
+        if !types.contains("#define UNDER_CE 1") {
+            failures.push(
+                "include/wince_types.h: UNDER_CE is not the presence flag 1"
+                    .into(),
+            );
+        }
+    }
+    // Every module header carries its own extern "C" guard so
+    // C++ code includes it as written, and the Winsock 2
+    // include in wince.h is WIN32_LEAN_AND_MEAN-conditional.
+    for module in &modules {
+        let header_name = json_str(module.get("header"));
+        let hdr_path = kit.join("include").join(&header_name);
+        if hdr_path.exists() {
+            let text = read_text_lossy(&hdr_path);
+            if !text.contains("extern \"C\" {") {
+                failures.push(format!(
+                    "{header_name}: no extern \"C\" guard"
+                ));
+            }
+        }
+    }
+    let wince_h_path = kit.join("include").join("wince.h");
+    if wince_h_path.exists() {
+        let text = read_text_lossy(&wince_h_path);
+        if text.contains("#include \"winsock2.h\"")
+            && !text.contains(
+                "#ifndef WIN32_LEAN_AND_MEAN\n#include \"winsock2.h\"",
+            )
+        {
+            failures.push(
+                "include/wince.h: winsock2.h is not WIN32_LEAN_AND_MEAN-conditional"
+                    .into(),
+            );
+        }
     }
     let windows_h = kit.join("include").join("windows.h");
     if windows_h.exists() {
