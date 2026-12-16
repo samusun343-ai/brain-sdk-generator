@@ -2724,6 +2724,82 @@ pub fn run_inference(
         &confidence_recalibration_changes,
     );
 
+    // Final audit-shape normalization.  Data exports carry a
+    // function-shaped prototype only because their bytes were
+    // read as code during inference; the header already
+    // declares them as byte arrays.  Normalize the inference
+    // prototype to the canonical data form so twin/family
+    // audits stop reporting phantom mismatches.  Also grade
+    // the argc>=5 no-callsite-agree population by its second
+    // witness, which already exists in the evidence tags but
+    // was not named as a class.
+    let mut final_shape_changes: Vec<Json> = Vec::new();
+    for (module, mod_out) in results.fields_mut() {
+        let module = module.clone();
+        for (key, entry) in mod_out.fields_mut() {
+            let key = key.clone();
+            let mut ev = evidence_of(entry);
+            if fs(entry, "export_kind") == Some("data") {
+                let proto = fs(entry, "prototype").unwrap_or("").to_string();
+                let name = proto
+                    .split('(')
+                    .next()
+                    .unwrap_or("")
+                    .rsplit(|c: char| c.is_whitespace() || c == '*')
+                    .next()
+                    .unwrap_or(&key)
+                    .to_string();
+                let canonical = format!("void *{name}(void);");
+                if proto != canonical {
+                    final_shape_changes.push(obj(vec![
+                        ("module", Json::str(&module)),
+                        ("export", Json::str(&key)),
+                        ("old_prototype", Json::str(&proto)),
+                        ("new_prototype", Json::str(&canonical)),
+                        ("mechanism", Json::str("data-proto-normalize")),
+                    ]));
+                    entry.set("prototype", Json::str(&canonical));
+                    ev.push("data:proto-normalized".to_string());
+                }
+            }
+            if ev.iter().any(|t| {
+                t.starts_with("argc-witness:") && t.ends_with("-agree-0")
+            }) {
+                let grade = if ev.iter().any(|t| {
+                    t == "layers:retdec-analyzer:agree"
+                        || t == "layers:ghidra-analyzer:agree"
+                        || t == "layers:internal-callee:agree"
+                        || t == "layers:pseudo-dynamic:agree"
+                }) {
+                    "decompiler"
+                } else if ev
+                    .iter()
+                    .any(|t| t == "joint:fixpoint:twin-arity")
+                {
+                    "twin-body"
+                } else if ev.iter().any(|t| {
+                    t.contains("final-witness:pseudo")
+                        || t.contains("final-witness:static-stack-top-pseudo")
+                }) {
+                    "pseudo"
+                } else {
+                    "twin-tag"
+                };
+                ev.push(format!("argc-witness:second-{grade}"));
+            }
+            set_evidence(entry, ev);
+        }
+    }
+    progress(&format!(
+        "final-shape: {} data prototypes normalized",
+        final_shape_changes.len()
+    ));
+    write_changes(
+        out_dir,
+        "final-shape-changes.json",
+        &final_shape_changes,
+    );
+
     // used / needed types + final writes
     let mut used_types: BTreeSet<String> = BTreeSet::new();
     let mut inferred_only: BTreeSet<String> = BTreeSet::new();

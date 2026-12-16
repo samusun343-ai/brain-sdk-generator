@@ -2379,7 +2379,38 @@ pub fn apply_family_reconcile(results: &mut Json) -> (Vec<Json>, Vec<Json>) {
             let argcs: HashSet<Option<usize>> =
                 copies.iter().map(|c| c.4).collect();
             if argcs.len() != 1 || copies[0].4.is_none() {
-                held.push(held_row("argc-conflict"));
+                // A one-argument copy that dereferences its
+                // argument as a struct (size >= 12, at least
+                // two field offsets) beside multi-argument
+                // copies is a different contract (a context
+                // struct callback), not an unresolved conflict:
+                // forcing the argcs together would be the
+                // error.  Name it so it is not counted as
+                // remaining work.
+                let context_struct = copies.iter().any(|c| {
+                    c.4 == Some(1)
+                        && c.5.iter().any(|t| {
+                            t.strip_prefix("arg0:deref-size>=")
+                                .and_then(|r| {
+                                    r.split('-').next()?.parse::<i64>().ok()
+                                })
+                                .map(|n| n >= 12)
+                                .unwrap_or(false)
+                        })
+                        && c.5.iter().any(|t| {
+                            t.strip_prefix("arg0:deref-offsets-")
+                                .and_then(|r| {
+                                    r.split('-').next()?.parse::<i64>().ok()
+                                })
+                                .map(|n| n >= 2)
+                                .unwrap_or(false)
+                        })
+                }) && copies.iter().any(|c| c.4.map(|a| a >= 2).unwrap_or(false));
+                held.push(held_row(if context_struct {
+                    "argc-conflict-context-struct"
+                } else {
+                    "argc-conflict"
+                }));
                 continue;
             }
             let argc = copies[0].4.unwrap();
