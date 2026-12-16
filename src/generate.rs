@@ -449,12 +449,18 @@ const STREAM_DRIVER_VERBS: &[&str] = &[
 
 /// Detect a stream-driver interface among export names:
 /// returns (prefix, verb count) for the strongest prefix when
-/// at least four distinct interface verbs are present.
+/// at least four distinct interface verbs are present, or
+/// ("", verb count) for the bare-verb form (verbs exported as
+/// whole names, no prefix).
 fn stream_driver_interface<'a>(
     names: impl Iterator<Item = &'a str>,
 ) -> Option<(String, usize)> {
     let mut by_prefix: Vec<(String, Vec<&str>)> = Vec::new();
+    let mut bare_verbs: Vec<&str> = Vec::new();
     for name in names {
+        if STREAM_DRIVER_VERBS.contains(&name) && !bare_verbs.contains(&name) {
+            bare_verbs.push(name);
+        }
         if let Some((prefix, verb)) = name.rsplit_once('_') {
             if !prefix.is_empty() && STREAM_DRIVER_VERBS.contains(&verb) {
                 match by_prefix.iter_mut().find(|(p, _)| p == prefix) {
@@ -468,11 +474,21 @@ fn stream_driver_interface<'a>(
             }
         }
     }
-    by_prefix
+    let prefixed = by_prefix
         .into_iter()
         .filter(|(_, verbs)| verbs.len() >= 4)
         .max_by_key(|(_, verbs)| verbs.len())
-        .map(|(prefix, verbs)| (prefix, verbs.len()))
+        .map(|(prefix, verbs)| (prefix, verbs.len()));
+    if prefixed.is_some() {
+        return prefixed;
+    }
+    // Bare-verb form: the interface verbs exported without a
+    // prefix (Init/Open/Close/IOControl/... as the whole name).
+    // Same four-verb floor; the empty prefix marks the form.
+    if bare_verbs.len() >= 4 {
+        return Some((String::new(), bare_verbs.len()));
+    }
+    None
 }
 
 /// Calling-context classification of one kit module, derived
@@ -492,22 +508,56 @@ struct ModuleContext {
     importers_user: usize,
     importers_kernel: usize,
     stream_driver: Option<(String, usize)>,
+    /// Calling-context classification label (see
+    /// compute_module_contexts).  Labels ending in "-unknown"
+    /// are subdivisions of unknown, not established contexts.
+    classification: String,
+    /// Image-derived basis for the classification, recorded
+    /// in the manifest and the header Context note so the
+    /// label never claims more than the evidence shows.
+    classification_basis: String,
 }
 
 impl ModuleContext {
-    fn prerequisites(&self) -> &'static str {
-        if self.stream_driver.is_some() {
-            "stream-driver-registration"
-        } else if self.twin_of.is_some() {
-            // Kernel twin of a user-mode module: same API, the
-            // user-mode copy is the application surface.
-            "kernel-twin-of-user-mode"
-        } else if self.kernel_space {
-            "unknown"
-        } else {
-            "user-mode"
-        }
+    fn prerequisites(&self) -> &str {
+        &self.classification
     }
+}
+
+/// Leading name stem: an initial CamelCase word or an initial
+/// run of capitals followed by a CamelCase word (`Fnt` in
+/// FntDrvLoad, `Touch` in TouchPanelEnable, `Keybd` in
+/// KeybdDriverInit).  Morphology only.
+fn leading_stem(name: &str) -> Option<String> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_uppercase() {
+        return None;
+    }
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_uppercase() {
+        i += 1;
+    }
+    if i == 1 {
+        // Single capital: stem runs through the lowercase run.
+        let mut j = 1;
+        while j < bytes.len() && bytes[j].is_ascii_lowercase() {
+            j += 1;
+        }
+        if j > 1 {
+            return Some(name[..j].to_string());
+        }
+        return None;
+    }
+    if i < bytes.len() && bytes[i].is_ascii_lowercase() {
+        // Capitals then lowercase: the last capital starts the
+        // next word (e.g. IOControl -> IO is not a stem here;
+        // require at least two capitals before it).
+        if i >= 3 {
+            return Some(name[..i - 1].to_string());
+        }
+        return None;
+    }
+    Some(name[..i].to_string())
 }
 
 fn compute_module_contexts(
@@ -549,7 +599,19 @@ fn compute_module_contexts(
         .iter()
         .map(|mi| modules[*mi].stem().to_lowercase())
         .collect();
-    kit_modules
+    // Named-export name sets per kit module, for the
+    // interface-family morphology checks below.
+    let name_sets: Vec<HashSet<String>> = kit_modules
+        .iter()
+        .map(|mi| {
+            modules[*mi]
+                .exports
+                .iter()
+                .filter_map(|r| r.export.name.clone())
+                .collect()
+        })
+        .collect();
+    let mut contexts: Vec<ModuleContext> = kit_modules
         .iter()
         .map(|mi| {
             let km = &modules[*mi];
@@ -576,9 +638,213 @@ fn compute_module_contexts(
                         .iter()
                         .filter_map(|r| r.export.name.as_deref()),
                 ),
+                classification: String::new(),
+                classification_basis: String::new(),
             }
         })
-        .collect()
+        .collect();
+    // Classification.  Established contexts first (stream
+    // driver, kernel twin, user space).  The remaining
+    // kernel-space modules were all "unknown"; classify what
+    // image facts / export-name morphology establish, and
+    // subdivide the rest instead of one opaque unknown.
+    // Morphology labels state the form, not a guessed role:
+    // e.g. interface-family-kernel means the export names form
+    // a shared interface family, not what the interface is for.
+    for idx in 0..contexts.len() {
+        let km = &modules[kit_modules[idx]];
+        let names = &name_sets[idx];
+        let (label, basis): (String, String) =
+            if let Some((prefix, verbs)) = &contexts[idx].stream_driver {
+                (
+                    "stream-driver-registration".into(),
+                    if prefix.is_empty() {
+                        format!("bare-stream-verbs:{verbs}")
+                    } else {
+                        format!("prefixed-stream-verbs:{prefix}_*:{verbs}")
+                    },
+                )
+            } else if let Some(twin) = &contexts[idx].twin_of {
+                (
+                    "kernel-twin-of-user-mode".into(),
+                    format!("kernel-twin-of:{twin}"),
+                )
+            } else if !contexts[idx].kernel_space {
+                ("user-mode".into(), "user-space-image-base".into())
+            } else if km.exports.is_empty() {
+                (
+                    "kernel-core-no-exports".into(),
+                    format!(
+                        "no-exports;importers-user:{};importers-kernel:{}",
+                        contexts[idx].importers_user,
+                        contexts[idx].importers_kernel
+                    ),
+                )
+            } else if let Some(basis) =
+                interface_family_basis(idx, &contexts, &name_sets, kit_modules, modules)
+            {
+                ("interface-family-kernel".into(), basis)
+            } else if contexts[idx].importers_kernel >= 1 {
+                // Fact, not inference: kernel-space modules in
+                // the image import this one.  Its own
+                // initialization prerequisites stay unstated.
+                (
+                    "kernel-library-imported-in-image".into(),
+                    format!(
+                        "kernel-importers:{}",
+                        contexts[idx].importers_kernel
+                    ),
+                )
+            } else if names.contains("Init") && names.contains("Deinit") {
+                (
+                    "lifecycle-pair-unknown".into(),
+                    "bare-init-deinit-pair-only".into(),
+                )
+            } else if let Some(other) = name_sets
+                .iter()
+                .enumerate()
+                .find(|(j, set)| {
+                    *j != idx
+                        && names.len() >= 5
+                        && set.len() > names.len()
+                        && names.is_subset(set)
+                })
+                .map(|(j, _)| modules[kit_modules[j]].name.clone())
+            {
+                (
+                    "name-subset-of-other-module-unknown".into(),
+                    format!("name-set-subset-of:{other}:{}", names.len()),
+                )
+            } else if let Some((stem, count)) = common_stem(names) {
+                (
+                    "common-stem-interface-unknown".into(),
+                    format!("common-stem:{stem}:{count}/{}", names.len()),
+                )
+            } else if km.exports.len() <= 2 {
+                (
+                    "single-entry-unknown".into(),
+                    format!("exports:{}", km.exports.len()),
+                )
+            } else {
+                (
+                    "small-kernel-module-unknown".into(),
+                    format!(
+                        "exports:{};no-in-image-importers",
+                        km.exports.len()
+                    ),
+                )
+            };
+        contexts[idx].classification = label;
+        contexts[idx].classification_basis = basis;
+    }
+    contexts
+}
+
+/// Interface-family morphology for a kernel-space module with
+/// no stream-driver interface and no user twin.  Returns the
+/// basis string when one of the family forms holds:
+/// - one `PREFIX_` covers a majority of named exports (>=5);
+/// - the named-export set is identical to another kit
+///   module's (>=5 names);
+/// - many kernel importers (>=6) plus at least two `PREFIX_`
+///   families of >=5 (a family manager surface);
+/// - every named export (>=5) appears as the suffix after
+///   `PREFIX_` in another kernel module's exports (the
+///   unprefixed member of that family).
+fn interface_family_basis(
+    idx: usize,
+    contexts: &[ModuleContext],
+    name_sets: &[HashSet<String>],
+    kit_modules: &[usize],
+    modules: &[KitModule],
+) -> Option<String> {
+    let names = &name_sets[idx];
+    if names.len() < 5 {
+        return None;
+    }
+    let mut prefix_counts: Vec<(String, usize)> = Vec::new();
+    for name in names {
+        if let Some((prefix, _)) = name.split_once('_') {
+            if !prefix.is_empty() {
+                match prefix_counts.iter_mut().find(|(p, _)| p == prefix) {
+                    Some((_, c)) => *c += 1,
+                    None => prefix_counts.push((prefix.to_string(), 1)),
+                }
+            }
+        }
+    }
+    prefix_counts.sort_by(|a, b| b.1.cmp(&a.1));
+    if let Some((prefix, count)) = prefix_counts.first() {
+        if *count >= 5 && *count * 2 > names.len() {
+            return Some(format!(
+                "common-prefix-majority:{prefix}_:{count}/{}",
+                names.len()
+            ));
+        }
+    }
+    for (j, set) in name_sets.iter().enumerate() {
+        if j != idx && set == names {
+            return Some(format!(
+                "identical-name-set:{}:{}",
+                modules[kit_modules[j]].name,
+                names.len()
+            ));
+        }
+    }
+    let families: Vec<&(String, usize)> =
+        prefix_counts.iter().filter(|(_, c)| *c >= 5).collect();
+    if contexts[idx].importers_kernel >= 6 && families.len() >= 2 {
+        let fams: Vec<String> = families
+            .iter()
+            .map(|(p, c)| format!("{p}_:{c}"))
+            .collect();
+        return Some(format!(
+            "kernel-importers:{};prefix-families:{}",
+            contexts[idx].importers_kernel,
+            fams.join(",")
+        ));
+    }
+    for (j, set) in name_sets.iter().enumerate() {
+        if j == idx || !contexts[j].kernel_space {
+            continue;
+        }
+        let suffixes: HashSet<&str> = set
+            .iter()
+            .filter_map(|n| n.split_once('_').map(|(_, suf)| suf))
+            .collect();
+        if names.iter().all(|n| suffixes.contains(n.as_str())) {
+            return Some(format!(
+                "all-names-are-family-suffixes-of:{}:{}",
+                modules[kit_modules[j]].name,
+                names.len()
+            ));
+        }
+    }
+    None
+}
+
+/// A leading stem shared by at least 40% of named exports
+/// (and at least 2, on a module with at least 4 names).
+fn common_stem(names: &HashSet<String>) -> Option<(String, usize)> {
+    if names.len() < 4 {
+        return None;
+    }
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for name in names {
+        if let Some(stem) = leading_stem(name) {
+            match counts.iter_mut().find(|(s, _)| *s == stem) {
+                Some((_, c)) => *c += 1,
+                None => counts.push((stem, 1)),
+            }
+        }
+    }
+    counts.sort_by(|a, b| b.1.cmp(&a.1));
+    let (stem, count) = counts.into_iter().next()?;
+    if count >= 2 && count * 5 >= names.len() * 2 {
+        Some((stem, count))
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -4026,10 +4292,21 @@ fn context_comment_lines(km: &KitModule, ctx: &ModuleContext) -> Vec<String> {
             lines.push("   the user-mode module's declarations.".into());
         }
     }
+    lines.push(format!(
+        "   Classification: {} (basis: {}).",
+        ctx.prerequisites(),
+        ctx.classification_basis
+    ));
     if let Some((prefix, verbs)) = &ctx.stream_driver {
-        lines.push(format!(
-            "   Stream-driver interface detected ({prefix}_*, {verbs} of"
-        ));
+        if prefix.is_empty() {
+            lines.push(format!(
+                "   Stream-driver interface detected (bare verbs, {verbs} of"
+            ));
+        } else {
+            lines.push(format!(
+                "   Stream-driver interface detected ({prefix}_*, {verbs} of"
+            ));
+        }
         lines.push(
             "   the conventional verbs): entry points are invoked by".into(),
         );
@@ -4042,7 +4319,10 @@ fn context_comment_lines(km: &KitModule, ctx: &ModuleContext) -> Vec<String> {
         lines.push(
             "   reach the driver through its registered device name.".into(),
         );
-    } else if ctx.kernel_space && ctx.twin_of.is_none() {
+    } else if ctx.kernel_space
+        && ctx.twin_of.is_none()
+        && ctx.prerequisites().ends_with("unknown")
+    {
         lines.push(
             "   Prerequisites (initialization chain, registration,".into(),
         );
@@ -4853,6 +5133,22 @@ pub fn write_kit(
         ("dup_normalized".into(), Json::int(ai.dup_normalized as i64)),
         ("rom_files".into(), Json::int(ai.rom_files.len() as i64)),
         ("fat_files".into(), Json::int(ai.fat_files.len() as i64)),
+        (
+            "context_prerequisites".into(),
+            Json::Obj({
+                let mut rows: Vec<(String, i64)> = Vec::new();
+                for ctx in &contexts {
+                    match rows.iter_mut().find(|(k, _)| k == ctx.prerequisites()) {
+                        Some((_, c)) => *c += 1,
+                        None => rows.push((ctx.prerequisites().to_string(), 1)),
+                    }
+                }
+                rows.sort();
+                rows.into_iter()
+                    .map(|(k, c)| (k, Json::int(c)))
+                    .collect()
+            }),
+        ),
         ("provenance".into(), provenance_counts.clone()),
     ]);
     let module_rows: Vec<Json> = kit_modules
@@ -4935,6 +5231,10 @@ pub fn write_kit(
                         (
                             "prerequisites".into(),
                             Json::str(ctx.prerequisites()),
+                        ),
+                        (
+                            "classification_basis".into(),
+                            Json::str(&ctx.classification_basis),
                         ),
                     ]),
                 ),
@@ -5430,6 +5730,17 @@ mod tests {
         // Fewer than four verbs is not an interface.
         assert_eq!(
             stream_driver_interface(["X_Init", "X_Open"].into_iter()),
+            None
+        );
+        // Bare-verb form: verbs as whole names, empty prefix.
+        assert_eq!(
+            stream_driver_interface(
+                ["Init", "Open", "Close", "IOControl", "Other"].into_iter()
+            ),
+            Some((String::new(), 4))
+        );
+        assert_eq!(
+            stream_driver_interface(["Init", "Deinit", "Enum"].into_iter()),
             None
         );
         // POSIX table covers the socket surface that conflicts
