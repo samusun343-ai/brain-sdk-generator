@@ -2706,6 +2706,7 @@ pub fn infer_one(
     sites: &[SiteRef],
     pdb: Option<&str>,
     by_dll_ord: &HashMap<(String, i64), &Json>,
+    consumer_behavior: &HashMap<(String, String), Vec<String>>,
 ) -> Json {
     let mut evidence: Vec<String> = Vec::new();
     if pdb.map(|s| !s.is_empty()).unwrap_or(false) {
@@ -3092,6 +3093,39 @@ pub fn infer_one(
     }
     if flow_args > 0 {
         evidence.push(format!("retval:flow-arg-{flow_args}"));
+    }
+    {
+        // Consumer behavior census: what the receiving
+        // function does with the argument slot our return
+        // value lands in (its own-code behavior classes),
+        // independent of the consumer's name/verb.
+        let mut classes: BTreeMap<String, i64> = BTreeMap::new();
+        for s in sites {
+            for f in farr(s.site, "retval_flow") {
+                if let Some(a) = f.as_arr() {
+                    let dll = a.first().and_then(|v| v.as_str()).unwrap_or("");
+                    if let Some(consumer) = a.get(1).and_then(|v| v.as_str()) {
+                        let consumer =
+                            resolve_ordinal_key(dll, consumer, by_dll_ord);
+                        let pos = a.get(2).and_then(|v| v.as_i64()).unwrap_or(-1);
+                        if let Some(behaviors) = consumer_behavior
+                            .get(&(dll.to_string(), consumer))
+                        {
+                            for b in behaviors {
+                                if let Some((p, class)) = b.split_once(':') {
+                                    if p.parse::<i64>().ok() == Some(pos) {
+                                        *classes.entry(class.to_string()).or_insert(0) += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (class, n) in classes {
+            evidence.push(format!("retval:consumer-{class}-{n}"));
+        }
     }
     if flow_destroyed > 0 {
         evidence.push(format!("retval:destroyed-{flow_destroyed}"));
@@ -3544,6 +3578,66 @@ pub fn infer_one(
                 }
                 if outflow > 0 {
                     evidence.push(format!("arg{pos}:outflow-{outflow}"));
+                }
+                {
+                    let mut classes: BTreeMap<String, i64> = BTreeMap::new();
+                    for s in &agreeing {
+                        if let Some(Json::Arr(flow)) = s.site.get("arg_out_flow") {
+                            for f in flow {
+                                if let Some(a) = f.as_arr() {
+                                    if a.first().and_then(|v| v.as_i64())
+                                        != Some(pos)
+                                    {
+                                        continue;
+                                    }
+                                    let dll = a
+                                        .get(1)
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("");
+                                    if let Some(consumer) =
+                                        a.get(2).and_then(|v| v.as_str())
+                                    {
+                                        let consumer = resolve_ordinal_key(
+                                            dll,
+                                            consumer,
+                                            by_dll_ord,
+                                        );
+                                        let cpos = a
+                                            .get(3)
+                                            .and_then(|v| v.as_i64())
+                                            .unwrap_or(-1);
+                                        if let Some(behaviors) =
+                                            consumer_behavior.get(&(
+                                                dll.to_string(),
+                                                consumer,
+                                            ))
+                                        {
+                                            for b in behaviors {
+                                                if let Some((p, class)) =
+                                                    b.split_once(':')
+                                                {
+                                                    if p.parse::<i64>().ok()
+                                                        == Some(cpos)
+                                                    {
+                                                        *classes
+                                                            .entry(
+                                                                class
+                                                                    .to_string(),
+                                                            )
+                                                            .or_insert(0) += 1;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for (class, n) in classes {
+                        evidence
+                            .push(format!("arg{pos}:outconsumer-{class}-{n}"));
+                    }
                 }
             }
             for d in farr(own, "arg_atomic") {
@@ -4153,6 +4247,57 @@ fn infer_signatures_renamed(
             });
         }
     }
+    // Consumer behavior classes per export from its own
+    // code: "pos:class" for deref/arith/test0/call/atomic/
+    // branch-signed/branch-unsigned use of that parameter.
+    let mut consumer_behavior: HashMap<(String, String), Vec<String>> =
+        HashMap::new();
+    for a in analyses {
+        let mod_name = fs(a, "module").unwrap_or("").to_string();
+        if let Some(oc) = a.get("owncode") {
+            for (key, own) in oc.fields() {
+                let mut classes: Vec<String> = Vec::new();
+                for pos in ints(farr(own, "arg_deref")) {
+                    classes.push(format!("{pos}:deref"));
+                }
+                for pos in ints(farr(own, "arg_arith")) {
+                    classes.push(format!("{pos}:arith"));
+                }
+                for pos in ints(farr(own, "arg_test0")) {
+                    classes.push(format!("{pos}:test0"));
+                }
+                for pos in ints(farr(own, "arg_call")) {
+                    classes.push(format!("{pos}:call"));
+                }
+                for d in farr(own, "arg_atomic") {
+                    if let Some((p, _)) =
+                        d.as_str().and_then(|d| d.split_once(':'))
+                    {
+                        classes.push(format!("{p}:atomic"));
+                    }
+                }
+                for d in farr(own, "arg_branch_cond") {
+                    if let Some((p, cond)) =
+                        d.as_str().and_then(|d| d.split_once(':'))
+                    {
+                        let class = match cond {
+                            "lt" | "le" | "gt" | "ge" | "mi" | "pl" => {
+                                "branch-signed"
+                            }
+                            "hi" | "ls" | "hs" | "lo" | "cs" | "cc" => {
+                                "branch-unsigned"
+                            }
+                            _ => "branch-zero",
+                        };
+                        classes.push(format!("{p}:{class}"));
+                    }
+                }
+                classes.sort();
+                classes.dedup();
+                consumer_behavior.insert((mod_name.clone(), key.clone()), classes);
+            }
+        }
+    }
     let mut results_fields: Vec<(String, Json)> = Vec::new();
     for a in analyses {
         let mod_name = fs(a, "module").unwrap_or("").to_string();
@@ -4169,7 +4314,16 @@ fn infer_signatures_renamed(
                 .get(&(mod_name.clone(), key.clone()))
                 .map(|v| v.as_slice())
                 .unwrap_or(&[]);
-            let mut entry = infer_one(&mod_name, &key, e, own, sites, pdb.as_deref(), &by_dll_ord);
+            let mut entry = infer_one(
+                &mod_name,
+                &key,
+                e,
+                own,
+                sites,
+                pdb.as_deref(),
+                &by_dll_ord,
+                &consumer_behavior,
+            );
             if renamed.contains(&(mod_name.clone(), key.clone())) {
                 let mut ev = evidence_of(&entry);
                 ev.push("name-from-fwd".to_string());
