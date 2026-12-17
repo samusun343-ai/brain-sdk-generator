@@ -521,6 +521,7 @@ pub fn analysis_json(a: &ModuleAnalysis) -> Json {
                             ),
                             ("arg_consts", counts(&cs.arg_consts)),
                             ("arg_boolgen", counts(&cs.arg_boolgen)),
+                            ("arg_setup", counts(&cs.arg_setup)),
                             (
                                 "retval_checked_null",
                                 Json::Bool(cs.retval_checked_null),
@@ -3135,6 +3136,18 @@ pub fn infer_one(
         }
         out
     };
+    let agreeing_setup = |pos: i64| -> BTreeMap<String, i64> {
+        let mut out: BTreeMap<String, i64> = BTreeMap::new();
+        for s in &agreeing {
+            if let Some(mm) = site_pos_map(s.site, "arg_setup", pos) {
+                for (t, c) in mm.fields() {
+                    *out.entry(t.clone()).or_insert(0) +=
+                        c.as_i64().unwrap_or(0);
+                }
+            }
+        }
+        out
+    };
     let mut strong_adopted = false;
     let mut string_refined = false;
     let mut deref_adopted = false;
@@ -3418,6 +3431,14 @@ pub fn infer_one(
             // results used to be consumed only inside the gates
             // above and then discarded, which made the gates'
             // rejections unmeasurable from the output.
+            // Caller setup-kind census (stack-addr / adr /
+            // literal / loaded / fwd / const / arith): the
+            // second witness that separates single-scalar
+            // out parameters and string buffers from struct
+            // pointers.  Recorded for every position.
+            for (kind, n) in agreeing_setup(pos) {
+                evidence.push(format!("arg{pos}:setup-{kind}-{n}"));
+            }
             if ints(farr(own, "arg_test0")).contains(&pos) {
                 evidence.push(format!("arg{pos}:test0"));
             }

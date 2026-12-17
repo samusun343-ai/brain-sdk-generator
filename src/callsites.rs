@@ -34,6 +34,13 @@ pub struct CallSite {
     /// "condmov" (conditional mov #0/#1 materializing a
     /// comparison result) and "byteload" (ldrb/ldrsb) counts.
     pub arg_boolgen: BTreeMap<i64, BTreeMap<String, i64>>,
+    /// How the caller materialized each argument:
+    /// "stack-addr" (&local), "adr", "literal" (literal-pool
+    /// section address), "loaded" (memory load), "fwd"
+    /// (register/stack forward), "const", "arith".  The
+    /// stack-addr share separates single-scalar out
+    /// parameters from struct pointers.
+    pub arg_setup: BTreeMap<i64, BTreeMap<String, i64>>,
     pub retval_checked_null: bool,
     pub retval_used_ptr: bool,
     pub retval_stored: bool,
@@ -669,6 +676,7 @@ fn callsite_evidence(
             // hint is never None when strong in _arg_setup_hint.
             unreachable!()
         }
+        let has_const = const_kind.is_some();
         if let Some(kind) = const_kind {
             *cs.arg_consts.entry(pos).or_default().entry(kind).or_insert(0) += 1;
         }
@@ -697,6 +705,29 @@ fn callsite_evidence(
                 .entry(kind.to_string())
                 .or_insert(0) += 1;
         }
+        let op = insns[j].2.as_str();
+        let setup = if (base == "add" || base == "sub") && op.contains(", sp") {
+            "stack-addr"
+        } else if base == "adr" {
+            "adr"
+        } else if base == "ldr" && op.contains("[pc") {
+            if strong { "literal" } else { "const" }
+        } else if base == "ldr" && op.contains("[sp") {
+            "fwd"
+        } else if base.starts_with("ldr") {
+            "loaded"
+        } else if base == "mov" && !op.contains('#') {
+            "fwd"
+        } else if has_const {
+            "const"
+        } else {
+            "arith"
+        };
+        *cs.arg_setup
+            .entry(pos)
+            .or_default()
+            .entry(setup.to_string())
+            .or_insert(0) += 1;
     };
     if !dead_written.is_empty() {
         let mut argc = dead_written.keys().max().unwrap() + 1;
