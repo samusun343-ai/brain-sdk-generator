@@ -3074,6 +3074,7 @@ pub fn infer_one(
     // destruction-verb consumer is generation/destruction
     // pairing evidence for a handle return.
     let mut flow_args = 0i64;
+    let mut consumer_deref = 0i64;
     let mut flow_destroyed = 0i64;
     let mut destroyer_kinds: BTreeMap<String, i64> = BTreeMap::new();
     for s in sites {
@@ -3123,9 +3124,10 @@ pub fn infer_one(
                 }
             }
         }
-        for (class, n) in classes {
+        for (class, n) in &classes {
             evidence.push(format!("retval:consumer-{class}-{n}"));
         }
+        consumer_deref = classes.get("deref").copied().unwrap_or(0);
     }
     if flow_destroyed > 0 {
         evidence.push(format!("retval:destroyed-{flow_destroyed}"));
@@ -3980,6 +3982,21 @@ pub fn infer_one(
         ret = "HANDLE";
         evidence.push("retval:handle-flow".to_string());
     }
+    // Pointer return by consumer behavior: the return value
+    // flows into argument slots that the receiving functions
+    // dereference, at least three times and at least 80% of
+    // all its flows.  The ratio separates a pointer return
+    // (nearly every flow is dereferenced) from a scalar
+    // return whose register is later reused into a deref
+    // slot (a small minority of its flows).
+    if matches!(ret, "DWORD" | "BOOL" | "void")
+        && consumer_deref >= if ret == "DWORD" { 3 } else { 5 }
+        && flow_args > 0
+        && consumer_deref * 5 >= flow_args * 4
+    {
+        ret = "LPVOID";
+        evidence.push("retval:consumer-deref-ptr".to_string());
+    }
     let has_code_evidence = argc.is_some() || !sites.is_empty();
     let mut confidence: &'static str = if !has_code_evidence {
         "none"
@@ -4544,10 +4561,16 @@ pub fn apply_return_flow_typing(results: &mut Json, analyses: &[Json]) -> Vec<Js
         let proto = fs(&entry, "prototype").unwrap_or("").to_string();
         let (ret, _types, _argc) = parse_prototype(proto.trim_end_matches(';'));
         let Some(ret) = ret else { continue };
-        if ret != "DWORD" && ret != "void *" {
+        let ev = evidence_of(&entry);
+        // A consumer-deref LPVOID return is still generic:
+        // typed inflow may refine it to a string/handle type.
+        if ret != "DWORD"
+            && ret != "void *"
+            && !(ret == "LPVOID"
+                && ev.iter().any(|t| t == "retval:consumer-deref-ptr"))
+        {
             continue;
         }
-        let ev = evidence_of(&entry);
         let has = |tag: &str| ev.iter().any(|t| t == tag);
         let has_prefix = |prefix: &str| ev.iter().any(|t| t.starts_with(prefix));
         let cmps = cmp_consts(&ev);
@@ -4595,6 +4618,8 @@ pub fn apply_return_flow_typing(results: &mut Json, analyses: &[Json]) -> Vec<Js
         }
         let new_proto = if let Some(rest) = proto.strip_prefix("void *") {
             format!("{class} {rest}")
+        } else if let Some(rest) = proto.strip_prefix("LPVOID") {
+            format!("{class}{rest}")
         } else {
             format!("{class}{}", &proto["DWORD".len()..])
         };
