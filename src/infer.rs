@@ -1042,6 +1042,23 @@ pub fn choose_ret(own: &Json, sites: &[SiteRef]) -> Option<&'static str> {
     {
         return Some("BOOL");
     }
+    // Boolean normalization by masking: every return point
+    // yields r0 & 1 (or a 0/1 constant), so the value is
+    // provably boolean-valued even without a caller check.
+    {
+        let kinds: Vec<&str> = farr(own, "return_kinds_detail")
+            .iter()
+            .filter_map(|k| k.as_str())
+            .collect();
+        if !kinds.is_empty()
+            && kinds.iter().any(|k| *k == "bool-and1")
+            && kinds
+                .iter()
+                .all(|k| matches!(*k, "bool-and1" | "const01" | "bool-condmov"))
+        {
+            return Some("BOOL");
+        }
+    }
     if fb(own, "returns_ptr") || sites.iter().any(|s| fb(s.site, "retval_used_ptr")) {
         return Some("LPVOID");
     }

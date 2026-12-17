@@ -5389,8 +5389,10 @@ pub fn write_kit(
     write_text(&inc.join("wince_driver.h"), &driver_h.join("\n"))?;
     let extra_headers = vec![
         "windows.h".to_string(),
+        "wince.h".to_string(),
         "wince_kernel.h".to_string(),
         "wince_driver.h".to_string(),
+        "wince_types.h".to_string(),
     ];
     write_text(&inc.join("windows.h"), &windows_h_text())?;
     for mi in &kit_modules {
@@ -5653,6 +5655,7 @@ pub fn write_kit(
         })
         .collect();
     let mut manifest = Json::Obj(vec![
+        ("schema_version".into(), Json::int(1)),
         ("tool".into(), Json::str(TOOL_VERSION)),
         (
             "image".into(),
@@ -5879,7 +5882,82 @@ pub fn write_kit(
                         }
                     }
                 }
-                rows
+                // Merge by position: consts, const-shape and
+                // bool-consts rows restate the same observed
+                // argument position from different tags.  One
+                // row per (module, name, ordinal, pos) with
+                // the union of values and every kind/shape.
+                let mut merged: Vec<Json> = Vec::new();
+                let mut index: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
+                for row in rows {
+                    let key = format!(
+                        "{}|{}|{}|{}",
+                        row.get("module").and_then(|v| v.as_str()).unwrap_or(""),
+                        row.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                        row.get("ordinal").and_then(|v| v.as_i64()).unwrap_or(0),
+                        row.get("pos")
+                            .and_then(|v| v.as_i64())
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| "ret".into())
+                    );
+                    match index.get(&key) {
+                        None => {
+                            index.insert(key, merged.len());
+                            let mut kinds = Vec::new();
+                            if let Some(k) = row.get("kind").and_then(|v| v.as_str()) {
+                                kinds.push(Json::str(k));
+                            }
+                            let mut shapes = Vec::new();
+                            if let Some(sh) = row.get("shape").and_then(|v| v.as_str()) {
+                                shapes.push(Json::str(sh));
+                            }
+                            let mut row = row;
+                            row.set("kinds", Json::Arr(kinds));
+                            row.set("shapes", Json::Arr(shapes));
+                            merged.push(row);
+                        }
+                        Some(&i) => {
+                            let dst = &mut merged[i];
+                            if let Some(k) = row.get("kind").and_then(|v| v.as_str()) {
+                                let mut kinds = dst
+                                    .get("kinds")
+                                    .and_then(|v| v.as_arr())
+                                    .map(|a| a.to_vec())
+                                    .unwrap_or_default();
+                                if !kinds.iter().any(|x| x.as_str() == Some(k)) {
+                                    kinds.push(Json::str(k));
+                                    dst.set("kinds", Json::Arr(kinds));
+                                }
+                            }
+                            if let Some(sh) = row.get("shape").and_then(|v| v.as_str()) {
+                                let mut shapes = dst
+                                    .get("shapes")
+                                    .and_then(|v| v.as_arr())
+                                    .map(|a| a.to_vec())
+                                    .unwrap_or_default();
+                                if !shapes.iter().any(|x| x.as_str() == Some(sh)) {
+                                    shapes.push(Json::str(sh));
+                                    dst.set("shapes", Json::Arr(shapes));
+                                }
+                            }
+                            let mut values = dst
+                                .get("values")
+                                .and_then(|v| v.as_arr())
+                                .map(|a| a.to_vec())
+                                .unwrap_or_default();
+                            if let Some(vs) = row.get("values").and_then(|v| v.as_arr()) {
+                                for v in vs {
+                                    if !values.contains(v) {
+                                        values.push(v.clone());
+                                    }
+                                }
+                            }
+                            dst.set("values", Json::Arr(values));
+                        }
+                    }
+                }
+                merged
             }),
         ),
         (
@@ -5890,11 +5968,32 @@ pub fn write_kit(
                     let km = &ai.modules[*mi];
                     for r in &km.exports {
                         if let Some(target) = &r.export.forwarder {
+                            // "DLL.Name" or "DLL.#ordinal".
+                            let (tmod, tname) = match target.split_once('.') {
+                                Some((m, n)) => (m.to_string(), n.to_string()),
+                                None => (String::new(), target.clone()),
+                            };
+                            let tord = tname
+                                .strip_prefix('#')
+                                .and_then(|n| n.parse::<i64>().ok());
                             rows.push(Json::Obj(vec![
                                 ("module".into(), Json::Str(km.name.clone())),
                                 ("name".into(), Json::Str(r.c_name.clone())),
                                 ("ordinal".into(), Json::int(r.export.ordinal as i64)),
                                 ("target".into(), Json::Str(target.clone())),
+                                ("target_module".into(), Json::Str(tmod)),
+                                (
+                                    "target_name".into(),
+                                    if tord.is_some() {
+                                        Json::Null
+                                    } else {
+                                        Json::Str(tname)
+                                    },
+                                ),
+                                (
+                                    "target_ordinal".into(),
+                                    tord.map(Json::int).unwrap_or(Json::Null),
+                                ),
                             ]));
                         }
                     }
@@ -6116,7 +6215,8 @@ pub fn write_kit(
         (
             "def".into(),
             format!(
-                "PASS defs_written {} modules {}",
+                "PASS defs_written {} ({} module + ALL.def) modules {}",
+                kit_modules.len() + 1,
                 kit_modules.len(),
                 kit_modules.len()
             ),

@@ -677,6 +677,9 @@ pub fn verify_kit(
     // ordinal swaps, argc/type swaps and declaration edits
     // that count and name-set checks cannot.  Older kits
     // without the summary skip this check.
+    if manifest.get("schema_version").map(|v| json_i64(Some(v))) != Some(1) {
+        failures.push("manifest schema_version is not 1".into());
+    }
     if let Some(summary) = manifest
         .get("export_prototypes")
         .and_then(|v| v.as_arr())
@@ -791,7 +794,16 @@ pub fn verify_kit(
         let mut seen_def: HashSet<(String, String)> = HashSet::new();
         let mut data_keys: HashSet<(String, i64)> = HashSet::new();
         let mut export_keys: HashSet<(String, i64)> = HashSet::new();
+        let mut export_names: HashSet<(String, String)> = HashSet::new();
         for row in summary {
+            export_names.insert((
+                json_str(row.get("module")).to_lowercase(),
+                json_str(row.get("def_name")),
+            ));
+            export_names.insert((
+                json_str(row.get("module")).to_lowercase(),
+                json_str(row.get("decl_name")),
+            ));
             let module = json_str(row.get("module"));
             let ordinal = json_i64(row.get("ordinal"));
             if !seen_ord.insert((module.clone(), ordinal)) {
@@ -828,7 +840,14 @@ pub fn verify_kit(
             .get("observed_constants")
             .and_then(|v| v.as_arr())
         {
+            let mut seen_rows: HashSet<String> = HashSet::new();
             for row in rows {
+                if !seen_rows.insert(row.to_compact()) {
+                    failures.push(
+                        "manifest observed_constants has duplicate rows".into(),
+                    );
+                    break;
+                }
                 let key = (json_str(row.get("module")), json_i64(row.get("ordinal")));
                 if !export_keys.contains(&key) {
                     failures.push(format!(
@@ -862,6 +881,31 @@ pub fn verify_kit(
                         key.0, key.1
                     ));
                     break;
+                }
+                // Structured target must resolve inside the kit
+                // when it names a kit module.
+                let tmod = json_str(row.get("target_module"));
+                let tmod_file = format!("{}.dll", tmod.to_lowercase());
+                let in_kit = export_keys.iter().any(|(m, _)| *m == tmod_file);
+                if in_kit {
+                    let tord = row.get("target_ordinal").map(|v| json_i64(Some(v)));
+                    let tname = json_str(row.get("target_name"));
+                    let resolved = match tord {
+                        Some(o) if o > 0 => {
+                            export_keys.contains(&(tmod_file.clone(), o))
+                        }
+                        _ => export_names
+                            .contains(&(tmod_file.clone(), tname.clone())),
+                    };
+                    if !resolved {
+                        failures.push(format!(
+                            "manifest forwarder {}:{} target {} does not resolve",
+                            key.0,
+                            key.1,
+                            json_str(row.get("target"))
+                        ));
+                        break;
+                    }
                 }
             }
         }
