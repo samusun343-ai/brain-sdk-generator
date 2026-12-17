@@ -522,6 +522,41 @@ pub fn analysis_json(a: &ModuleAnalysis) -> Json {
                             ("arg_consts", counts(&cs.arg_consts)),
                             ("arg_boolgen", counts(&cs.arg_boolgen)),
                             ("arg_setup", counts(&cs.arg_setup)),
+                            ("arg_out_use", counts(&cs.arg_out_use)),
+                            (
+                                "arg_out_flow",
+                                Json::Arr(
+                                    cs.arg_out_flow
+                                        .iter()
+                                        .map(|(pos, d, k, cpos)| {
+                                            Json::Arr(vec![
+                                                Json::int(*pos),
+                                                Json::str(d),
+                                                Json::str(k),
+                                                Json::int(*cpos),
+                                            ])
+                                        })
+                                        .collect(),
+                                ),
+                            ),
+                            (
+                                "arg_out_cmp",
+                                Json::Obj(
+                                    cs.arg_out_cmp
+                                        .iter()
+                                        .map(|(k, v)| {
+                                            (
+                                                k.to_string(),
+                                                Json::Arr(
+                                                    v.iter()
+                                                        .map(|x| Json::int(*x))
+                                                        .collect(),
+                                                ),
+                                            )
+                                        })
+                                        .collect(),
+                                ),
+                            ),
                             (
                                 "retval_checked_null",
                                 Json::Bool(cs.retval_checked_null),
@@ -3438,6 +3473,39 @@ pub fn infer_one(
             // pointers.  Recorded for every position.
             for (kind, n) in agreeing_setup(pos) {
                 evidence.push(format!("arg{pos}:setup-{kind}-{n}"));
+            }
+            // Post-call out-param consumption census: how the
+            // caller uses the value written through a
+            // stack-addr argument.  Recorded for every
+            // position; gate use waits on calibration.
+            {
+                let mut outuse: BTreeMap<String, i64> = BTreeMap::new();
+                let mut outflow = 0i64;
+                for s in &agreeing {
+                    if let Some(mm) = site_pos_map(s.site, "arg_out_use", pos) {
+                        for (t, c) in mm.fields() {
+                            *outuse.entry(t.clone()).or_insert(0) +=
+                                c.as_i64().unwrap_or(0);
+                        }
+                    }
+                    if let Some(Json::Arr(flow)) = s.site.get("arg_out_flow") {
+                        outflow += flow
+                            .iter()
+                            .filter(|f| {
+                                f.as_arr()
+                                    .and_then(|a| a.first())
+                                    .and_then(|v| v.as_i64())
+                                    == Some(pos)
+                            })
+                            .count() as i64;
+                    }
+                }
+                for (kind, n) in outuse {
+                    evidence.push(format!("arg{pos}:outuse-{kind}-{n}"));
+                }
+                if outflow > 0 {
+                    evidence.push(format!("arg{pos}:outflow-{outflow}"));
+                }
             }
             if ints(farr(own, "arg_test0")).contains(&pos) {
                 evidence.push(format!("arg{pos}:test0"));

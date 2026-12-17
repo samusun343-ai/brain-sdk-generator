@@ -41,6 +41,25 @@ pub struct CallSite {
     /// stack-addr share separates single-scalar out
     /// parameters from struct pointers.
     pub arg_setup: BTreeMap<i64, BTreeMap<String, i64>>,
+    /// Stack-addr argument position -> caller stack slot offset
+    /// (the local whose address is passed).  Internal anchor for
+    /// the post-call out-param consumption census below.
+    pub arg_out_slots: BTreeMap<i64, i64>,
+    /// Post-call consumption of a stack-addr argument's slot,
+    /// per position: load width/sign/offset kinds, then how the
+    /// loaded value is used (deref / call / cmp / arith / store
+    /// / returned / never-loaded / preinit).  This is the
+    /// witness that separates a single-scalar out parameter
+    /// (loaded value used as a scalar) from a pointer-to-
+    /// pointer out (loaded value dereferenced or called),
+    /// which are identical before the call.
+    pub arg_out_use: BTreeMap<i64, BTreeMap<String, i64>>,
+    /// Consumer calls the loaded out value flows into:
+    /// (argument position, target_dll, target_key, consumer pos).
+    pub arg_out_flow: Vec<(i64, String, String, i64)>,
+    /// Constants the loaded out value is compared against,
+    /// per argument position.
+    pub arg_out_cmp: BTreeMap<i64, Vec<i64>>,
     pub retval_checked_null: bool,
     pub retval_used_ptr: bool,
     pub retval_stored: bool,
@@ -728,6 +747,12 @@ fn callsite_evidence(
             .or_default()
             .entry(setup.to_string())
             .or_insert(0) += 1;
+        if setup == "stack-addr" {
+            if let Some(imm) = parse_imm(op) {
+                let slot = if base == "sub" { -imm } else { imm };
+                cs.arg_out_slots.insert(pos, slot);
+            }
+        }
     };
     if !dead_written.is_empty() {
         let mut argc = dead_written.keys().max().unwrap() + 1;
@@ -765,6 +790,30 @@ fn callsite_evidence(
         }
     } else if stack_n > 0 {
         cs.argc = Some(4 + stack_n);
+    }
+    // Pre-initialization of an out slot: a store to the slot in
+    // the setup window means the parameter is in/out (or the
+    // caller seeds a default), not a pure out.  Recorded as a
+    // use kind so the census carries it beside post-call uses.
+    if !cs.arg_out_slots.is_empty() {
+        let slots: Vec<(i64, i64)> =
+            cs.arg_out_slots.iter().map(|(p, s)| (*p, *s)).collect();
+        for (pos, slot) in slots {
+            for j in window_lo..idx {
+                let m = base_mnemonic(&insns[j].1);
+                if matches!(m, "str" | "strh" | "strb")
+                    && insns[j].2.contains("[sp")
+                    && sp_offset(&insns[j].2) == Some(slot)
+                {
+                    *cs.arg_out_use
+                        .entry(pos)
+                        .or_default()
+                        .entry("preinit".to_string())
+                        .or_insert(0) += 1;
+                    break;
+                }
+            }
+        }
     }
     if is_tail {
         return cs;
@@ -1130,6 +1179,7 @@ pub fn scan_callsites(
             sites.push(cs);
         }
         track_retval_flow(&insns, base_rva, &sorted_starts, &sweep_calls, &mut sites);
+        track_out_slots(&insns, base_rva, &sorted_starts, &sweep_calls, &mut sites);
     }
     sites
 }
@@ -1284,6 +1334,217 @@ fn track_retval_flow(
             }
             if alias.is_empty() && slots.is_empty() {
                 break;
+            }
+        }
+    }
+}
+
+/// Forward-track each stack-addr argument's slot after the
+/// call: the load(s) from the slot (width/sign/offset) and how
+/// the loaded value is then used.  Same window and alias
+/// discipline as `track_retval_flow`; a store to the slot ends
+/// tracking for that position (slot reuse must not be read as
+/// consumption of the out value).
+fn track_out_slots(
+    insns: &[TextInsn],
+    base_rva: i64,
+    func_starts: &[i64],
+    calls: &[(usize, (String, String), usize)],
+    sites: &mut [CallSite],
+) {
+    let call_at: HashMap<usize, &(String, String)> =
+        calls.iter().map(|(idx, t, _)| (*idx, t)).collect();
+    for (start, _target, site_idx) in calls {
+        if sites[*site_idx].arg_out_slots.is_empty() {
+            continue;
+        }
+        let start_rva = base_rva + insns[*start].0 as i64;
+        let next_func = func_starts
+            .iter()
+            .copied()
+            .find(|f| *f > start_rva)
+            .unwrap_or(i64::MAX);
+        let mut end = (*start + 251).min(insns.len());
+        while end > *start + 1 && base_rva + insns[end - 1].0 as i64 >= next_func {
+            end -= 1;
+        }
+        let positions: Vec<(i64, i64)> = sites[*site_idx]
+            .arg_out_slots
+            .iter()
+            .map(|(p, s)| (*p, *s))
+            .collect();
+        for (pos, slot) in positions {
+            let mut alias: HashSet<u8> = HashSet::new();
+            let mut loaded = false;
+            let mut done = false;
+            let bump = |sites: &mut [CallSite], kind: &str| {
+                *sites[*site_idx]
+                    .arg_out_use
+                    .entry(pos)
+                    .or_default()
+                    .entry(kind.to_string())
+                    .or_insert(0) += 1;
+            };
+            for j in (*start + 1)..end {
+                let (_off, raw_mnemonic, op_str, _sz) = &insns[j];
+                let mnemonic = base_mnemonic(raw_mnemonic);
+                if (mnemonic == "bx" && op_str.trim() == "lr")
+                    || (matches!(mnemonic, "pop" | "ldm" | "ldmia" | "ldmfd")
+                        && op_str.contains("pc"))
+                    || (mnemonic == "mov" && op_str.trim() == "pc, lr")
+                {
+                    if alias.contains(&0) {
+                        bump(sites, "returned");
+                    }
+                    break;
+                }
+                // Slot load / slot overwrite.
+                if op_str.contains("[sp") {
+                    if let Some(off) = sp_offset(op_str) {
+                        let delta = off - slot;
+                        if (0..64).contains(&delta) {
+                            let dst = op_str
+                                .split(',')
+                                .next()
+                                .and_then(|p| reg_num(p.trim()));
+                            match mnemonic {
+                                "ldr" | "ldrh" | "ldrsh" | "ldrb" | "ldrsb" => {
+                                    let (w, sign) = match mnemonic {
+                                        "ldr" => (4, "u"),
+                                        "ldrh" => (2, "u"),
+                                        "ldrsh" => (2, "s"),
+                                        "ldrb" => (1, "u"),
+                                        _ => (1, "s"),
+                                    };
+                                    bump(
+                                        sites,
+                                        &format!("load-w{w}-{sign}-d{delta}"),
+                                    );
+                                    loaded = true;
+                                    if delta == 0 {
+                                        if let Some(d) = dst {
+                                            alias.insert(d);
+                                        }
+                                    }
+                                    continue;
+                                }
+                                "str" | "strh" | "strb" if delta == 0 => {
+                                    // Overwrite ends tracking; a
+                                    // store of the loaded value
+                                    // back is a scalar use first.
+                                    let src = op_str
+                                        .split(',')
+                                        .next()
+                                        .and_then(|p| reg_num(p.trim()));
+                                    if src.map(|s| alias.contains(&s)) == Some(true) {
+                                        bump(sites, "store-back");
+                                    }
+                                    done = true;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if let Some(consumer) = call_at.get(&j) {
+                    if j != *start {
+                        for cpos in 0..4u8 {
+                            if alias.contains(&cpos) {
+                                sites[*site_idx].arg_out_flow.push((
+                                    pos,
+                                    consumer.0.clone(),
+                                    consumer.1.clone(),
+                                    cpos as i64,
+                                ));
+                                bump(sites, "flow");
+                            }
+                        }
+                    }
+                    alias.retain(|r| *r >= 4);
+                    continue;
+                }
+                if matches!(mnemonic, "blx" | "bx") {
+                    if let Some(r) = reg_num(op_str.trim()) {
+                        if r != 14 && alias.contains(&r) {
+                            bump(sites, "call");
+                        }
+                    }
+                }
+                if matches!(mnemonic, "bl" | "blx") {
+                    alias.retain(|r| *r >= 4);
+                    continue;
+                }
+                if alias.is_empty() {
+                    continue;
+                }
+                let reads = crate::owncode::read_regs(mnemonic, op_str);
+                if reads.iter().any(|r| alias.contains(r)) {
+                    match mnemonic {
+                        "ldr" | "ldrh" | "ldrsh" | "ldrb" | "ldrsb"
+                        | "str" | "strh" | "strb"
+                            if op_str.contains("[r")
+                                && reads.iter().any(|r| alias.contains(r)) =>
+                        {
+                            // Base-register deref of the loaded
+                            // value (store source alone is the
+                            // "store" kind below).
+                            let base = op_str
+                                .split("[r")
+                                .nth(1)
+                                .and_then(|s| {
+                                    s.chars()
+                                        .take_while(|c| c.is_ascii_digit())
+                                        .collect::<String>()
+                                        .parse::<u8>()
+                                        .ok()
+                                });
+                            if base.map(|b| alias.contains(&b)) == Some(true) {
+                                bump(sites, "deref");
+                            } else if mnemonic.starts_with("str") {
+                                bump(sites, "store");
+                            }
+                        }
+                        "cmp" | "cmn" | "tst" | "teq" => {
+                            bump(sites, "cmp");
+                            if let Some(v) = parse_imm(op_str) {
+                                sites[*site_idx]
+                                    .arg_out_cmp
+                                    .entry(pos)
+                                    .or_default()
+                                    .push(if mnemonic == "cmn" { -v } else { v });
+                            }
+                        }
+                        "add" | "sub" | "and" | "orr" | "eor" | "mul"
+                        | "lsl" | "lsr" | "asr" | "rsb" | "bic" | "mvn" => {
+                            bump(sites, "arith");
+                        }
+                        "mov" => {}
+                        _ => {}
+                    }
+                }
+                if mnemonic == "mov" {
+                    let parts: Vec<&str> = op_str.split(',').collect();
+                    if parts.len() == 2 {
+                        if let (Some(dst), Some(src)) = (
+                            reg_num(parts[0].trim()),
+                            reg_num(parts[1].trim()),
+                        ) {
+                            if alias.contains(&src) {
+                                alias.insert(dst);
+                            } else {
+                                alias.remove(&dst);
+                            }
+                            continue;
+                        }
+                    }
+                }
+                for r in all_dest_regs(mnemonic, op_str) {
+                    alias.remove(&r);
+                }
+            }
+            if !loaded && !done {
+                bump(sites, "never-loaded");
             }
         }
     }
