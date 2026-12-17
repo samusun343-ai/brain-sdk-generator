@@ -191,6 +191,7 @@ struct CalleeInfo {
     returns_ptr: bool,
     arg_deref: Vec<u8>,
     arg_deref_subidx: Vec<u8>,
+    arg_deref_detail: Vec<String>,
     stack_ptr: Vec<i64>,
     is_thumb: bool,
     consume: BTreeSet<u8>,
@@ -221,6 +222,7 @@ impl CalleeInfo {
             returns_ptr: oc.returns_ptr,
             arg_deref: oc.arg_deref.clone(),
             arg_deref_subidx: oc.arg_deref_subidx.clone(),
+            arg_deref_detail: oc.arg_deref_detail.clone(),
             stack_ptr: oc.stack_ptr.clone(),
             is_thumb,
             consume: oc.rbw_regs.iter().copied().collect(),
@@ -370,11 +372,18 @@ pub fn analyze_module_pe(
         let mut changed = false;
         let starts: Vec<i64> = callee_info.keys().copied().collect();
         for start in starts {
-            let (calls, origins, cur0) = {
+            let (calls, origins, cur0, detail0) = {
                 let info = &callee_info[&start];
-                (info.calls.clone(), info.call_arg_origin.clone(), set(&info.arg_deref))
+                (
+                    info.calls.clone(),
+                    info.call_arg_origin.clone(),
+                    set(&info.arg_deref),
+                    info.arg_deref_detail.clone(),
+                )
             };
             let mut cur = cur0.clone();
+            let mut detail: std::collections::BTreeSet<String> =
+                detail0.iter().cloned().collect();
             for (ci, (tgt_va, _live)) in calls.iter().enumerate() {
                 let tgt_va = match tgt_va {
                     Some(v) => *v,
@@ -405,9 +414,39 @@ pub fn analyze_module_pe(
                         }
                     }
                 }
+                // Detail propagation: remap the callee's
+                // per-access detail through the argument
+                // origin, capped so a widely-forwarded
+                // structure cannot blow up the record.
+                if detail.len() < 128 {
+                    for d in &tgt.arg_deref_detail {
+                        let parts: Vec<&str> = d.split(':').collect();
+                        if parts.len() != 4 {
+                            continue;
+                        }
+                        let Ok(j) = parts[0].parse::<usize>() else {
+                            continue;
+                        };
+                        if j >= org.len() || !tderef.contains(&(j as u8)) {
+                            continue;
+                        }
+                        if let Some(o) = org[j] {
+                            if detail.insert(format!(
+                                "{o}:{}:{}:{}",
+                                parts[1], parts[2], parts[3]
+                            )) {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
             }
             if cur != cur0 {
                 callee_info.get_mut(&start).unwrap().arg_deref = sorted(&cur);
+            }
+            if detail.len() != detail0.len() {
+                callee_info.get_mut(&start).unwrap().arg_deref_detail =
+                    detail.into_iter().collect();
             }
         }
         if !changed {
@@ -433,6 +472,14 @@ pub fn analyze_module_pe(
             oc.arg_deref = info.arg_deref.clone();
             oc.arg_deref_transfer =
                 sorted(&set(&info.arg_deref).difference(&direct).copied().collect());
+            let direct_detail: std::collections::BTreeSet<&String> =
+                oc.arg_deref_detail.iter().collect();
+            oc.arg_deref_detail_transfer = info
+                .arg_deref_detail
+                .iter()
+                .filter(|d| !direct_detail.contains(d))
+                .cloned()
+                .collect();
         }
         let key = export_key(e);
         match owncode_idx.get(&key) {

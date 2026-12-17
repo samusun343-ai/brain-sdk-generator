@@ -460,6 +460,10 @@ pub fn owncode_from_json(v: &Json) -> OwnCode {
             })
             .collect(),
         arg_deref_transfer: j_u8s(v, "arg_deref_transfer"),
+        arg_deref_detail_transfer: j_strs(v, "arg_deref_detail_transfer"),
+        return_kinds_detail: j_strs(v, "return_kinds_detail"),
+        arg_atomic: j_strs(v, "arg_atomic"),
+        arg_branch_cond: j_strs(v, "arg_branch_cond"),
         passthrough_argc: j_i64(v, "passthrough_argc"),
         passthrough_target_rva: j_i64(v, "passthrough_target_rva"),
         passthrough_forwarded: j_opt_u8s(v, "passthrough_forwarded"),

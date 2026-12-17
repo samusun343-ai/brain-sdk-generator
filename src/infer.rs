@@ -319,6 +319,16 @@ pub fn owncode_json(oc: &OwnCode) -> Json {
             ),
         ),
         ("arg_deref_transfer".into(), jarr_u8(&oc.arg_deref_transfer)),
+        (
+            "arg_deref_detail_transfer".into(),
+            jarr_str(&oc.arg_deref_detail_transfer),
+        ),
+        (
+            "return_kinds_detail".into(),
+            jarr_str(&oc.return_kinds_detail),
+        ),
+        ("arg_atomic".into(), jarr_str(&oc.arg_atomic)),
+        ("arg_branch_cond".into(), jarr_str(&oc.arg_branch_cond)),
         ("arg_deref_subidx".into(), jarr_u8(&oc.arg_deref_subidx)),
         (
             "call_stack_stores".into(),
@@ -3519,6 +3529,52 @@ pub fn infer_one(
                     evidence.push(format!("arg{pos}:outflow-{outflow}"));
                 }
             }
+            for d in farr(own, "arg_atomic") {
+                if let Some((p, k)) = d.as_str().and_then(|d| d.split_once(':')) {
+                    if p.parse::<i64>().ok() == Some(pos) {
+                        evidence.push(format!("arg{pos}:atomic-{k}"));
+                    }
+                }
+            }
+            for d in farr(own, "arg_branch_cond") {
+                if let Some((p, k)) = d.as_str().and_then(|d| d.split_once(':')) {
+                    if p.parse::<i64>().ok() == Some(pos) {
+                        evidence.push(format!("arg{pos}:branch-{k}"));
+                    }
+                }
+            }
+            {
+                // Transfer deref detail census: layout reached
+                // through internal forwarding only.
+                let mut size_lb: i64 = 0;
+                let mut widths: BTreeSet<i64> = BTreeSet::new();
+                let mut dirs: BTreeSet<&str> = BTreeSet::new();
+                for d in farr(own, "arg_deref_detail_transfer") {
+                    let Some(d) = d.as_str() else { continue };
+                    let parts: Vec<&str> = d.split(':').collect();
+                    if parts.len() != 4
+                        || parts[0].parse::<i64>().ok() != Some(pos)
+                    {
+                        continue;
+                    }
+                    let off = parts[1].parse::<i64>().unwrap_or(0);
+                    let w = parts[2].parse::<i64>().unwrap_or(0);
+                    if off >= 0 {
+                        size_lb = size_lb.max(off + w);
+                    }
+                    widths.insert(w);
+                    dirs.insert(parts[3]);
+                }
+                if size_lb > 0 {
+                    let wlist: Vec<String> =
+                        widths.iter().map(|w| w.to_string()).collect();
+                    evidence.push(format!(
+                        "arg{pos}:deref-transfer-size>={size_lb}-widths-{}-{}",
+                        wlist.join(","),
+                        dirs.iter().copied().collect::<Vec<_>>().join("")
+                    ));
+                }
+            }
             if ints(farr(own, "arg_test0")).contains(&pos) {
                 evidence.push(format!("arg{pos}:test0"));
             }
@@ -3779,6 +3835,17 @@ pub fn infer_one(
         .count();
     if retval_called > 0 {
         evidence.push(format!("retval:called-{retval_called}"));
+    }
+    {
+        let mut kinds: BTreeMap<String, i64> = BTreeMap::new();
+        for k in farr(own, "return_kinds_detail") {
+            if let Some(k) = k.as_str() {
+                *kinds.entry(k.to_string()).or_insert(0) += 1;
+            }
+        }
+        for (k, n) in kinds {
+            evidence.push(format!("retval:kind-{k}-{n}"));
+        }
     }
     // A NULL check and a 2% rate floor separate a real
     // function-pointer return (checked, then called) from a

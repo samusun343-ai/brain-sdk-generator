@@ -119,6 +119,21 @@ pub struct OwnCode {
     pub internal_callee: Option<Json>,
     pub jumpthrough_targets: Vec<(i64, String, String)>,
     pub arg_deref_transfer: Vec<u8>,
+    /// Deref detail propagated through internal calls by the
+    /// transfer fixpoint, same "pos:offset:width:rw" shape as
+    /// arg_deref_detail but weaker (one or more hops).
+    pub arg_deref_detail_transfer: Vec<String>,
+    /// Return-value kind at each return point, finer than
+    /// returns_boolish/returns_ptr: const01, bool-condmov,
+    /// bool-and1, ptr, field-load, arg-copy, call-result,
+    /// const-other, other.
+    pub return_kinds_detail: Vec<String>,
+    /// "pos:kind" atomic accesses (ldrex/strex/swp/swpb)
+    /// through a parameter: the lock/counter parameter shape.
+    pub arg_atomic: Vec<String>,
+    /// "pos:cond" conditional branches on a compare of a
+    /// parameter: signed vs unsigned vs zero test shape.
+    pub arg_branch_cond: Vec<String>,
     pub passthrough_argc: Option<i64>,
     pub passthrough_target_rva: Option<i64>,
     pub passthrough_forwarded: Option<Vec<u8>>,
@@ -597,6 +612,10 @@ fn scan_body(
     let mut arg_deref: BTreeSet<u8> = BTreeSet::new();
     let mut arg_deref_subidx: BTreeSet<u8> = BTreeSet::new();
     let mut arg_deref_detail: BTreeSet<String> = BTreeSet::new();
+    let mut return_kinds_detail: Vec<String> = Vec::new();
+    let mut arg_atomic: BTreeSet<String> = BTreeSet::new();
+    let mut arg_branch_cond: BTreeSet<String> = BTreeSet::new();
+    let mut last_cmp_pos: Option<i64> = None;
     let mut stack_ptr: BTreeSet<i64> = BTreeSet::new();
     let mut arg_arith: BTreeSet<i64> = BTreeSet::new();
     let mut arg_call: BTreeSet<i64> = BTreeSet::new();
@@ -1184,6 +1203,65 @@ fn scan_body(
                 }
             }
         }
+        // Atomic access through a parameter, and conditional
+        // branches on a parameter compare (census).
+        if matches!(mnemonic, "ldrex" | "strex" | "swp" | "swpb") {
+            if let Some(base) = bracket_base(op_str) {
+                let mut positions: Vec<i64> = Vec::new();
+                if !written_before.contains(&base) && base <= 3 {
+                    positions.push(base as i64);
+                }
+                if let Some(v) = stack_loaded.get(&base) {
+                    positions.push(4 + *v);
+                }
+                if let Some(v) = spill_loaded.get(&base) {
+                    positions.push(*v as i64);
+                }
+                if let Some(v) = copy_of.get(&base) {
+                    positions.push(*v as i64);
+                }
+                for pos in positions {
+                    arg_atomic.insert(format!("{pos}:{mnemonic}"));
+                }
+            }
+        }
+        if matches!(mnemonic, "cmp" | "cmn" | "tst" | "teq") {
+            last_cmp_pos = None;
+            if let Some((name, _)) = reg_token(op_str) {
+                if let Some(r) = reg_num(name) {
+                    if !written_before.contains(&r) && r <= 3 {
+                        last_cmp_pos = Some(r as i64);
+                    } else if let Some(v) = copy_of.get(&r) {
+                        last_cmp_pos = Some(*v as i64);
+                    } else if let Some(v) = spill_loaded.get(&r) {
+                        last_cmp_pos = Some(*v as i64);
+                    } else if let Some(v) = stack_loaded.get(&r) {
+                        last_cmp_pos = Some(4 + *v);
+                    }
+                }
+            }
+        } else if raw_mnemonic.starts_with('b')
+            && raw_mnemonic.len() > 1
+            && !matches!(mnemonic, "bl" | "blx" | "bx")
+        {
+            if let Some(pos) = last_cmp_pos {
+                let cond = &raw_mnemonic[1..];
+                if matches!(
+                    cond,
+                    "eq" | "ne" | "cs" | "hs" | "cc" | "lo" | "mi" | "pl" | "vs"
+                        | "vc" | "hi" | "ls" | "ge" | "lt" | "gt" | "le"
+                ) {
+                    arg_branch_cond.insert(format!("{pos}:{cond}"));
+                }
+            }
+            last_cmp_pos = None;
+        } else if mnemonic != "cmp" {
+            // Keep the compare alive across predicated
+            // instructions only; anything else ends it.
+            if !raw_mnemonic.ends_with("eq") && !raw_mnemonic.ends_with("ne") {
+                last_cmp_pos = None;
+            }
+        }
         // Outgoing stack stores.
         if mnemonic == "str" && op_str.contains("[sp") && !op_str.contains("]!") {
             if let Some((src, simm)) = str_sp_store(op_str) {
@@ -1509,7 +1587,23 @@ fn scan_body(
             r0_written_any = true;
             if mnemonic == "mov" && op_str.contains('#') {
                 let imm = parse_imm(op_str);
-                r0_last_kind = if matches!(imm, Some(0 | 1)) { "const01" } else { "other" };
+                r0_last_kind = if matches!(imm, Some(0 | 1)) {
+                    if raw_mnemonic == "mov" { "const01" } else { "bool-condmov" }
+                } else {
+                    "const-other"
+                };
+            } else if mnemonic == "and" && parse_imm(op_str) == Some(1) {
+                r0_last_kind = "bool-and1";
+            } else if matches!(mnemonic, "ldr" | "ldrb" | "ldrh") && op_str.contains('[') {
+                r0_last_kind = "field-load";
+            } else if mnemonic == "mov"
+                && op_str
+                    .split(',')
+                    .nth(1)
+                    .map(|t| reg_num(t.trim()).is_some())
+                    .unwrap_or(false)
+            {
+                r0_last_kind = "arg-copy";
             } else if mnemonic == "adr" {
                 r0_last_kind = "ptr";
             } else if mnemonic == "add" && (op_str.contains(", sp") || op_str.contains(", pc")) {
@@ -1643,7 +1737,7 @@ fn scan_body(
                 synth_ptr_regs.remove(&r);
                 synth_ptr_base.remove(&r);
             }
-            r0_last_kind = "other";
+            r0_last_kind = "call-result";
             r0_written_any = true;
         }
         // Returns.
@@ -1660,6 +1754,7 @@ fn scan_body(
         if is_return {
             oc.saw_return = true;
             return_kinds.push(r0_last_kind);
+            return_kinds_detail.push(r0_last_kind.to_string());
             if matches!(
                 raw_mnemonic,
                 "bx" | "pop" | "ldm" | "ldmia" | "ldmfd" | "ldmib" | "ldmda" | "ldmdb" | "mov"
@@ -1716,6 +1811,9 @@ fn scan_body(
     oc.arg_deref = arg_deref.into_iter().collect();
     oc.arg_deref_subidx = arg_deref_subidx.into_iter().collect();
     oc.arg_deref_detail = arg_deref_detail.into_iter().collect();
+    oc.return_kinds_detail = return_kinds_detail;
+    oc.arg_atomic = arg_atomic.into_iter().collect();
+    oc.arg_branch_cond = arg_branch_cond.into_iter().collect();
     oc.stack_ptr = stack_ptr.into_iter().collect();
     oc.arg_arith = arg_arith.into_iter().collect();
     oc.arg_call = arg_call.into_iter().collect();
@@ -1778,7 +1876,9 @@ fn scan_body(
     };
     oc.returns_value = r0_written_any;
     if !return_kinds.is_empty() {
-        oc.returns_boolish = return_kinds.iter().all(|k| *k == "const01");
+        oc.returns_boolish = return_kinds
+            .iter()
+            .all(|k| matches!(*k, "const01" | "bool-condmov"));
         oc.returns_ptr = return_kinds.iter().all(|k| *k == "ptr");
     }
 }
