@@ -2134,7 +2134,9 @@ pub fn decide(
 // joint_fresh
 // ---------------------------------------------------------------------------
 
-const POINTER_HINTS: [&str; 4] = ["LPVOID", "LPWSTR", "LPSTR", "FARPROC"];
+const POINTER_HINTS: [&str; 7] = [
+    "LPVOID", "LPWSTR", "LPSTR", "FARPROC", "LPDWORD", "LPWORD", "LPBYTE",
+];
 
 pub fn build_joint_data(
     analyses_in: &[Json],
@@ -2699,9 +2701,10 @@ pub fn build_bindiff_matches(
 // joint_proto_r6c validation gate
 // ---------------------------------------------------------------------------
 
-const R6C_POINTER_LIKE: [&str; 13] = [
+const R6C_POINTER_LIKE: [&str; 15] = [
     "LPVOID", "LPCVOID", "LPWSTR", "LPSTR", "LPCTSTR", "LPCWSTR", "LPCSTR",
-    "PVOID", "LPBYTE", "PBYTE", "void *", "LPVOID *", "FARPROC",
+    "PVOID", "LPBYTE", "PBYTE", "void *", "LPVOID *", "FARPROC", "LPDWORD",
+    "LPWORD",
 ];
 pub const TAG_SLOT: &str = "joint:r6c:verified-twin-type";
 pub const TAG_RET: &str = "joint:r6c:verified-twin-ret";

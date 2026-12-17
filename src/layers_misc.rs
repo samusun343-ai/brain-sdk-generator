@@ -351,7 +351,7 @@ pub fn is_placeholder_prototype(record: &Json) -> bool {
 
 const NAMED_POINTER_TYPES: &[&str] = &[
     "LPVOID", "LPCVOID", "PVOID", "LPSTR", "LPWSTR", "LPCSTR", "LPCWSTR", "LPBYTE",
-    "LPCBYTE", "LPTSTR", "LPCTSTR",
+    "LPCBYTE", "LPTSTR", "LPCTSTR", "LPDWORD", "LPWORD",
 ];
 const GENERIC_POINTER_TYPES: &[&str] = &["LPVOID", "LPCVOID", "PVOID", "void *"];
 

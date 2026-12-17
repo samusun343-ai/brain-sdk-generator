@@ -3183,6 +3183,18 @@ pub fn infer_one(
         }
         out
     };
+    let agreeing_outuse = |pos: i64| -> BTreeMap<String, i64> {
+        let mut out: BTreeMap<String, i64> = BTreeMap::new();
+        for s in &agreeing {
+            if let Some(mm) = site_pos_map(s.site, "arg_out_use", pos) {
+                for (t, c) in mm.fields() {
+                    *out.entry(t.clone()).or_insert(0) +=
+                        c.as_i64().unwrap_or(0);
+                }
+            }
+        }
+        out
+    };
     let mut strong_adopted = false;
     let mut string_refined = false;
     let mut deref_adopted = false;
@@ -3624,6 +3636,82 @@ pub fn infer_one(
             deref_adopted = true;
             if ints(farr(own, "arg_deref_transfer")).contains(&pos) {
                 transfer_deref_adopted = true;
+            }
+        }
+        // Single-scalar out parameter: the body writes exactly
+        // one scalar (width 1/2/4 at offset 0, write-only),
+        // callers pass a stack local's address, and after the
+        // call they load that scalar and use it as a scalar
+        // (compare/arithmetic/store) at least as often as they
+        // pass it on, never dereferencing or calling through
+        // it.  The post-call consumption is what separates
+        // this from a pointer-to-pointer out, which is
+        // identical before the call (precision4 R9) and shows
+        // deref/call uses after it.
+        let lp_positions: Vec<i64> = arg_types
+            .iter()
+            .filter(|(_, t)| t.as_str() == "LPVOID")
+            .map(|(p, _)| *p)
+            .collect();
+        for pos in lp_positions {
+            let mut widths: BTreeSet<i64> = BTreeSet::new();
+            let mut single = true;
+            let mut any = false;
+            for d in farr(own, "arg_deref_detail") {
+                let Some(d) = d.as_str() else { continue };
+                let parts: Vec<&str> = d.split(':').collect();
+                if parts.len() != 4
+                    || parts[0].parse::<i64>().ok() != Some(pos)
+                {
+                    continue;
+                }
+                any = true;
+                if parts[1] != "0" || parts[3] != "w" {
+                    single = false;
+                }
+                if let Ok(w) = parts[2].parse::<i64>() {
+                    widths.insert(w);
+                }
+            }
+            if !any || !single || widths.len() != 1 {
+                continue;
+            }
+            let width = *widths.iter().next().unwrap();
+            let Some(lp_type) = (match width {
+                1 => Some("LPBYTE"),
+                2 => Some("LPWORD"),
+                4 => Some("LPDWORD"),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let setup = agreeing_setup(pos);
+            let stack_addr = setup.get("stack-addr").copied().unwrap_or(0);
+            let setup_total: i64 = setup.values().sum();
+            if stack_addr < 2 || stack_addr * 2 <= setup_total {
+                continue;
+            }
+            let outuse = agreeing_outuse(pos);
+            let loads = outuse
+                .get(&format!("load-w{width}-u-d0"))
+                .copied()
+                .unwrap_or(0)
+                + outuse
+                    .get(&format!("load-w{width}-s-d0"))
+                    .copied()
+                    .unwrap_or(0);
+            let scalar_use = outuse.get("cmp").copied().unwrap_or(0)
+                + outuse.get("arith").copied().unwrap_or(0)
+                + outuse.get("store").copied().unwrap_or(0);
+            let flow = outuse.get("flow").copied().unwrap_or(0);
+            if loads >= 2
+                && scalar_use >= 1
+                && scalar_use >= flow
+                && outuse.get("deref").copied().unwrap_or(0) == 0
+                && outuse.get("call").copied().unwrap_or(0) == 0
+            {
+                arg_types.insert(pos, lp_type.to_string());
+                evidence.push(format!("arg{pos}:scalar-out-{lp_type}"));
             }
         }
     }

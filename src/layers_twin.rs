@@ -1831,7 +1831,8 @@ fn specificity(t: &str) -> Option<i64> {
         "DWORD" | "void *" => Some(0),
         "LONG" => Some(1),
         "LPVOID" => Some(2),
-        "HANDLE" | "FARPROC" | "LPWSTR" | "LPSTR" | "LPCTSTR" | "LPCSTR" => Some(3),
+        "HANDLE" | "FARPROC" | "LPWSTR" | "LPSTR" | "LPCTSTR" | "LPCSTR"
+        | "LPDWORD" | "LPWORD" | "LPBYTE" => Some(3),
         _ => None,
     }
 }
@@ -2615,7 +2616,8 @@ pub fn apply_family_reconcile(results: &mut Json) -> (Vec<Json>, Vec<Json>) {
                             && matches!(
                                 winner,
                                 "HANDLE" | "FARPROC" | "LPWSTR" | "LPSTR"
-                                    | "LPCTSTR" | "LPCSTR"
+                                    | "LPCTSTR" | "LPCSTR" | "LPDWORD"
+                                    | "LPWORD" | "LPBYTE"
                             ))
                 });
                 if !losers_ok {
