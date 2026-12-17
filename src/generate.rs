@@ -5799,9 +5799,75 @@ pub fn write_kit(
                         let (_, ret, types) =
                             crate::verify::decl_summary(&line)
                                 .unwrap_or_default();
+                        // Confidence axes: argc agreement, return
+                        // kind, and how many argument slots carry
+                        // a specific (non-placeholder) type.  The
+                        // single confidence label cannot separate
+                        // "argc certain, types placeholder" from
+                        // "types rich, argc single-witness".
+                        let agree = r
+                            .sig_evidence
+                            .iter()
+                            .filter_map(|t| {
+                                t.strip_prefix("callsites:")
+                                    .and_then(|r| r.strip_suffix("-agree"))
+                                    .and_then(|n| n.parse::<i64>().ok())
+                            })
+                            .max()
+                            .unwrap_or(0);
+                        let ret_kind = r
+                            .sig_evidence
+                            .iter()
+                            .find_map(|t| {
+                                t.strip_prefix("retval:kind-")
+                                    .and_then(|r| r.rsplit_once('-'))
+                                    .map(|(k, _)| k.to_string())
+                            })
+                            .unwrap_or_default();
+                        let typed_args = types
+                            .iter()
+                            .filter(|t| {
+                                !matches!(
+                                    t.as_str(),
+                                    "DWORD" | "LPVOID" | "void *" | "..."
+                                )
+                            })
+                            .count() as i64;
+                        let placeholder_args = types
+                            .iter()
+                            .filter(|t| {
+                                matches!(t.as_str(), "DWORD" | "LPVOID")
+                            })
+                            .count() as i64;
                         rows.push(Json::Obj(vec![
                             ("module".into(), Json::Str(km.name.clone())),
                             ("def_name".into(), Json::Str(def_name)),
+                            (
+                                "sig_source".into(),
+                                Json::Str(r.sig_source.clone()),
+                            ),
+                            (
+                                "sig_confidence".into(),
+                                Json::Str(r.sig_confidence.clone()),
+                            ),
+                            (
+                                "confidence_axes".into(),
+                                Json::Obj(vec![
+                                    ("argc_agree".into(), Json::int(agree)),
+                                    (
+                                        "ret_kind".into(),
+                                        Json::Str(ret_kind),
+                                    ),
+                                    (
+                                        "typed_args".into(),
+                                        Json::int(typed_args),
+                                    ),
+                                    (
+                                        "placeholder_args".into(),
+                                        Json::int(placeholder_args),
+                                    ),
+                                ]),
+                            ),
                             (
                                 "decl_name".into(),
                                 Json::Str(r.c_name.clone()),

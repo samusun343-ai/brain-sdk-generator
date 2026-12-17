@@ -819,6 +819,28 @@ pub fn verify_kit(
                 ));
                 break;
             }
+            let conf = json_str(row.get("sig_confidence"));
+            if !matches!(conf.as_str(), "high" | "medium" | "low" | "none") {
+                failures.push(format!(
+                    "manifest export_prototypes {module} ordinal {ordinal} has bad sig_confidence {conf}"
+                ));
+                break;
+            }
+            if let Some(axes) = row.get("confidence_axes") {
+                let typed = json_i64(axes.get("typed_args"));
+                let placeholder = json_i64(axes.get("placeholder_args"));
+                let nparams = row
+                    .get("param_types")
+                    .and_then(|v| v.as_arr())
+                    .map(|a| a.len() as i64)
+                    .unwrap_or(0);
+                if typed < 0 || placeholder < 0 || typed + placeholder > nparams {
+                    failures.push(format!(
+                        "manifest export_prototypes {module} ordinal {ordinal} confidence_axes inconsistent with param_types"
+                    ));
+                    break;
+                }
+            }
             export_keys.insert((module.clone(), ordinal));
             if row.get("data").map(|v| v.truthy()).unwrap_or(false) {
                 data_keys.insert((module, ordinal));
