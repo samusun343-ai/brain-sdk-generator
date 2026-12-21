@@ -26,7 +26,10 @@
 use crate::b000ff::crc32;
 use crate::detect::detect_input;
 use crate::fat::{parse_mbr_partitions, FatVolume};
-use crate::infer::{dword_count, norm_type, POINTER_LIKE};
+use crate::infer::{
+    dword_count, norm_type, stream_contract_argc, stream_driver_family_prefix,
+    stream_entry_verb, POINTER_LIKE,
+};
 use crate::model::{parse_prototype, Json};
 use crate::naming::{
     name_prototype, parse_prototype as parse_named_prototype, NamedPrototype,
@@ -399,16 +402,24 @@ fn const_string_params(decl: &str, evidence: &[String]) -> String {
     // invite passing a literal to be overwritten, so those
     // positions keep the mutable form.
     let write_pos = |pos: usize| {
-        let prefix = format!("arg{pos}:deref-size>=");
+        // Direct and transfer census alike: a position the
+        // body forwards to an internal callee that writes
+        // through it is an output buffer too.
+        let prefixes = [
+            format!("arg{pos}:deref-size>="),
+            format!("arg{pos}:deref-transfer-size>="),
+        ];
         evidence.iter().any(|t| {
-            t.strip_prefix(&prefix)
-                .map(|rest| {
-                    rest.rsplit('-')
-                        .next()
-                        .map(|dirs| dirs.contains('w'))
-                        .unwrap_or(false)
-                })
-                .unwrap_or(false)
+            prefixes.iter().any(|prefix| {
+                t.strip_prefix(prefix)
+                    .map(|rest| {
+                        rest.rsplit('-')
+                            .next()
+                            .map(|dirs| dirs.contains('w'))
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false)
+            })
         })
     };
     let parts: Vec<String> = parts
@@ -861,7 +872,10 @@ fn interface_family_basis(
             }
         }
     }
-    prefix_counts.sort_by(|a, b| b.1.cmp(&a.1));
+    // Tie-break by prefix: iteration over the HashSet name set
+    // is randomized per process, and equal counts otherwise
+    // jitter the basis string order (cycle19 Q7).
+    prefix_counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     if let Some((prefix, count)) = prefix_counts.first() {
         if *count >= 5 && *count * 2 > names.len() {
             return Some(format!(
@@ -926,7 +940,7 @@ fn common_stem(names: &HashSet<String>) -> Option<(String, usize)> {
             }
         }
     }
-    counts.sort_by(|a, b| b.1.cmp(&a.1));
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let (stem, count) = counts.into_iter().next()?;
     if count >= 2 && count * 5 >= names.len() * 2 {
         Some((stem, count))
@@ -948,6 +962,12 @@ pub struct ResolvedExport {
     /// the duplicate-canonical ranking input.
     pub sig_gate_confidence: String,
     pub sig_evidence: Vec<String>,
+    /// Per-tag reconciled caller sites (cycle 56 display):
+    /// size of the union of `sig_anchors.per_tag` call-site
+    /// indices over matched in-scope tags.  A lower bound on
+    /// caller agreement scale; None when the inference entry
+    /// carries no per-tag record.  Display only.
+    pub caller_matched_sites: Option<usize>,
     pub c_name: String,
     pub c_name_is_placeholder: bool,
     pub ghidra_prototype: String,
@@ -977,6 +997,7 @@ impl ResolvedExport {
             sig_usable: false,
             sig_gate_confidence: String::new(),
             sig_evidence: Vec::new(),
+            caller_matched_sites: None,
             c_name: String::new(),
             c_name_is_placeholder: false,
             ghidra_prototype: String::new(),
@@ -1064,6 +1085,35 @@ fn evidence_list(v: Option<&Json>) -> Vec<String> {
     }
 }
 
+/// Union size of per-tag reconciled call-site indices
+/// (cycle 56): `sig_anchors.per_tag` maps each in-scope
+/// evidence tag to [[callsites index, multiplicity], ...]
+/// for tags whose recorded count reconciled at the declared
+/// argc, and to an empty array otherwise.  The union over
+/// matched tags is a lower bound on the number of distinct
+/// call sites behind the caller evidence: out-of-scope
+/// caller tags and unreconciled tags contribute nothing.
+/// Reconciliation reproduces the recorded aggregate count;
+/// it does not prove set identity (cycle 46 limit).
+fn caller_matched_sites(entry: &Json) -> Option<usize> {
+    let per_tag = entry.get("sig_anchors")?.get("per_tag")?;
+    let mut sites = std::collections::HashSet::new();
+    for (_, hits) in per_tag.fields() {
+        if let Some(hits) = hits.as_arr() {
+            for hit in hits {
+                if let Some(idx) = hit
+                    .as_arr()
+                    .and_then(|parts| parts.first())
+                    .and_then(|v| v.as_i64())
+                {
+                    sites.insert(idx);
+                }
+            }
+        }
+    }
+    Some(sites.len())
+}
+
 /// module (lowercase) -> export key -> record, insertion-ordered.
 #[derive(Debug, Default)]
 pub struct Inference {
@@ -1084,6 +1134,20 @@ impl Inference {
     }
     pub fn module_names(&self) -> Vec<String> {
         self.modules.iter().map(|(m, _)| m.clone()).collect()
+    }
+    /// Inference-stage usable contract flags, counted over
+    /// inference entries (cycle 35 definition
+    /// reconciliation; see AnalyzedImage).
+    pub fn sig_usable_count(&self) -> usize {
+        self.modules
+            .iter()
+            .flat_map(|(_, entries)| entries.iter())
+            .filter(|(_, e)| {
+                e.get("sig_usable")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            })
+            .count()
     }
 }
 
@@ -1815,6 +1879,7 @@ fn fill_sig_contract(r: &mut ResolvedExport, inf_entry: &Json) {
     } else {
         gate
     };
+    r.caller_matched_sites = caller_matched_sites(inf_entry);
     r.sig_usable = inf_entry
         .get("sig_usable")
         .and_then(|v| v.as_bool())
@@ -1885,6 +1950,7 @@ pub fn resolve_export(
             &[inf_key.clone(), exp.name.clone()],
         )
     };
+    let matched_sites = inf.as_ref().and_then(caller_matched_sites);
     let unknown = |evidence: Option<Vec<String>>,
                    ghidra_prototype: String,
                    retired: (String, String)|
@@ -1896,6 +1962,7 @@ pub fn resolve_export(
         r.sig_evidence = evidence
             .filter(|e| !e.is_empty())
             .unwrap_or_else(|| vec!["no-evidence".into()]);
+        r.caller_matched_sites = matched_sites;
         r.c_name = c_name.clone();
         r.c_name_is_placeholder = placeholder;
         r.ghidra_prototype = ghidra_prototype;
@@ -2160,7 +2227,27 @@ fn dup_specificity(r: &ResolvedExport) -> i64 {
     let Some((ret, params, _)) = parse_named_prototype(&r.prototype) else {
         return 0;
     };
-    spec(&ret) + params.iter().map(|(t, _)| spec(t)).sum::<i64>()
+    // A format-proven variadic tail (P09) is a determined
+    // shape, not a generic slot: count it as specific so a
+    // fixed twin carrying one more generic slot does not
+    // outrank it and duplicate normalization does not revert
+    // the conversion.  Stub-variadic tails get no such credit
+    // (no format tag).
+    let format_proven = r
+        .sig_evidence
+        .iter()
+        .any(|e| e.starts_with("callsites:format-variadic-"));
+    spec(&ret)
+        + params
+            .iter()
+            .map(|(t, _)| {
+                if format_proven && t == "..." {
+                    3
+                } else {
+                    spec(t)
+                }
+            })
+            .sum::<i64>()
 }
 
 fn dup_evidence_volume(r: &ResolvedExport) -> i64 {
@@ -2183,6 +2270,21 @@ fn dup_evidence_volume(r: &ResolvedExport) -> i64 {
             || t.contains("passthrough")
         {
             owncode_argc = 1;
+        }
+        // Format-variadic proof (P09): matched call sites where
+        // setup argc tracked the specifier count are agreeing
+        // callsite evidence of the same order.  Without this a
+        // fixed twin with one more generic slot outranks the
+        // proven variadic copy on specificity and duplicate
+        // normalization silently reverts the conversion.
+        if let Some(rest) = t.strip_prefix("callsites:format-variadic-") {
+            if let Some(n) = rest
+                .rsplit("-matched")
+                .next()
+                .and_then(|n| n.parse::<i64>().ok())
+            {
+                agree = agree.max(n);
+            }
         }
     }
     agree.min(20) * 4 + owncode_argc * 8
@@ -2308,13 +2410,155 @@ fn group_by_name(
     groups
 }
 
+/// Stream-family membership per (module, export) index: the
+/// same >=4-verb family definition the inference contract gate
+/// uses.
+fn stream_family_member_set(
+    modules: &[KitModule],
+) -> HashSet<(usize, usize)> {
+    let mut family_member: HashSet<(usize, usize)> = HashSet::new();
+    for (mi, km) in modules.iter().enumerate() {
+        let mut fams: HashMap<String, HashSet<&'static str>> =
+            HashMap::new();
+        for r in &km.exports {
+            if let Some(name) = r.export.name.as_deref() {
+                if let Some(verb) = stream_entry_verb(name) {
+                    fams.entry(stream_driver_family_prefix(name, verb))
+                        .or_default()
+                        .insert(verb);
+                }
+            }
+        }
+        for (ei, r) in km.exports.iter().enumerate() {
+            if let Some(name) = r.export.name.as_deref() {
+                if let Some(verb) = stream_entry_verb(name) {
+                    let prefix =
+                        stream_driver_family_prefix(name, verb);
+                    if fams.get(&prefix).map(|s| s.len()).unwrap_or(0)
+                        >= 4
+                    {
+                        family_member.insert((mi, ei));
+                    }
+                }
+            }
+        }
+    }
+    family_member
+}
+
+/// Duplicate-name convergence must not cross a family-contract
+/// argc boundary in either direction: a conforming family copy
+/// is not flattened to a non-conforming canonical, and a
+/// non-family copy is not raised to the family contract by name
+/// alone.  True when rewriting `loser` to the canonical form
+/// would cross that boundary (the loser keeps its own form).
+fn crosses_family_contract(
+    name: &str,
+    canonical: (usize, usize),
+    canonical_proto: &str,
+    loser: (usize, usize),
+    loser_proto: &str,
+    family_member: &HashSet<(usize, usize)>,
+    ce_version: Option<(i64, i64)>,
+) -> bool {
+    let Some(contract) = stream_entry_verb(name)
+        .and_then(|v| stream_contract_argc(v, ce_version))
+    else {
+        return false;
+    };
+    let argc = |p: &str| {
+        parse_prototype(p.trim().trim_end_matches(';'))
+            .2
+            .map(|v| v as i64)
+    };
+    let canonical_argc = argc(canonical_proto);
+    let loser_argc = argc(loser_proto);
+    if loser_argc == canonical_argc {
+        return false;
+    }
+    let loser_family = family_member.contains(&loser);
+    (loser_family
+        && loser_argc == Some(contract)
+        && canonical_argc != Some(contract))
+        || (family_member.contains(&canonical)
+            && canonical_argc == Some(contract)
+            && !loser_family
+            && loser_argc != Some(contract))
+}
+
+/// Duplicate-name convergence must not shrink a copy below a
+/// stack/register position its own body demonstrably reads
+/// (cycle 14: k.coredll CeOpenCallerBuffer reads stack arg4
+/// at the entry-sp slot while the user copy does not; twin
+/// contracts genuinely differ). Body-use tags only: caller
+/// setup / census tags are residual-state observations and do
+/// not protect. True when the loser's evidence contains a
+/// body-use tag at a dword position >= canonical dword argc.
+fn body_use_beyond_canonical(
+    evidence: &[String],
+    canonical_proto: &str,
+) -> bool {
+    let (_, types, _) =
+        parse_prototype(canonical_proto.trim().trim_end_matches(';'));
+    if types.iter().any(|t| t == "...") {
+        return false;
+    }
+    let dword_argc = dword_count(&types);
+    evidence.iter().any(|t| {
+        let Some(rest) = t.strip_prefix("arg") else {
+            return false;
+        };
+        let digits: String =
+            rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() || !rest[digits.len()..].starts_with(':') {
+            return false;
+        }
+        let Ok(n) = digits.parse::<i64>() else {
+            return false;
+        };
+        if n < dword_argc {
+            return false;
+        }
+        let body = &rest[digits.len() + 1..];
+        body.starts_with("test0")
+            || body.starts_with("branch-")
+            || body.starts_with("deref-")
+            || body.starts_with("arith")
+            || body.starts_with("called")
+            || body.starts_with("atomic-")
+    })
+}
+
+/// Mark every copy of a duplicate-name group split-adjudicated:
+/// each header keeps its own form behind sibling guards, so an
+/// umbrella include still compiles (first-included form wins).
+fn mark_split_adjudicated(
+    modules: &mut [KitModule],
+    pairs: &[(usize, usize)],
+) {
+    for (mi, ei) in pairs {
+        let guards: Vec<String> = pairs
+            .iter()
+            .filter(|(omi, _)| omi != mi)
+            .map(|(omi, _)| {
+                guard(&header_stem(&modules[*omi].header_name()))
+            })
+            .collect();
+        let r = &mut modules[*mi].exports[*ei];
+        r.split_adjudicated = true;
+        r.split_sibling_guards = guards;
+    }
+}
+
 pub fn normalize_duplicate_names(
     modules: &mut [KitModule],
     choices: Option<&mut Vec<Json>>,
     split_choices: Option<&mut Vec<Json>>,
+    ce_version: Option<(i64, i64)>,
 ) -> usize {
     let mut choices = choices;
     let mut split_choices = split_choices;
+    let family_member = stream_family_member_set(modules);
     let groups = group_by_name(modules, None);
     let mut rewritten = 0usize;
     for (name, pairs) in groups {
@@ -2323,6 +2567,126 @@ pub fn normalize_duplicate_names(
             .map(|(mi, ei)| modules[*mi].exports[*ei].prototype.as_str())
             .collect();
         if protos.len() <= 1 {
+            // Identical prototype on every copy: nothing to
+            // converge, but provenance can still be inconsistent
+            // -- one copy inferred, another unknown.  Adopt the
+            // canonical copy's source/confidence for the unknown
+            // copies (prototype unchanged), exactly as the
+            // differing-prototype path below does.  This is a
+            // same-name consistency fix, not a proof: the
+            // dup-normalized-from tag and the choice record keep
+            // the adoption visible, and the confidence axes
+            // still derive proof state from the copy's own
+            // evidence.  Data, split-adjudicated and ordinal
+            // placeholder groups keep their own provenance.
+            let adoptable = pairs.len() > 1
+                && pairs.iter().all(|(mi, ei)| {
+                    let r = &modules[*mi].exports[*ei];
+                    r.export_kind != "data"
+                        && !r.c_name_is_placeholder
+                        && !is_split_adjudicated(r)
+                })
+                && pairs.iter().any(|(mi, ei)| {
+                    modules[*mi].exports[*ei].sig_source == "unknown"
+                })
+                && pairs.iter().any(|(mi, ei)| {
+                    modules[*mi].exports[*ei].sig_source == "inferred"
+                });
+            if adoptable {
+                let mut canonical = pairs[0];
+                let mut canonical_rank =
+                    dup_rank(&modules[canonical.0].exports[canonical.1], true);
+                for pair in &pairs[1..] {
+                    let rank =
+                        dup_rank(&modules[pair.0].exports[pair.1], true);
+                    if rank > canonical_rank {
+                        canonical = *pair;
+                        canonical_rank = rank;
+                    }
+                }
+                let canon = modules[canonical.0].exports[canonical.1].clone();
+                if canon.sig_source == "inferred" {
+                    let mut adopted: Vec<Json> = Vec::new();
+                    for (mi, ei) in &pairs {
+                        let r = &mut modules[*mi].exports[*ei];
+                        if r.sig_source != "unknown" {
+                            continue;
+                        }
+                        adopted.push(Json::Obj(vec![
+                            (
+                                "module".into(),
+                                Json::Str(modules[*mi].name.clone()),
+                            ),
+                            (
+                                "old_source".into(),
+                                Json::Str(r.sig_source.clone()),
+                            ),
+                            (
+                                "old_confidence".into(),
+                                Json::Str(r.sig_confidence.clone()),
+                            ),
+                            (
+                                "old_prototype".into(),
+                                Json::Str(r.prototype.clone()),
+                            ),
+                            (
+                                "old_ghidra_disagree".into(),
+                                Json::Bool(
+                                    r.sig_evidence
+                                        .iter()
+                                        .any(|e| e == "ghidra:disagree"),
+                                ),
+                            ),
+                            (
+                                "old_ghidra_prototype".into(),
+                                Json::Str(r.ghidra_prototype.clone()),
+                            ),
+                        ]));
+                        r.sig_evidence.push(format!(
+                            "dup-normalized-from:{}",
+                            r.sig_source
+                        ));
+                        r.sig_source = canon.sig_source.clone();
+                        r.sig_confidence = canon.sig_confidence.clone();
+                        r.sig_usable = canon.sig_usable;
+                        r.sig_gate_confidence =
+                            canon.sig_gate_confidence.clone();
+                        rewritten += 1;
+                    }
+                    if !adopted.is_empty() {
+                        if let Some(ch) = choices.as_deref_mut() {
+                            ch.push(Json::Obj(vec![
+                                ("name".into(), Json::Str(name.clone())),
+                                (
+                                    "chosen_module".into(),
+                                    Json::Str(
+                                        modules[canonical.0].name.clone(),
+                                    ),
+                                ),
+                                (
+                                    "chosen_source".into(),
+                                    Json::Str(canon.sig_source.clone()),
+                                ),
+                                (
+                                    "chosen_confidence".into(),
+                                    Json::Str(canon.sig_confidence.clone()),
+                                ),
+                                (
+                                    "chosen_prototype".into(),
+                                    Json::Str(canon.prototype.clone()),
+                                ),
+                                (
+                                    "reason".into(),
+                                    Json::str(
+                                        "identical prototype; unknown copy adopts inferred copy provenance",
+                                    ),
+                                ),
+                                ("rewritten".into(), Json::Arr(adopted)),
+                            ]));
+                        }
+                    }
+                }
+            }
             continue;
         }
         let split_copies: Vec<(usize, usize)> = pairs
@@ -2526,6 +2890,94 @@ pub fn normalize_duplicate_names(
                 }
             })
             .collect();
+        // Family-contract boundary guard: protected losers keep
+        // their own prototype, and the whole group is marked
+        // split-adjudicated so co-included headers compile.
+        // Same protection for a loser whose body demonstrably
+        // reads beyond the canonical argc (cycle 14).
+        let mut protected = 0usize;
+        let losers: Vec<Loser> = losers
+            .into_iter()
+            .filter(|loser| {
+                let crosses = crosses_family_contract(
+                    &name,
+                    canonical,
+                    &canonical_proto,
+                    (loser.mi, loser.ei),
+                    &loser.old_proto,
+                    &family_member,
+                    ce_version,
+                ) || body_use_beyond_canonical(
+                    &modules[loser.mi].exports[loser.ei].sig_evidence,
+                    &canonical_proto,
+                );
+                if crosses {
+                    protected += 1;
+                }
+                !crosses
+            })
+            .collect();
+        if protected > 0 {
+            mark_split_adjudicated(modules, &pairs);
+            if let Some(sc) = split_choices.as_deref_mut() {
+                sc.push(Json::Obj(vec![
+                    ("name".into(), Json::Str(name.clone())),
+                    ("stage".into(), Json::str("inference")),
+                    (
+                        "reason".into(),
+                        Json::str("family-contract argc boundary -- duplicate-name convergence would cross the stream-family contract; each copy keeps its own form, no convergence"),
+                    ),
+                    (
+                        "umbrella_module".into(),
+                        Json::Str(modules[pairs[0].0].name.clone()),
+                    ),
+                    (
+                        "kept".into(),
+                        Json::Arr(
+                            pairs
+                                .iter()
+                                .map(|(mi, ei)| {
+                                    let r =
+                                        &modules[*mi].exports[*ei];
+                                    Json::Obj(vec![
+                                        (
+                                            "module".into(),
+                                            Json::Str(
+                                                modules[*mi]
+                                                    .name
+                                                    .clone(),
+                                            ),
+                                        ),
+                                        (
+                                            "source".into(),
+                                            Json::Str(
+                                                r.sig_source.clone(),
+                                            ),
+                                        ),
+                                        (
+                                            "confidence".into(),
+                                            Json::Str(
+                                                r.sig_confidence
+                                                    .clone(),
+                                            ),
+                                        ),
+                                        (
+                                            "prototype".into(),
+                                            Json::Str(
+                                                r.prototype.clone(),
+                                            ),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ]));
+            }
+        }
+        if losers.is_empty() {
+            continue;
+        }
         // Reason vs the strongest loser (first max).
         let mut strongest = &losers[0];
         let mut strongest_rank =
@@ -3508,12 +3960,26 @@ pub struct AnalyzedImage {
     pub content_data_verified: HashSet<String>,
     pub content_data_extensions: HashSet<String>,
     pub dup_normalized: usize,
+    /// Exports whose inference-stage `sig_usable` contract
+    /// flag was set, counted over all analyzed modules
+    /// before duplicate-name normalization adopts the
+    /// canonical copy's flag (cycle 35 definition
+    /// reconciliation: manifest `sig_usable` is the
+    /// post-normalization kit count; the two differ by the
+    /// rows whose canonical form carries a different flag,
+    /// and by any modules excluded from the kit).
+    pub sig_usable_before_dup_normalization: usize,
+    /// Inference entries with the usable flag set, before
+    /// generate-stage resolution (unknown-placeholder rows
+    /// drop the flag there) and duplicate normalization.
+    pub sig_usable_inference: usize,
     pub dup_normalization_choices: Vec<Json>,
     pub split_adjudication_choices: Vec<Json>,
     pub evidence_retractions: Vec<Json>,
     pub nand_pe: HashMap<String, Json>,
     pub coverage_mode: String,
     pub not_examined: Vec<Json>,
+    pub loso_calibration: Option<crate::loso::CalibrationInput>,
 }
 
 fn image_kind_from_model(model: &str) -> String {
@@ -3640,6 +4106,9 @@ pub struct AnalyzeOptions {
     pub nand_evidence_path: Option<String>,
     pub retired_conflicts_path: Option<String>,
     pub content_data_extensions: Vec<String>,
+    /// Held-out LOSO calibration labels measured by the
+    /// pipeline (`analyze --loso-calibration`); display only.
+    pub loso_calibration: Option<crate::loso::CalibrationInput>,
 }
 
 pub fn analyze_image(
@@ -3895,10 +4364,19 @@ pub fn analyze_image(
     );
     let mut dup_choices: Vec<Json> = Vec::new();
     let mut split_choices: Vec<Json> = Vec::new();
+    let ce_version = os_version.split_once('.').and_then(|(maj, min)| {
+        Some((maj.parse::<i64>().ok()?, min.parse::<i64>().ok()?))
+    });
+    let sig_usable_before_dup_normalization = modules
+        .iter()
+        .flat_map(|km| km.exports.iter())
+        .filter(|r| r.sig_usable)
+        .count();
     let dup_normalized = normalize_duplicate_names(
         &mut modules,
         Some(&mut dup_choices),
         Some(&mut split_choices),
+        ce_version,
     );
     let ghidra_second_opinions = modules
         .iter()
@@ -3938,12 +4416,15 @@ pub fn analyze_image(
         content_data_verified,
         content_data_extensions,
         dup_normalized,
+        sig_usable_before_dup_normalization,
+        sig_usable_inference: inference.sig_usable_count(),
         dup_normalization_choices: dup_choices,
         split_adjudication_choices: split_choices,
         evidence_retractions,
         nand_pe,
         coverage_mode,
         not_examined,
+        loso_calibration: opts.loso_calibration.clone(),
     })
 }
 
@@ -3957,6 +4438,1230 @@ fn ghidra_agrees_with_kept(rexp: &ResolvedExport) -> bool {
         return false;
     }
     g.1.len() == kept.1.len()
+}
+
+/// Separated confidence axes for one declaration.
+///
+/// The legacy `sig_confidence` label is an argc-evidence tier
+/// only (see recalibrate_confidence); it says nothing about
+/// how specific the types are or whether the signature is
+/// proven.  These axes separate the three questions:
+///
+/// - `argc_confidence`: the legacy tier, renamed for what it
+///   measures (data exports: `n/a`, they have no argc).
+/// - `type_confidence`: specificity of the final declaration's
+///   slots (return + parameters) plus per-position evidence
+///   witnesses.  `high` = every slot specific (not
+///   DWORD/LPVOID/void*) and every specific slot backed by at
+///   least two distinct evidence families at that position;
+///   `medium` = at least half the slots specific; `low` =
+///   mostly generic; `none` = unknown placeholder; `n/a` =
+///   data.  Specificity is not correctness: a declaration
+///   whose true type really is DWORD still displays low.
+///   Name semantics never enter this computation.
+/// - `proof_state`: cycle-0 proof classification reproduced
+///   from the declaration's own evidence tags.
+///   `contradiction` (stream-contract argc mismatch, or
+///   arg-position evidence beyond the declared argc; the
+///   flow-inflow census tag is not position evidence and is
+///   reported as a reason instead -- see below) >
+///   `independent` > `semi-circular` (two or more
+///   design-consumed evidence sources agree) > `unproven`;
+///   data is `n/a`.  No independent verification source
+///   (holdout / QEMU proper-use) is consumed by this stage,
+///   so `independent` never fires and `independent_proof`
+///   is always false: semi-circular agreement is explicitly
+///   not independent proof, and the unused-tail argument is
+///   in principle only partially identified
+///   (`tail_position_unproven`).
+///
+/// Display only: nothing here feeds back into the prototype,
+/// the usable contract, or any gate.  The tiers are ordinal
+/// evidence labels, not calibrated probabilities; measured
+/// leave-one-source-out violation rates are displayed only
+/// when the generation run measured them (see
+/// `analyze --loso-calibration`), never hardcoded.
+///
+/// Interval display (proof catalog P56, cycle 16): argc is
+/// partially identified.  `argc_interval` shows the body-use
+/// lower bound (highest dword position the callee body is
+/// observed using, +1) against the declared dword argc, with
+/// the upper bound explicitly unproven -- an unused trailing
+/// argument is invisible, so the declared value is not a
+/// proven ceiling unless an exact witness (PSL descriptor
+/// info argc) is recorded.  Caller setup tags never raise
+/// the lower bound: setup beyond argc can be register/frame
+/// residue (cycles 9/14).  `type_class_sets` shows, per slot,
+/// the class set the image evidence supports; a generic slot
+/// with no narrowing evidence displays the full dword-width
+/// class set and is marked powerless, which is the honest
+/// statement that the class was not decided.
+#[derive(Debug, Clone)]
+struct ConfidenceAxes {
+    argc_confidence: String,
+    type_confidence: String,
+    proof_state: String,
+    /// Display substate (cycle 35): `semi-circular` split by
+    /// original-evidence class count into
+    /// `semi-circular-single-original-evidence` (<=1 class:
+    /// analyzer agreement on the same bytes is one vote, not
+    /// several independent sources) and
+    /// `semi-circular-multiple-original-evidence` (>=2
+    /// classes).  Other states repeat `proof_state`.  The
+    /// legacy `proof_state` distribution is unchanged, so
+    /// substate counts sum to it.
+    proof_substate: String,
+    /// Caller site support (cycle 56, display only): scale of
+    /// per-tag reconciled call sites behind the caller class
+    /// (`caller-multiple-matched-sites` / `caller-1-matched-site`
+    /// / `caller-0-matched-sites` / `caller-sites-unrecorded` /
+    /// `no-caller-class` / `n/a`).  A lower-bound display
+    /// dimension inside the legacy proof states, which are
+    /// unchanged; site count is not a vote count and none of
+    /// these is independent proof.
+    caller_site_support: String,
+    /// Original-evidence classes behind the declaration's
+    /// evidence tags (body / caller / name-table / reg-table;
+    /// derived and unmapped tags are zero votes).  Empty for
+    /// data exports.
+    original_evidence_classes: Vec<String>,
+    specific_slots: i64,
+    generic_slots: i64,
+    witnessed_specific_slots: i64,
+    design_evidence_sources: Vec<String>,
+    proof_reasons: Vec<String>,
+    argc_declared: Option<i64>,
+    variadic: bool,
+    tail_position_unproven: bool,
+    argc_interval: ArgcInterval,
+    type_class_sets: Vec<TypeClassSet>,
+}
+
+#[derive(Debug, Clone)]
+struct ArgcInterval {
+    /// Highest body-used dword position + 1 (0 = no body use
+    /// observed; that proves nothing about argc 0).
+    lower_bound_body_use: Option<i64>,
+    /// Dword width of the declared parameters (8-byte slot
+    /// counts 2; variadic counts the fixed part only).
+    declared_dword_argc: Option<i64>,
+    /// declared - lower; negative only on contradiction rows.
+    width: Option<i64>,
+    /// "psl-info-exact" | "stream-contract-adopted" | None.
+    /// Only the first is a proven upper bound.
+    upper_bound_basis: Option<String>,
+    /// Unknown placeholder: declared form is not a claim.
+    powerless: bool,
+}
+
+#[derive(Debug, Clone)]
+struct TypeClassSet {
+    slot: String,
+    declared_type: String,
+    declared_class: String,
+    classes: Vec<String>,
+    supported_classes: Vec<String>,
+    /// "declared-specific" | "evidence-supported" |
+    /// "unresolved-generic"
+    set_basis: String,
+    powerless: bool,
+    witness_families: i64,
+}
+
+/// The full dword-width class set a generic slot may still be.
+const GENERIC_CLASS_SET: &[&str] = &[
+    "scalar",
+    "pointer",
+    "handle",
+    "bool",
+    "string",
+    "function-pointer",
+];
+
+fn declared_type_class(t: &str) -> &'static str {
+    let t = t.trim().trim_start_matches("const ").trim();
+    match t {
+        "void" => "void",
+        "BOOL" | "bool" => "bool",
+        "HANDLE" => "handle",
+        "FARPROC" => "function-pointer",
+        "DOUBLE" | "double" => "float64",
+        "LONGLONG" | "ULONGLONG" => "int64",
+        "DWORD" | "LONG" | "UINT" | "int" | "unsigned int" | "WORD"
+        | "BYTE" | "char" | "short" => "scalar",
+        _ if t.contains("WSTR") => "string-w",
+        _ if t.contains("LPSTR") || t.contains("LPCSTR") => "string-a",
+        _ if t.contains("TSTR") => "string-t",
+        _ if t.starts_with("WINCE_KIT_OPAQUE") => "opaque-pointer",
+        _ if t.contains('*')
+            || t.starts_with("LP")
+            || t.starts_with('P') && t.chars().all(|c| !c.is_lowercase()) =>
+        {
+            "pointer"
+        }
+        _ => "specific",
+    }
+}
+
+/// Body-use tag bodies (after `argN:`): the callee body is
+/// observed using the position.  Caller-side census tags
+/// (setup, pair-setup, flow-inflow, outuse, consts, boolgen,
+/// handle-flow, adopted typing) are deliberately absent.
+fn is_body_use_tag(body: &str) -> bool {
+    body.starts_with("arith")
+        || body.starts_with("test0")
+        || body.starts_with("branch-")
+        || body.starts_with("deref")
+        || body == "called"
+        || body.starts_with("atomic-")
+        || body == "unsigned-use"
+        || body == "signed-use"
+        || body.starts_with("bool-test0")
+        || body == "bool-norm"
+}
+
+fn body_use_lower_bound(ev: &[String]) -> i64 {
+    let mut lower = 0i64;
+    for t in ev {
+        if let Some(rest) = t.strip_prefix("arg") {
+            if let Some((pos, body)) = rest.split_once(':') {
+                if let Ok(pos) = pos.parse::<i64>() {
+                    if is_body_use_tag(body) {
+                        lower = lower.max(pos + 1);
+                    }
+                }
+            }
+        } else if let Some(rest) = t.strip_prefix("owncode:body-use-") {
+            if let Some((pos, _)) = rest.split_once('-') {
+                if let Ok(pos) = pos.parse::<i64>() {
+                    lower = lower.max(pos + 1);
+                }
+            }
+        }
+    }
+    lower
+}
+
+/// Classes the per-position evidence supports (not proven
+/// exclusions, except deref/called body observations).
+fn supported_param_classes(ev: &[String], dword_pos: i64) -> Vec<String> {
+    let prefix = format!("arg{dword_pos}:");
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |c: &str| {
+        if !out.iter().any(|x| x == c) {
+            out.push(c.to_string());
+        }
+    };
+    for t in ev {
+        let Some(body) = t.strip_prefix(&prefix) else {
+            continue;
+        };
+        if body.starts_with("deref") {
+            push("pointer");
+        } else if body.starts_with("string-type-LPWSTR") {
+            push("string-w");
+        } else if body.starts_with("string-type-LPSTR") {
+            push("string-a");
+        } else if body.starts_with("string-type-LPCTSTR")
+            || body.starts_with("string-type-LPTSTR")
+        {
+            push("string-t");
+        } else if body == "called" {
+            push("function-pointer");
+        } else if body.starts_with("handle-flow") {
+            push("handle");
+        } else if body.starts_with("bool-consts") {
+            push("bool");
+        } else if body.starts_with("const-shape")
+            || body.starts_with("consts-")
+        {
+            push("scalar");
+        } else if body.starts_with("setup-stack-addr")
+            || body.starts_with("scalar-out-")
+            || body.starts_with("pointer-type-")
+            || body.starts_with("outflow-")
+            || body.starts_with("outconsumer-")
+        {
+            push("pointer");
+        } else if body.starts_with("width-double") {
+            push("float64");
+        } else if body.starts_with("width-int64") {
+            push("int64");
+        }
+    }
+    out
+}
+
+fn supported_return_classes(ev: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |c: &str| {
+        if !out.iter().any(|x| x == c) {
+            out.push(c.to_string());
+        }
+    };
+    for t in ev {
+        if t.starts_with("retval:kind-bool")
+            || t.starts_with("retval:bool-return")
+            || t.starts_with("retval:semantics-BOOL")
+        {
+            push("bool");
+        } else if t.starts_with("retval:semantics-HANDLE")
+            || t.starts_with("retval:handle-flow")
+            || t.starts_with("retval:destroyed")
+            || t.starts_with("retval:destroyer-kinds")
+        {
+            push("handle");
+        } else if t.starts_with("retval:flow-type-LPWSTR") {
+            push("string-w");
+        } else if t.starts_with("retval:flow-type-LPSTR") {
+            push("string-a");
+        } else if t.starts_with("retval:semantics-LPVOID")
+            || t.starts_with("retval:used-ptr")
+            || t.starts_with("retval:consumer-deref")
+        {
+            push("pointer");
+        } else if t.starts_with("retval:checked-null")
+            || t.starts_with("retval:checked-minus1")
+        {
+            push("pointer");
+            push("handle");
+        } else if t.starts_with("retval:width-double") {
+            push("float64");
+        } else if t.starts_with("retval:width-int64") {
+            push("int64");
+        }
+    }
+    out
+}
+
+fn evidence_family(tag: &str, prefix: &str) -> Option<String> {
+    let rest = tag.strip_prefix(prefix)?;
+    let fam: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_lowercase())
+        .collect();
+    if fam.is_empty() {
+        None
+    } else {
+        Some(fam)
+    }
+}
+
+/// Original-evidence class of one evidence tag (cycle 30
+/// preregistered mapping, ported to the display stage in
+/// cycle 35).  Classes: `body` (callee body bytes --
+/// owncode/retdec/ghidra/pseudo are the same original
+/// evidence read by different analyzers, one vote),
+/// `caller` (call sites), `name-table` (export
+/// name/forwarder strings), `reg-table`
+/// (registration/descriptor tables).  Derived tags
+/// (twin/joint/donor/layers/...) and unmapped tags return
+/// None: zero votes, never independent corroboration.
+/// Name semantics never enter; the mapping is by tag
+/// family only, with no function-name dependence.
+fn original_evidence_class(tag: &str) -> Option<&'static str> {
+    let t = tag.to_lowercase();
+    // Registration/descriptor tables first: a derived layer
+    // recording a table fact does not make it derived.
+    if t.starts_with("psl-info") || t.contains("psl-marshal") {
+        return Some("reg-table");
+    }
+    if t.contains("stream-contract") || t.contains("family-contract") {
+        return Some("reg-table");
+    }
+    if t.contains("dispatch") || t.contains("dynreg") {
+        return Some("reg-table");
+    }
+    // (^|[:\-])trap([:\-]|$)
+    for (i, _) in t.match_indices("trap") {
+        let before_ok = i == 0
+            || matches!(t.as_bytes()[i - 1], b':' | b'-');
+        let after = i + 4;
+        let after_ok = after == t.len()
+            || matches!(t.as_bytes()[after], b':' | b'-');
+        if before_ok && after_ok {
+            return Some("reg-table");
+        }
+    }
+    if t.contains("demangle") || t.contains("mangled") {
+        return Some("name-table");
+    }
+    if t.starts_with("forwarder:") || t == "name-from-fwd" {
+        return Some("name-table");
+    }
+    if t.contains("retdec") || t.contains("ghidra") || t.contains("pseudo")
+    {
+        return Some("body");
+    }
+    if t.starts_with("owncode:") || t.starts_with("argc-witness:") {
+        // argc-witness:second-twin-body is the twin's body:
+        // derived for this entry, not its own evidence.
+        if t.contains("twin") {
+            return None;
+        }
+        return Some("body");
+    }
+    if t.contains("wrapper-forward") || t.contains("internal-callee") {
+        return Some("body");
+    }
+    if t.contains("dyninv") || t.contains("sealed") {
+        return Some("body");
+    }
+    if t.starts_with("retval:kind-") || t.starts_with("retval:flow-arg") {
+        return Some("body");
+    }
+    if t.starts_with("callsites:") || t.starts_with("nand:callsites:") {
+        return Some("caller");
+    }
+    if t.starts_with("retval:") || t.starts_with("strings:") {
+        return Some("caller");
+    }
+    if let Some(rest) = t.strip_prefix("arg") {
+        let digits: String =
+            rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() && rest[digits.len()..].starts_with(':') {
+            let b = &rest[digits.len() + 1..];
+            const ARG_CALLER: &[&str] = &[
+                "setup-",
+                "outuse-",
+                "outflow-",
+                "flow-",
+                "consts",
+                "const-shape",
+                "bool-consts",
+                "pair-setup",
+                "preinit",
+            ];
+            if ARG_CALLER.iter().any(|p| b.starts_with(p)) {
+                return Some("caller");
+            }
+            if b.contains("string-type") && b.contains("transfer") {
+                return Some("caller");
+            }
+            const ARG_BODY: &[&str] = &[
+                "deref", "arith", "test", "branch", "boolgen", "width",
+                "unsigned", "signed",
+            ];
+            if ARG_BODY.iter().any(|p| b.starts_with(p)) {
+                return Some("body");
+            }
+            if b.starts_with("pair-") {
+                return Some("body");
+            }
+            if b.contains("string-type") && b.contains("direct") {
+                return Some("body");
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// Distinct original-evidence classes in fixed display order.
+fn original_evidence_classes(ev: &[String]) -> Vec<String> {
+    ["body", "caller", "name-table", "reg-table"]
+        .iter()
+        .filter(|c| {
+            ev.iter()
+                .any(|t| original_evidence_class(t) == Some(c))
+        })
+        .map(|c| c.to_string())
+        .collect()
+}
+
+fn confidence_axes(
+    rexp: &ResolvedExport,
+    classification: &str,
+    ret: &str,
+    param_types: &[String],
+) -> ConfidenceAxes {
+    let ev = &rexp.sig_evidence;
+    let data = rexp.export_kind == "data";
+    let variadic = param_types.iter().any(|t| t == "...");
+    let params: Vec<&String> =
+        param_types.iter().filter(|t| *t != "...").collect();
+    let argc = params.len() as i64;
+
+    // --- type axis ---
+    let ret_generic =
+        matches!(ret, "DWORD" | "LPVOID" | "void *" | "void*");
+    let param_generic = |t: &str| {
+        matches!(t, "DWORD" | "LPVOID" | "void *" | "void*" | "void")
+    };
+    let (mut specific, mut generic, mut witnessed) = (0i64, 0i64, 0i64);
+    // Per-slot witness-family counts (return, then params),
+    // for the type-class-set display.
+    let mut slot_witness_families: Vec<i64> = Vec::new();
+    if !data {
+        let mut ret_fams: Vec<String> = Vec::new();
+        for t in ev {
+            let fam = evidence_family(t, "retval:").or_else(|| {
+                if t.starts_with("owncode:returns") {
+                    Some("returns".to_string())
+                } else {
+                    None
+                }
+            });
+            if let Some(f) = fam {
+                if !ret_fams.contains(&f) {
+                    ret_fams.push(f);
+                }
+            }
+        }
+        slot_witness_families.push(ret_fams.len() as i64);
+        if ret_generic {
+            generic += 1;
+        } else {
+            specific += 1;
+            if ret_fams.len() >= 2 {
+                witnessed += 1;
+            }
+        }
+        for (i, t) in params.iter().enumerate() {
+            // The flow-inflow census family (`argN:flow-*`) is
+            // not position evidence (cycle 9): it records where
+            // a producer's return value was seen residing at a
+            // consumer call, including register/frame residue.
+            // Counting it as a type witness inflated witnessed
+            // specific slots (cycle 12: 14 decisive slots, 1
+            // tier).  Other flow families (outflow, handle-flow,
+            // bool-flow) are consumer-flow evidence and stay.
+            let prefix = format!("arg{i}:");
+            let mut fams: Vec<String> = Vec::new();
+            for tag in ev {
+                if tag
+                    .strip_prefix(&prefix)
+                    .map(|rest| rest.starts_with("flow-"))
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                if let Some(f) = evidence_family(tag, &prefix) {
+                    if !fams.contains(&f) {
+                        fams.push(f);
+                    }
+                }
+            }
+            slot_witness_families.push(fams.len() as i64);
+            if param_generic(t) {
+                generic += 1;
+            } else {
+                specific += 1;
+                if fams.len() >= 2 {
+                    witnessed += 1;
+                }
+            }
+        }
+    }
+    let type_confidence = if data {
+        "n/a"
+    } else if rexp.sig_source == "unknown" && ret_generic && params.is_empty()
+    {
+        "none"
+    } else if generic == 0 && specific > 0 && witnessed == specific {
+        "high"
+    } else if specific * 2 >= specific + generic && specific > 0 {
+        "medium"
+    } else {
+        "low"
+    }
+    .to_string();
+
+    // --- proof axis (cycle-0 classification, own evidence) ---
+    let mut sources: Vec<String> = Vec::new();
+    let mut add_source = |name: &str, hit: bool| {
+        if hit && !sources.iter().any(|s| s == name) {
+            sources.push(name.to_string());
+        }
+    };
+    add_source("owncode", ev.iter().any(|t| t.starts_with("owncode:")));
+    add_source(
+        "callsites",
+        ev.iter().any(|t| t.starts_with("callsites:")),
+    );
+    add_source("twin", ev.iter().any(|t| t.starts_with("twin")));
+    add_source(
+        "stream-contract",
+        ev.iter().any(|t| t.contains("stream-contract")),
+    );
+    add_source(
+        "demangle",
+        ev.iter()
+            .any(|t| t.contains("demangle") || t.contains("mangled")),
+    );
+    add_source(
+        "forwarder",
+        ev.iter().any(|t| t.starts_with("forwarder")),
+    );
+    add_source("retdec", ev.iter().any(|t| t.contains("retdec")));
+    add_source("ghidra", ev.iter().any(|t| t.contains("ghidra")));
+    add_source("pseudo", ev.iter().any(|t| t.contains("pseudo")));
+    add_source(
+        "argc-witness",
+        ev.iter().any(|t| t.starts_with("argc-witness:")),
+    );
+    add_source(
+        "psl-info",
+        ev.iter().any(|t| t.starts_with("psl-info-argc:")),
+    );
+    add_source(
+        "arg-position",
+        ev.iter().any(|t| {
+            t.strip_prefix("arg")
+                .map(|r| {
+                    let digits: String =
+                        r.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    !digits.is_empty()
+                        && r[digits.len()..].starts_with(':')
+                })
+                .unwrap_or(false)
+        }),
+    );
+    let (proof_state, mut proof_reasons) = if data {
+        ("n/a".to_string(), vec!["data-export".to_string()])
+    } else {
+        let mut reasons: Vec<String> = Vec::new();
+        if classification == "stream-driver-registration" {
+            for (verb, contract_argc) in [
+                ("Init", 2),
+                ("Deinit", 1),
+                ("Open", 3),
+                ("Close", 1),
+                ("Read", 3),
+                ("Write", 3),
+                ("Seek", 3),
+                ("IOControl", 7),
+                ("PowerUp", 1),
+                ("PowerDown", 1),
+            ] {
+                if (rexp.c_name == verb
+                    || rexp
+                        .c_name
+                        .strip_suffix(verb)
+                        .map(|p| p.ends_with('_'))
+                        .unwrap_or(false))
+                    && argc != contract_argc
+                {
+                    reasons.push(format!(
+                        "stream-contract:{verb} exp{contract_argc} got{argc}"
+                    ));
+                }
+            }
+        }
+        // Position evidence beyond the declared argc contradicts
+        // it, with one exception: `argN:flow-inflow-*` is not
+        // position evidence.  It is the handle-flow gate's census
+        // denominator, recorded unconditionally for every
+        // register/stack slot a producer's return value was
+        // observed residing in at a consumer call (see
+        // apply_handle_arg_flow): register residue and caller
+        // frame slots mapped to positions 4..=19, never a claim
+        // that the consumer takes an argument there -- the gate
+        // itself skips pos >= argc.  Counting it made 522 of 538
+        // contradiction declarations a category error (cycle 9).
+        // The census stays visible as a proof reason, and every
+        // other argN tag kind (body use, caller setup, adopted
+        // typing: all generated for pos < argc at their stage, so
+        // a beyond-argc tag is a real stage disagreement) still
+        // contradicts.
+        // Evidence positions are dword positions; a folded
+        // 8-byte slot (DOUBLE/LONGLONG, cycle 10) occupies
+        // two of them, so the beyond-argc comparison uses
+        // the dword width of the declared parameters, not
+        // the slot count.  arg3 evidence on (DOUBLE, DOUBLE)
+        // is inside the declaration, not beyond it.
+        let dword_argc = dword_count(
+            &params.iter().map(|t| (*t).clone()).collect::<Vec<_>>(),
+        );
+        let mut census_beyond = 0usize;
+        let mut pair_setup_census_beyond = 0usize;
+        let mut psl_residual_beyond = 0usize;
+        // Exact PSL descriptor-info argc confirming the
+        // declared dword argc (cycle 13/14): caller setup /
+        // boolgen tags beyond it are then known residual
+        // caller state, not stage disagreement. Body-use
+        // tags beyond still contradict (table vs body).
+        let psl_info_confirms = ev.iter().any(|t| {
+            t.strip_prefix("psl-info-argc:")
+                .and_then(|v| v.parse::<i64>().ok())
+                .map(|info| info == dword_argc)
+                .unwrap_or(false)
+        });
+        if !variadic {
+            let mut beyond = 0usize;
+            for t in ev {
+                let Some(n) = t.strip_prefix("arg").and_then(|r| {
+                    let digits: String = r
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect();
+                    if digits.is_empty()
+                        || !r[digits.len()..].starts_with(':')
+                    {
+                        None
+                    } else {
+                        digits.parse::<i64>().ok()
+                    }
+                }) else {
+                    continue;
+                };
+                if n < dword_argc {
+                    continue;
+                }
+                let body = t
+                    .split_once(':')
+                    .map(|(_, b)| b)
+                    .unwrap_or("");
+                if body.starts_with("flow-inflow-") {
+                    census_beyond += 1;
+                } else if psl_info_confirms
+                    && (body.starts_with("setup-")
+                        || body.starts_with("boolgen-"))
+                {
+                    psl_residual_beyond += 1;
+                } else if body.starts_with("pair-setup-") {
+                    // Pair-setup census (cycle 10): caller
+                    // setup-window shape recorded for positions
+                    // inside the argc filed at inference time;
+                    // a later layer may file a smaller argc
+                    // (zero-arg adjudication), which does not
+                    // make the census tag a contradiction.
+                    pair_setup_census_beyond += 1;
+                } else {
+                    beyond += 1;
+                }
+            }
+            if beyond > 0 {
+                reasons.push(format!(
+                    "arg-evidence-beyond-argc:{beyond}tags"
+                ));
+            }
+        }
+        let (state, mut state_reasons) = if !reasons.is_empty() {
+            ("contradiction".to_string(), reasons)
+        } else if rexp.sig_source == "unknown"
+            || ev.iter()
+                .any(|t| t == "layers:final-witness:stub-variadic")
+        {
+            (
+                "unproven".to_string(),
+                vec!["unknown-or-stub-variadic".to_string()],
+            )
+        } else if sources.iter().filter(|s| *s != "arg-position").count()
+            >= 2
+        {
+            (
+                "semi-circular".to_string(),
+                vec![
+                    "multiple design-consumed sources agree".to_string()
+                ],
+            )
+        } else if !sources.is_empty() {
+            (
+                "unproven".to_string(),
+                vec!["single design-consumed source only".to_string()],
+            )
+        } else {
+            ("unproven".to_string(), vec!["no evidence tags".to_string()])
+        };
+        if census_beyond > 0 {
+            state_reasons.push(format!(
+                "flow-census-beyond-argc:{census_beyond}tags"
+            ));
+        }
+        if pair_setup_census_beyond > 0 {
+            state_reasons.push(format!(
+                "pair-setup-census-beyond-argc:{pair_setup_census_beyond}tags"
+            ));
+        }
+        if psl_residual_beyond > 0 {
+            state_reasons.push(format!(
+                "psl-info-confirmed-residual-setup-beyond-argc:{psl_residual_beyond}tags"
+            ));
+        }
+        // Stream-driver Init argc is only partially identified
+        // (cycle 1 / cycle 10): the body evidence identifies
+        // the interval [1,2] -- the first argument is used,
+        // the second is not observed in use -- and the
+        // declared argc 2 is the family-contract value, not a
+        // point identification.  Say so in the proof reasons
+        // unless position-1 body use or caller setup actually
+        // witnesses the second argument.  An unused trailing
+        // argument is invisible to callee analysis, so absence
+        // of use does not prove argc 1 either; the interval is
+        // the honest statement.
+        if classification == "stream-driver-registration"
+            && argc == 2
+            && (rexp.c_name == "Init"
+                || rexp
+                    .c_name
+                    .strip_suffix("Init")
+                    .map(|p| p.ends_with('_'))
+                    .unwrap_or(false))
+        {
+            let arg1_witnessed = ev.iter().any(|t| {
+                t.starts_with("owncode:body-use-1-")
+                    || [
+                        "arg1:arith",
+                        "arg1:test0",
+                        "arg1:branch-",
+                        "arg1:atomic-",
+                        "arg1:deref-size",
+                        "arg1:setup-",
+                        "arg1:called",
+                    ]
+                    .iter()
+                    .any(|p| t.starts_with(p))
+            });
+            if !arg1_witnessed {
+                state_reasons.push(
+                    "stream-init-argc-interval:[1,2]-contract-adopted-2-arg1-unwitnessed"
+                        .to_string(),
+                );
+            }
+        }
+        (state, state_reasons)
+    };
+
+    // --- proof substate: semi-circular split by original
+    // evidence (cycle 35, display only).  The legacy
+    // proof_state counts design-evidence families, so the
+    // same body bytes read by two analyzers (owncode +
+    // retdec) read as "two sources agree".  Recounting at
+    // original-evidence granularity shows how much of
+    // semi-circular is effectively one vote; the legacy
+    // state itself is kept for comparability and neither
+    // substate is independent proof.
+    let orig_classes = if data {
+        Vec::new()
+    } else {
+        original_evidence_classes(ev)
+    };
+    let proof_substate = if proof_state == "semi-circular" {
+        if orig_classes.len() <= 1 {
+            proof_reasons.push(format!(
+                "single-original-evidence-class:{}; analyzer \
+                 agreement on the same bytes is one vote, not \
+                 independent corroboration",
+                orig_classes.first().map(|s| s.as_str()).unwrap_or("none")
+            ));
+            "semi-circular-single-original-evidence".to_string()
+        } else {
+            proof_reasons.push(format!(
+                "multiple-original-evidence-classes:{}; still \
+                 design-consumed, not independent proof",
+                orig_classes.join("+")
+            ));
+            "semi-circular-multiple-original-evidence".to_string()
+        }
+    } else {
+        proof_state.clone()
+    };
+
+    // --- caller site support (cycle 56, display only) ---
+    // The class count above treats caller as one class
+    // whether one call site or many stand behind it.
+    // Per-tag records (cycle 48) reconcile in-scope caller
+    // tags to call-site subsets; their union size is shown
+    // as a lower bound.  Zero matched sites does not mean
+    // no caller evidence: out-of-scope caller tags and
+    // unreconciled tags (forwarder/variadic/argc-corrected
+    // mechanisms, cycle 54) contribute nothing here.
+    let caller_site_support = if data {
+        "n/a".to_string()
+    } else if !orig_classes.iter().any(|c| c == "caller") {
+        "no-caller-class".to_string()
+    } else {
+        match rexp.caller_matched_sites {
+            None => "caller-sites-unrecorded".to_string(),
+            Some(0) => "caller-0-matched-sites".to_string(),
+            Some(1) => "caller-1-matched-site".to_string(),
+            Some(_) => "caller-multiple-matched-sites".to_string(),
+        }
+    };
+    if proof_state == "semi-circular" {
+        match rexp.caller_matched_sites {
+            Some(n) if n >= 1 && caller_site_support != "no-caller-class" => {
+                proof_reasons.push(format!(
+                    "caller-matched-sites>={n} (per-tag reconciled \
+                     call sites, lower bound; design-consumed, \
+                     not independent proof)"
+                ));
+            }
+            Some(0) if caller_site_support == "caller-0-matched-sites" => {
+                proof_reasons.push(
+                    "caller-matched-sites=0 (no per-tag reconciled \
+                     call site at the declared argc; caller \
+                     evidence exists but is out of per-tag scope \
+                     or unreconciled, not absence of caller \
+                     evidence)"
+                        .to_string(),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    // --- interval display (P56) ---
+    let declared_dword = dword_count(
+        &params.iter().map(|t| (*t).clone()).collect::<Vec<_>>(),
+    );
+    let (argc_interval, type_class_sets) = if data {
+        (
+            ArgcInterval {
+                lower_bound_body_use: None,
+                declared_dword_argc: None,
+                width: None,
+                upper_bound_basis: None,
+                powerless: false,
+            },
+            Vec::new(),
+        )
+    } else {
+        let lower = body_use_lower_bound(ev);
+        let psl_exact = ev.iter().any(|t| {
+            t.strip_prefix("psl-info-argc:")
+                .and_then(|v| v.parse::<i64>().ok())
+                .map(|info| info == declared_dword)
+                .unwrap_or(false)
+        });
+        let stream_contract_adopted =
+            classification == "stream-driver-registration"
+                && [
+                    ("Init", 2),
+                    ("Deinit", 1),
+                    ("Open", 3),
+                    ("Close", 1),
+                    ("Read", 3),
+                    ("Write", 3),
+                    ("Seek", 3),
+                    ("IOControl", 7),
+                    ("PowerUp", 1),
+                    ("PowerDown", 1),
+                ]
+                .iter()
+                .any(|(verb, contract_argc)| {
+                    (rexp.c_name == *verb
+                        || rexp
+                            .c_name
+                            .strip_suffix(verb)
+                            .map(|p| p.ends_with('_'))
+                            .unwrap_or(false))
+                        && argc == *contract_argc
+                });
+        let interval = ArgcInterval {
+            lower_bound_body_use: Some(lower),
+            declared_dword_argc: Some(declared_dword),
+            width: Some(declared_dword - lower),
+            upper_bound_basis: if psl_exact {
+                Some("psl-info-exact".to_string())
+            } else if stream_contract_adopted {
+                Some("stream-contract-adopted".to_string())
+            } else {
+                None
+            },
+            powerless: rexp.sig_source == "unknown",
+        };
+        let mut sets: Vec<TypeClassSet> = Vec::new();
+        let mut push_set = |slot: String,
+                            declared_type: &str,
+                            generic_slot: bool,
+                            supported: Vec<String>,
+                            witness_families: i64| {
+            let declared_class =
+                declared_type_class(declared_type).to_string();
+            let (classes, set_basis, powerless) = if !generic_slot {
+                (
+                    vec![declared_class.clone()],
+                    "declared-specific",
+                    false,
+                )
+            } else if !supported.is_empty() {
+                (supported.clone(), "evidence-supported", false)
+            } else {
+                (
+                    GENERIC_CLASS_SET
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect(),
+                    "unresolved-generic",
+                    true,
+                )
+            };
+            sets.push(TypeClassSet {
+                slot,
+                declared_type: declared_type.to_string(),
+                declared_class,
+                classes,
+                supported_classes: supported,
+                set_basis: set_basis.to_string(),
+                powerless,
+                witness_families,
+            });
+        };
+        push_set(
+            "return".to_string(),
+            ret,
+            ret_generic,
+            supported_return_classes(ev),
+            slot_witness_families.first().copied().unwrap_or(0),
+        );
+        let mut dword_pos = 0i64;
+        for (i, t) in params.iter().enumerate() {
+            push_set(
+                format!("arg{i}"),
+                t,
+                param_generic(t),
+                supported_param_classes(ev, dword_pos),
+                slot_witness_families
+                    .get(i + 1)
+                    .copied()
+                    .unwrap_or(0),
+            );
+            dword_pos += dword_count(&[(*t).clone()]);
+        }
+        (interval, sets)
+    };
+
+    ConfidenceAxes {
+        argc_confidence: if data {
+            "n/a".to_string()
+        } else if rexp.sig_confidence.is_empty() {
+            "none".to_string()
+        } else {
+            rexp.sig_confidence.clone()
+        },
+        type_confidence,
+        proof_state,
+        proof_substate,
+        caller_site_support,
+        original_evidence_classes: orig_classes,
+        specific_slots: specific,
+        generic_slots: generic,
+        witnessed_specific_slots: witnessed,
+        design_evidence_sources: sources,
+        proof_reasons,
+        argc_declared: if data { None } else { Some(argc) },
+        variadic,
+        tail_position_unproven: !data && argc > 0,
+        argc_interval,
+        type_class_sets,
+    }
+}
+
+/// Header INTERVAL line (display only; see ArgcInterval).
+fn interval_comment(axes: &ConfidenceAxes) -> String {
+    let iv = &axes.argc_interval;
+    if iv.declared_dword_argc.is_none() {
+        return "/* INTERVAL: data export; no signature interval */"
+            .to_string();
+    }
+    let lower = iv.lower_bound_body_use.unwrap_or(0);
+    let declared = iv.declared_dword_argc.unwrap_or(0);
+    let width = iv.width.unwrap_or(0);
+    let upper = match iv.upper_bound_basis.as_deref() {
+        Some("psl-info-exact") => {
+            "upper=psl-info-exact (descriptor-info argc; proven ceiling)"
+        }
+        Some("stream-contract-adopted") => {
+            "upper=stream-contract-adopted (family contract value; \
+             not a proven ceiling, tail unproven)"
+        }
+        _ => "upper=unproven (declared is not a proven ceiling; \
+              an unused trailing argument cannot be excluded)",
+    };
+    let mut head = format!(
+        "argc body-use>={lower} declared={declared}dword width={width} {upper}"
+    );
+    if axes.variadic {
+        head.push_str("; variadic: declared is the fixed part only, interval open above");
+    }
+    if iv.powerless {
+        head.push_str(
+            "; powerless: unknown placeholder, declared form is not a claim",
+        );
+    }
+    let sets: Vec<String> = axes
+        .type_class_sets
+        .iter()
+        .map(|s| {
+            let label = if s.slot == "return" {
+                "ret".to_string()
+            } else {
+                s.slot.clone()
+            };
+            if s.powerless {
+                format!("{label}={{{}:powerless}}", s.classes.join("|"))
+            } else {
+                format!("{label}={{{}}}", s.classes.join("|"))
+            }
+        })
+        .collect();
+    format!(
+        "/* INTERVAL: {head}; type-classes {} \
+         (see README: sets are evidence-supported, powerless = \
+         class not decided by the image) */",
+        sets.join(" ")
+    )
+}
+
+fn confidence_axes_comment(axes: &ConfidenceAxes) -> String {
+    // Semi-circular is split by original-evidence class
+    // count (cycle 35) so the header line itself cannot be
+    // read as independent corroboration: agreement between
+    // analyzers on the same body bytes is one vote.
+    let (proof_display, note) = match axes.proof_substate.as_str() {
+        "semi-circular-single-original-evidence" => (
+            "semi-circular(single-original-evidence)",
+            "design-consumed evidence from effectively one \
+             original evidence class only (analyzer agreement \
+             on the same bytes is one vote); not independently \
+             proven",
+        ),
+        "semi-circular-multiple-original-evidence" => (
+            "semi-circular(multiple-original-evidence)",
+            "design-consumed evidence from multiple original \
+             evidence classes; still not independently proven",
+        ),
+        _ => match axes.proof_state.as_str() {
+            "independent" => ("independent", "independently proven"),
+            "semi-circular" => (
+                "semi-circular",
+                "design-consumed evidence only; not independently proven",
+            ),
+            "contradiction" => (
+                "contradiction",
+                "evidence contradicts declared argc; not proven",
+            ),
+            "n/a" => ("n/a", "data export; no signature to prove"),
+            _ => ("unproven", "not proven"),
+        },
+    };
+    // Cycle 56: semi-circular rows with a caller class also
+    // show the per-tag reconciled call-site scale (lower
+    // bound).  No-caller rows keep the legacy display.
+    let site_suffix = if axes.proof_state == "semi-circular" {
+        match axes.caller_site_support.as_str() {
+            "caller-multiple-matched-sites" => {
+                ",caller-matched-sites>=2"
+            }
+            "caller-1-matched-site" => ",caller-matched-sites=1",
+            "caller-0-matched-sites" => ",caller-matched-sites=0",
+            _ => "",
+        }
+    } else {
+        ""
+    };
+    let proof_display = if site_suffix.is_empty() {
+        proof_display.to_string()
+    } else {
+        // Insert before the closing paren of the substate.
+        match proof_display.strip_suffix(')') {
+            Some(head) => format!("{head}{site_suffix})"),
+            None => format!("{proof_display}{site_suffix}"),
+        }
+    };
+    format!(
+        "/* CONFIDENCE AXES: argc={} type={} proof={} -- {}; \
+         argc tier is evidence volume, type tier is slot \
+         specificity with per-position witnesses, neither is a \
+         calibrated probability (see README) */",
+        axes.argc_confidence, axes.type_confidence, proof_display, note
+    )
+}
+
+/// README calibration section: measured LOSO violation rates
+/// when this generation run measured them, else an explicit
+/// not-measured note.  Numbers come from the stratified
+/// calibration object computed for this image; nothing is
+/// hardcoded.
+fn loso_calibration_readme(cal: Option<&Json>) -> String {
+    let Some(cal) = cal else {
+        return "No coverage or error-rate claim is made for this \
+                kit: leave-one-source-out calibration was not \
+                measured in this generation run.  Regenerate \
+                with `analyze --loso-calibration` to measure \
+                held-out violation rates per argc tier from \
+                this image (masked inference reruns; the \
+                shipped signatures do not change)."
+            .to_string();
+    };
+    let mut lines: Vec<String> = vec![
+        "Measured calibration (this image, this generation run):"
+            .to_string(),
+        "leave-one-source-out -- inference was rerun with one".into(),
+        "evidence source masked and the masked prediction was".into(),
+        "checked against that source's held-out claim, stratified".into(),
+        "by the full run's argc tier. Violation means the masked".into(),
+        "prediction fell below the caller-setup claim (callsites,".into(),
+        "a lower bound) or differed from the mangled-name argc".into(),
+        "(demangle, exact). Claim rows join declarations by name".into(),
+        "or by same-module ordinal identity; unresolved rows are".into(),
+        "counted, not dropped. Rates below are row-weighted over".into(),
+        "known (non-unknown) masked predictions; duplicate".into(),
+        "name/ordinal claims on one declaration are not".into(),
+        "independent (declaration-dedup sensitivity is in the".into(),
+        "structured form). These are subset measurements, not".into(),
+        "population accuracy, and the tiers stay ordinal labels.".into(),
+        "Structured form: manifest.json counts.loso_calibration.".into(),
+    ];
+    if let Some(sources) = cal.get("sources") {
+        for (source, row) in sources.fields() {
+            let kind = row
+                .get("claim_kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            lines.push(format!("  {source} ({kind} claim):"));
+            if let Some(tiers) = row.get("by_argc_axis") {
+                for tier in ["high", "medium", "low", "none", "n/a"] {
+                    let Some(t) = tiers.get(tier) else {
+                        continue;
+                    };
+                    let v = t
+                        .get("violation_known")
+                        .cloned()
+                        .unwrap_or(Json::Null);
+                    let k = v.get("k").and_then(|x| x.as_i64()).unwrap_or(0);
+                    let n = v.get("n").and_then(|x| x.as_i64()).unwrap_or(0);
+                    let rate = if n > 0 {
+                        100.0 * k as f64 / n as f64
+                    } else {
+                        0.0
+                    };
+                    let unknown = t
+                        .get("masked_unknown")
+                        .and_then(|x| x.as_i64())
+                        .unwrap_or(0);
+                    lines.push(format!(
+                        "    argc={tier}: violation {k}/{n} = {rate:.1}% \
+                         (known predictions; {unknown} masked-unknown)"
+                    ));
+                }
+            }
+            let joined =
+                row.get("joined").and_then(|v| v.as_i64()).unwrap_or(0);
+            let miss =
+                row.get("join_miss").and_then(|v| v.as_i64()).unwrap_or(0);
+            lines.push(format!(
+                "    labels joined to declarations: {joined} (join miss {miss})"
+            ));
+            let gi = |k: &str| {
+                row.get(k).and_then(|x| x.as_i64()).unwrap_or(0)
+            };
+            lines.push(format!(
+                "    claim rows: {} raw, {} unresolved, {} labels \
+                 on {} unique declarations ({} duplicate rows, \
+                 {} with differing claim mode)",
+                gi("raw_claim_rows"),
+                gi("unresolved_claim_rows"),
+                gi("labels"),
+                gi("unique_declarations"),
+                gi("duplicate_claim_rows"),
+                gi("duplicate_mode_diff_groups"),
+            ));
+        }
+    }
+    lines.join("\n")
 }
 
 fn header_comment(rexp: &ResolvedExport) -> String {
@@ -4029,11 +5734,24 @@ fn header_comment(rexp: &ResolvedExport) -> String {
         .iter()
         .any(|e| e == "layers:final-witness:stub-variadic")
     {
-        if exp_name.contains("Reserved") {
+        if !rexp.prototype.contains("...") {
+            // Stub evidence on this copy, but duplicate-name
+            // normalization adopted a fixed canonical form:
+            // the declaration below is not variadic, and the
+            // comment must not claim it is (cycle 35).
+            lines.push("/* STUB EVIDENCE SUPERSEDED: this copy is a stub that reads no arguments and its own argument count is unconfirmed, but the declaration below is the duplicate-name canonical form (fixed argument count), not a variadic placeholder -- see manifest dup_normalization. */".into());
+        } else if exp_name.contains("Reserved") {
             lines.push("/* STUB-VARIADIC (reserved slot): the export is a stub that reads no arguments and its name marks it as reserved; its argument count is unconfirmed, so the declaration is variadic by construction, not because the function is known to take varargs. */".into());
         } else {
             lines.push("/* STUB-VARIADIC: the export is a stub that reads no arguments; its argument count is unconfirmed (no in-image caller or donor fixes it), so the declaration is variadic by construction, not because the function is known to take varargs. */".into());
         }
+    }
+    if rexp
+        .sig_evidence
+        .iter()
+        .any(|e| e.starts_with("callsites:format-variadic-"))
+    {
+        lines.push("/* FORMAT-VARIADIC: call sites in the image pass format-string literals at the fixed position shown, and the caller setup argument count tracks the conversion-specifier count; the declaration is the fixed part plus varargs. Specifier types of the varargs are not claimed. */".into());
     }
     if rexp.export_kind == "data" {
         let sec = if rexp.data_section.is_empty() {
@@ -4045,7 +5763,7 @@ fn header_comment(rexp: &ResolvedExport) -> String {
             lines.push("/* DATA EXPORT: the EAT entry points into .data (section:data), so this export is data, not a function; declared below as an untyped byte array. The inference file's kept function prototype is an audit artifact (data bytes read as code), not a signature. */".into());
         } else {
             lines.push(format!(
-                "/* DATA EXPORT: the EAT entry points into {sec} (section:{sec}); the mangled name marks this export as data (vtable / data object), not a function; declared below as an untyped byte array. The inference file's kept function prototype is an audit artifact (data bytes read as code), not a signature. */"
+                "/* DATA EXPORT: the EAT entry points into {sec} (section:{sec}) and the export is classified as data (vtable / data object / zero-dominated bytes; see evidence tags), not a function; declared below as an untyped byte array. The inference file's kept function prototype is an audit artifact (data bytes read as code), not a signature. */"
             ));
         }
     }
@@ -4292,7 +6010,7 @@ fn named_parts(
                 .to_string()
         } else {
             format!(
-                "the EAT entry points into {sec} (section:{sec}); the mangled name marks it as data (vtable / data object), "
+                "the EAT entry points into {sec} (section:{sec}) and it is classified as data (vtable / data object / zero-dominated bytes; see evidence tags), "
             )
         };
         let comment = format!(
@@ -4393,9 +6111,11 @@ fn normalize_named_duplicates(
     only: &[usize],
     choices: Option<&mut Vec<Json>>,
     split_choices: Option<&mut Vec<Json>>,
+    ce_version: Option<(i64, i64)>,
 ) -> usize {
     let mut choices = choices;
     let mut split_choices = split_choices;
+    let family_member = stream_family_member_set(modules);
     let groups = group_by_name(modules, Some(only));
     // module_order is position within the kit list.
     let order_of = |mi: usize| only.iter().position(|x| *x == mi).unwrap_or(0);
@@ -4496,6 +6216,81 @@ fn normalize_named_duplicates(
                 )
             })
             .collect();
+        // Family-contract boundary guard, same as the inference
+        // stage: protected losers keep their own declaration,
+        // and the group is marked split-adjudicated so
+        // co-included headers compile.
+        let mut protected = 0usize;
+        let losers: Vec<(usize, usize, String)> = losers
+            .into_iter()
+            .filter(|(mi, ei, old)| {
+                let crosses = crosses_family_contract(
+                    &name,
+                    canonical,
+                    &canonical_decl,
+                    (*mi, *ei),
+                    old,
+                    &family_member,
+                    ce_version,
+                ) || body_use_beyond_canonical(
+                    &modules[*mi].exports[*ei].sig_evidence,
+                    &canonical_decl,
+                );
+                if crosses {
+                    protected += 1;
+                }
+                !crosses
+            })
+            .collect();
+        if protected > 0 {
+            mark_split_adjudicated(modules, &pairs);
+            if let Some(sc) = split_choices.as_deref_mut() {
+                sc.push(Json::Obj(vec![
+                    ("name".into(), Json::Str(name.clone())),
+                    ("stage".into(), Json::str("named")),
+                    (
+                        "reason".into(),
+                        Json::str("family-contract argc boundary -- duplicate-name convergence would cross the stream-family contract; each copy keeps its own named declaration, no convergence"),
+                    ),
+                    (
+                        "umbrella_module".into(),
+                        Json::Str(modules[pairs[0].0].name.clone()),
+                    ),
+                    (
+                        "kept".into(),
+                        Json::Arr(
+                            pairs
+                                .iter()
+                                .map(|(mi, ei)| {
+                                    Json::Obj(vec![
+                                        (
+                                            "module".into(),
+                                            Json::Str(
+                                                modules[*mi]
+                                                    .name
+                                                    .clone(),
+                                            ),
+                                        ),
+                                        (
+                                            "declaration".into(),
+                                            Json::Str(
+                                                modules[*mi].exports
+                                                    [*ei]
+                                                    .named_declaration
+                                                    .clone(),
+                                            ),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ]));
+            }
+        }
+        if losers.is_empty() {
+            continue;
+        }
         let loser_pairs: Vec<(usize, usize)> =
             losers.iter().map(|(mi, ei, _)| (*mi, *ei)).collect();
         let strongest = canonical_of(&loser_pairs, modules);
@@ -4574,6 +6369,7 @@ pub fn apply_naming(
     convention: &str,
     choices: Option<&mut Vec<Json>>,
     split_choices: Option<&mut Vec<Json>>,
+    ce_version: Option<(i64, i64)>,
 ) -> Result<NamingStats, String> {
     let mut counts: Vec<(String, i64)> = Vec::new();
     let mut params_renamed = 0usize;
@@ -4598,8 +6394,13 @@ pub fn apply_naming(
                 .count();
         }
     }
-    let normalized =
-        normalize_named_duplicates(modules, only, choices, split_choices);
+    let normalized = normalize_named_duplicates(
+        modules,
+        only,
+        choices,
+        split_choices,
+        ce_version,
+    );
     Ok(NamingStats {
         counts,
         params_renamed,
@@ -4750,7 +6551,6 @@ fn module_header(
     lines.push(String::new());
     for rexp in &km.exports {
         let exp = &rexp.export;
-        let mut block: Vec<String> = vec![header_comment(rexp)];
         let (naming_comment, declaration) =
             if !rexp.named_declaration.is_empty() {
                 (
@@ -4762,6 +6562,24 @@ fn module_header(
                     named_parts(rexp, convention)?;
                 (comment, declaration)
             };
+        // Separated confidence axes (display only; the
+        // declaration below is unchanged).  Computed from the
+        // final declaration's types so the header line and the
+        // manifest row agree.
+        let (_, axes_ret, axes_types) =
+            crate::verify::decl_summary(&declaration)
+                .unwrap_or_default();
+        let axes = confidence_axes(
+            rexp,
+            &ctx.classification,
+            &axes_ret,
+            &axes_types,
+        );
+        let mut block: Vec<String> = vec![
+            header_comment(rexp),
+            confidence_axes_comment(&axes),
+            interval_comment(&axes),
+        ];
         block.push(naming_comment);
         if let Some(forwarder) = &exp.forwarder {
             block.push(format!("/* FORWARDER to {forwarder} */"));
@@ -5115,12 +6933,16 @@ pub fn write_kit(
     let (kit_modules, excluded_modules) = filter_kit_modules(ai, &provenance);
     let mut naming_choices: Vec<Json> = Vec::new();
     let mut named_split_choices: Vec<Json> = Vec::new();
+    let ce_version = ai.os_version.split_once('.').and_then(|(maj, min)| {
+        Some((maj.parse::<i64>().ok()?, min.parse::<i64>().ok()?))
+    });
     let naming_stats = apply_naming(
         &mut ai.modules,
         &kit_modules,
         convention,
         Some(&mut naming_choices),
         Some(&mut named_split_choices),
+        ce_version,
     )?;
     let mut sig_counts: Vec<(String, i64)> = Vec::new();
     let mut conf_counts: Vec<(String, i64)> = Vec::new();
@@ -5451,6 +7273,224 @@ pub fn write_kit(
         .get("counts")
         .cloned()
         .unwrap_or(Json::Obj(Vec::new()));
+    // Separated-axes distributions for counts.confidence_axes,
+    // computed with the same function the header lines and
+    // manifest rows use.
+    let axes_dist = |pick: fn(&ConfidenceAxes) -> &str| -> Json {
+        let mut rows: Vec<(String, i64)> = Vec::new();
+        for (mi, ctx) in kit_modules.iter().zip(contexts.iter()) {
+            for r in &ai.modules[*mi].exports {
+                let (_, ret, types) =
+                    crate::verify::decl_summary(&r.named_declaration)
+                        .unwrap_or_default();
+                let axes =
+                    confidence_axes(r, &ctx.classification, &ret, &types);
+                let key = pick(&axes).to_string();
+                match rows.iter_mut().find(|(k, _)| *k == key) {
+                    Some((_, c)) => *c += 1,
+                    None => rows.push((key, 1)),
+                }
+            }
+        }
+        rows.sort();
+        Json::Obj(
+            rows.into_iter().map(|(k, c)| (k, Json::int(c))).collect(),
+        )
+    };
+    let axes_counts = Json::Obj(vec![
+        (
+            "argc".into(),
+            axes_dist(|a| &a.argc_confidence),
+        ),
+        (
+            "type".into(),
+            axes_dist(|a| &a.type_confidence),
+        ),
+        (
+            "proof".into(),
+            axes_dist(|a| &a.proof_state),
+        ),
+        // Semi-circular split by original-evidence class
+        // count (cycle 35); sums to the legacy proof
+        // distribution above.
+        (
+            "proof_substate".into(),
+            axes_dist(|a| &a.proof_substate),
+        ),
+        // Caller site support (cycle 56); sums to all
+        // declarations, legacy proof distributions unchanged.
+        (
+            "caller_site_support".into(),
+            axes_dist(|a| &a.caller_site_support),
+        ),
+    ]);
+    // Interval-display aggregates (P56): width distribution
+    // and powerless type-class sets over function declarations.
+    // Wide/powerless is the expected state, reported as such.
+    let interval_counts = {
+        let mut width_rows: Vec<(i64, i64)> = Vec::new();
+        let (mut fn_decls, mut lower_eq, mut lower_lt, mut lower_gt) =
+            (0i64, 0i64, 0i64, 0i64);
+        let (mut powerless_slots, mut decls_powerless_slot) = (0i64, 0i64);
+        let (mut generic_slots, mut specific_slots) = (0i64, 0i64);
+        let (mut psl_exact, mut contract_adopted) = (0i64, 0i64);
+        let (mut variadic_decls, mut unknown_decls) = (0i64, 0i64);
+        // Tag-basis variadic counts (cycle 35 definition
+        // reconciliation): variadic_declarations below is
+        // prototype-basis (final declaration contains `...`,
+        // including duplicate-normalized copies of a variadic
+        // canonical form and excluding stub-tagged rows whose
+        // canonical form is fixed).  These two count the
+        // evidence tags instead, so the two bases can be
+        // reconciled from the manifest alone.
+        let (mut stub_variadic_tagged, mut format_variadic_tagged) =
+            (0i64, 0i64);
+        for (mi, ctx) in kit_modules.iter().zip(contexts.iter()) {
+            for r in &ai.modules[*mi].exports {
+                if r.export_kind == "data" {
+                    continue;
+                }
+                let (_, ret, types) =
+                    crate::verify::decl_summary(&r.named_declaration)
+                        .unwrap_or_default();
+                let axes =
+                    confidence_axes(r, &ctx.classification, &ret, &types);
+                fn_decls += 1;
+                if let Some(w) = axes.argc_interval.width {
+                    match width_rows.iter_mut().find(|(k, _)| *k == w) {
+                        Some((_, c)) => *c += 1,
+                        None => width_rows.push((w, 1)),
+                    }
+                    if w == 0 {
+                        lower_eq += 1;
+                    } else if w > 0 {
+                        lower_lt += 1;
+                    } else {
+                        lower_gt += 1;
+                    }
+                }
+                match axes.argc_interval.upper_bound_basis.as_deref() {
+                    Some("psl-info-exact") => psl_exact += 1,
+                    Some("stream-contract-adopted") => {
+                        contract_adopted += 1
+                    }
+                    _ => {}
+                }
+                if axes.variadic {
+                    variadic_decls += 1;
+                }
+                if r.sig_evidence
+                    .iter()
+                    .any(|e| e == "layers:final-witness:stub-variadic")
+                {
+                    stub_variadic_tagged += 1;
+                }
+                if r.sig_evidence
+                    .iter()
+                    .any(|e| e.starts_with("callsites:format-variadic-"))
+                {
+                    format_variadic_tagged += 1;
+                }
+                if axes.argc_interval.powerless {
+                    unknown_decls += 1;
+                }
+                generic_slots += axes.generic_slots;
+                specific_slots += axes.specific_slots;
+                let pw = axes
+                    .type_class_sets
+                    .iter()
+                    .filter(|s| s.powerless)
+                    .count() as i64;
+                powerless_slots += pw;
+                if pw > 0 {
+                    decls_powerless_slot += 1;
+                }
+            }
+        }
+        width_rows.sort();
+        Json::Obj(vec![
+            ("function_declarations".into(), Json::int(fn_decls)),
+            (
+                "width_declared_dword_minus_bodyuse_lower".into(),
+                Json::Obj(
+                    width_rows
+                        .into_iter()
+                        .map(|(k, c)| (k.to_string(), Json::int(c)))
+                        .collect(),
+                ),
+            ),
+            ("lower_eq_declared".into(), Json::int(lower_eq)),
+            ("lower_lt_declared".into(), Json::int(lower_lt)),
+            ("lower_gt_declared".into(), Json::int(lower_gt)),
+            ("generic_slots".into(), Json::int(generic_slots)),
+            ("specific_slots".into(), Json::int(specific_slots)),
+            ("powerless_slots".into(), Json::int(powerless_slots)),
+            (
+                "declarations_with_powerless_slot".into(),
+                Json::int(decls_powerless_slot),
+            ),
+            (
+                "upper_bound_psl_info_exact".into(),
+                Json::int(psl_exact),
+            ),
+            (
+                "upper_bound_stream_contract_adopted".into(),
+                Json::int(contract_adopted),
+            ),
+            ("variadic_declarations".into(), Json::int(variadic_decls)),
+            (
+                "stub_variadic_tagged_declarations".into(),
+                Json::int(stub_variadic_tagged),
+            ),
+            (
+                "format_variadic_tagged_declarations".into(),
+                Json::int(format_variadic_tagged),
+            ),
+            (
+                "unknown_placeholder_declarations".into(),
+                Json::int(unknown_decls),
+            ),
+        ])
+    };
+    // LOSO calibration (display only): stratify the pipeline's
+    // held-out labels by this kit's argc axis.  Absent unless
+    // the generation run measured it (--loso-calibration);
+    // numbers are computed from this image, never hardcoded.
+    let loso_calibration: Option<Json> =
+        ai.loso_calibration.as_ref().map(|input| {
+            let mut axis_of: HashMap<(String, String), String> =
+                HashMap::new();
+            for (mi, ctx) in kit_modules.iter().zip(contexts.iter()) {
+                let km = &ai.modules[*mi];
+                for r in &km.exports {
+                    let (_, ret, types) = crate::verify::decl_summary(
+                        &r.named_declaration,
+                    )
+                    .unwrap_or_default();
+                    let axes = confidence_axes(
+                        r,
+                        &ctx.classification,
+                        &ret,
+                        &types,
+                    );
+                    let def_name = if let Some(name) = &r.export.name {
+                        name.clone()
+                    } else if !r.c_name_is_placeholder {
+                        r.c_name.clone()
+                    } else {
+                        format!("Ordinal_{}", r.export.ordinal)
+                    };
+                    axis_of.insert(
+                        (km.name.to_lowercase(), def_name),
+                        axes.argc_confidence.clone(),
+                    );
+                    axis_of
+                        .entry((km.name.to_lowercase(), r.c_name.clone()))
+                        .or_insert(axes.argc_confidence);
+                }
+            }
+            crate::loso::stratify_calibration(input, &axis_of)
+        });
     let mut counts = Json::Obj(vec![
         ("modules".into(), Json::int(kit_modules.len() as i64)),
         (
@@ -5476,6 +7516,22 @@ pub fn write_kit(
             Json::int(sig_count("unknown") + sig_unknown_dup_normalized),
         ),
         ("sig_usable".into(), Json::int(sig_usable_count)),
+        // Reconciliation (cycle 35): sig_usable above counts
+        // kit exports after duplicate-name normalization
+        // adopts the canonical copy's contract flag; this
+        // counts the inference-stage flag over all analyzed
+        // modules before that normalization.  The difference
+        // is rows whose canonical form carries a different
+        // flag (plus any kit-excluded modules), not a
+        // signature change.
+        (
+            "sig_usable_before_dup_normalization".into(),
+            Json::int(ai.sig_usable_before_dup_normalization as i64),
+        ),
+        (
+            "sig_usable_inference".into(),
+            Json::int(ai.sig_usable_inference as i64),
+        ),
         (
             "opaque_arg_positions".into(),
             Json::int(opaque_arg_positions),
@@ -5488,6 +7544,8 @@ pub fn write_kit(
                 rows.into_iter().map(|(k, c)| (k, Json::int(c))).collect()
             }),
         ),
+        ("confidence_axes".into(), axes_counts),
+        ("interval_display".into(), interval_counts),
         ("data_exports".into(), Json::int(data_exports as i64)),
         (
             "ghidra_second_opinions".into(),
@@ -5544,6 +7602,9 @@ pub fn write_kit(
         ),
         ("provenance".into(), provenance_counts.clone()),
     ]);
+    if let Some(cal) = &loso_calibration {
+        counts.set("loso_calibration", cal.clone());
+    }
     let module_rows: Vec<Json> = kit_modules
         .iter()
         .zip(contexts.iter())
@@ -5762,8 +7823,10 @@ pub fn write_kit(
                 // the declaration line hash.  Catches ordinal,
                 // argc and type swaps that count checks miss.
                 let mut rows: Vec<Json> = Vec::new();
-                for (mi, header) in
-                    kit_modules.iter().zip(module_headers.iter())
+                for ((mi, header), ctx) in kit_modules
+                    .iter()
+                    .zip(module_headers.iter())
+                    .zip(contexts.iter())
                 {
                     let km = &ai.modules[*mi];
                     let mut decl_lines: std::collections::HashMap<
@@ -5839,6 +7902,17 @@ pub fn write_kit(
                                 matches!(t.as_str(), "DWORD" | "LPVOID")
                             })
                             .count() as i64;
+                        // Separated axes (see confidence_axes):
+                        // argc evidence tier, type specificity
+                        // tier, and proof state are three
+                        // different questions; the legacy label
+                        // answers only the first.
+                        let axes = confidence_axes(
+                            r,
+                            &ctx.classification,
+                            &ret,
+                            &types,
+                        );
                         rows.push(Json::Obj(vec![
                             ("module".into(), Json::Str(km.name.clone())),
                             ("def_name".into(), Json::Str(def_name)),
@@ -5865,6 +7939,257 @@ pub fn write_kit(
                                     (
                                         "placeholder_args".into(),
                                         Json::int(placeholder_args),
+                                    ),
+                                    (
+                                        "argc_confidence".into(),
+                                        Json::Str(
+                                            axes.argc_confidence.clone(),
+                                        ),
+                                    ),
+                                    (
+                                        "type_confidence".into(),
+                                        Json::Str(
+                                            axes.type_confidence.clone(),
+                                        ),
+                                    ),
+                                    (
+                                        "proof_state".into(),
+                                        Json::Str(
+                                            axes.proof_state.clone(),
+                                        ),
+                                    ),
+                                    (
+                                        "independent_proof".into(),
+                                        Json::Bool(
+                                            axes.proof_state
+                                                == "independent",
+                                        ),
+                                    ),
+                                    (
+                                        "proof_substate".into(),
+                                        Json::Str(
+                                            axes.proof_substate.clone(),
+                                        ),
+                                    ),
+                                    (
+                                        "caller_site_support".into(),
+                                        Json::Str(
+                                            axes.caller_site_support
+                                                .clone(),
+                                        ),
+                                    ),
+                                    (
+                                        "original_evidence_classes"
+                                            .into(),
+                                        Json::Arr(
+                                            axes.original_evidence_classes
+                                                .iter()
+                                                .cloned()
+                                                .map(Json::Str)
+                                                .collect(),
+                                        ),
+                                    ),
+                                    (
+                                        "original_evidence_class_count"
+                                            .into(),
+                                        Json::int(
+                                            axes.original_evidence_classes
+                                                .len()
+                                                as i64,
+                                        ),
+                                    ),
+                                    (
+                                        "specific_slots".into(),
+                                        Json::int(axes.specific_slots),
+                                    ),
+                                    (
+                                        "generic_slots".into(),
+                                        Json::int(axes.generic_slots),
+                                    ),
+                                    (
+                                        "witnessed_specific_slots"
+                                            .into(),
+                                        Json::int(
+                                            axes.witnessed_specific_slots,
+                                        ),
+                                    ),
+                                    (
+                                        "design_evidence_sources"
+                                            .into(),
+                                        Json::Arr(
+                                            axes.design_evidence_sources
+                                                .iter()
+                                                .cloned()
+                                                .map(Json::Str)
+                                                .collect(),
+                                        ),
+                                    ),
+                                    (
+                                        "proof_reasons".into(),
+                                        Json::Arr(
+                                            axes.proof_reasons
+                                                .iter()
+                                                .cloned()
+                                                .map(Json::Str)
+                                                .collect(),
+                                        ),
+                                    ),
+                                    (
+                                        "argc_declared".into(),
+                                        axes.argc_declared
+                                            .map(Json::int)
+                                            .unwrap_or(Json::Null),
+                                    ),
+                                    (
+                                        "variadic".into(),
+                                        Json::Bool(axes.variadic),
+                                    ),
+                                    (
+                                        "tail_position_unproven"
+                                            .into(),
+                                        Json::Bool(
+                                            axes.tail_position_unproven,
+                                        ),
+                                    ),
+                                    (
+                                        "argc_interval".into(),
+                                        Json::Obj(vec![
+                                            (
+                                                "lower_bound_body_use"
+                                                    .into(),
+                                                axes.argc_interval
+                                                    .lower_bound_body_use
+                                                    .map(Json::int)
+                                                    .unwrap_or(Json::Null),
+                                            ),
+                                            (
+                                                "declared_dword_argc"
+                                                    .into(),
+                                                axes.argc_interval
+                                                    .declared_dword_argc
+                                                    .map(Json::int)
+                                                    .unwrap_or(Json::Null),
+                                            ),
+                                            (
+                                                "width_declared_minus_lower"
+                                                    .into(),
+                                                axes.argc_interval
+                                                    .width
+                                                    .map(Json::int)
+                                                    .unwrap_or(Json::Null),
+                                            ),
+                                            (
+                                                "upper_bound_basis"
+                                                    .into(),
+                                                axes.argc_interval
+                                                    .upper_bound_basis
+                                                    .clone()
+                                                    .map(Json::Str)
+                                                    .unwrap_or(Json::Null),
+                                            ),
+                                            (
+                                                "upper_bound_proven"
+                                                    .into(),
+                                                Json::Bool(
+                                                    axes.argc_interval
+                                                        .upper_bound_basis
+                                                        .as_deref()
+                                                        == Some(
+                                                            "psl-info-exact",
+                                                        ),
+                                                ),
+                                            ),
+                                            (
+                                                "powerless".into(),
+                                                Json::Bool(
+                                                    axes.argc_interval
+                                                        .powerless,
+                                                ),
+                                            ),
+                                        ]),
+                                    ),
+                                    (
+                                        "type_class_sets".into(),
+                                        Json::Arr(
+                                            axes.type_class_sets
+                                                .iter()
+                                                .map(|s| {
+                                                    Json::Obj(vec![
+                                                        (
+                                                            "slot".into(),
+                                                            Json::Str(
+                                                                s.slot
+                                                                    .clone(),
+                                                            ),
+                                                        ),
+                                                        (
+                                                            "declared_type"
+                                                                .into(),
+                                                            Json::Str(
+                                                                s.declared_type
+                                                                    .clone(),
+                                                            ),
+                                                        ),
+                                                        (
+                                                            "declared_class"
+                                                                .into(),
+                                                            Json::Str(
+                                                                s.declared_class
+                                                                    .clone(),
+                                                            ),
+                                                        ),
+                                                        (
+                                                            "classes"
+                                                                .into(),
+                                                            Json::Arr(
+                                                                s.classes
+                                                                    .iter()
+                                                                    .cloned()
+                                                                    .map(
+                                                                        Json::Str,
+                                                                    )
+                                                                    .collect(),
+                                                            ),
+                                                        ),
+                                                        (
+                                                            "supported_classes"
+                                                                .into(),
+                                                            Json::Arr(
+                                                                s.supported_classes
+                                                                    .iter()
+                                                                    .cloned()
+                                                                    .map(
+                                                                        Json::Str,
+                                                                    )
+                                                                    .collect(),
+                                                            ),
+                                                        ),
+                                                        (
+                                                            "set_basis"
+                                                                .into(),
+                                                            Json::Str(
+                                                                s.set_basis
+                                                                    .clone(),
+                                                            ),
+                                                        ),
+                                                        (
+                                                            "powerless"
+                                                                .into(),
+                                                            Json::Bool(
+                                                                s.powerless,
+                                                            ),
+                                                        ),
+                                                        (
+                                                            "witness_families"
+                                                                .into(),
+                                                            Json::int(
+                                                                s.witness_families,
+                                                            ),
+                                                        ),
+                                                    ])
+                                                })
+                                                .collect(),
+                                        ),
                                     ),
                                 ]),
                             ),
@@ -6243,7 +8568,12 @@ pub fn write_kit(
     }
     write_text(
         &out.join("README.txt"),
-        &KIT_README.replace("{convention}", convention),
+        &KIT_README
+            .replace("{convention}", convention)
+            .replace(
+                "{loso_calibration}",
+                &loso_calibration_readme(loso_calibration.as_ref()),
+            ),
     )?;
     let pc = |key: &str| -> i64 {
         provenance_counts
@@ -6444,6 +8774,9 @@ pub fn write_kit(
         stats.set("coverage_mode", Json::str("partial"));
         stats.set("not_examined", Json::Arr(ai.not_examined.clone()));
     }
+    if let Some(cal) = &loso_calibration {
+        stats.set("loso_calibration", cal.clone());
+    }
     Ok(stats)
 }
 
@@ -6521,6 +8854,516 @@ mod tests {
     }
 
     #[test]
+    fn confidence_axes_separation() {
+        let mk = |name: &str,
+                  source: &str,
+                  conf: &str,
+                  evidence: &[&str]|
+         -> ResolvedExport {
+            let mut r = ResolvedExport::new(Export {
+                ordinal: 1,
+                name: Some(name.to_string()),
+                rva: 0,
+                forwarder: None,
+            });
+            r.c_name = name.to_string();
+            r.sig_source = source.to_string();
+            r.sig_confidence = conf.to_string();
+            r.sig_evidence =
+                evidence.iter().map(|s| s.to_string()).collect();
+            r
+        };
+        // argc evidence rich, types generic, two design sources:
+        // the three axes must not collapse into one label.
+        let r = mk(
+            "Foo",
+            "inferred",
+            "high",
+            &[
+                "callsites:9-agree",
+                "owncode:prologue-2args",
+                "arg0:setup-const-3",
+                "arg1:deref-size>=4-widths-4-rw",
+            ],
+        );
+        let axes = confidence_axes(
+            &r,
+            "user-mode",
+            "DWORD",
+            &["DWORD".into(), "LPVOID".into()],
+        );
+        assert_eq!(axes.argc_confidence, "high");
+        assert_eq!(axes.type_confidence, "low");
+        assert_eq!(axes.proof_state, "semi-circular");
+        assert!(axes.tail_position_unproven);
+        assert!(confidence_axes_comment(&axes)
+            .contains("not independently proven"));
+        // All slots specific with two witness families each.
+        let r = mk(
+            "Bar",
+            "inferred",
+            "medium",
+            &[
+                "retval:kind-bool-2",
+                "retval:cmp-0x1",
+                "arg0:string-wstr",
+                "arg0:deref-size>=2-widths-2-r",
+                "owncode:prologue-1args",
+            ],
+        );
+        let axes = confidence_axes(
+            &r,
+            "user-mode",
+            "BOOL",
+            &["LPCWSTR".into()],
+        );
+        assert_eq!(axes.type_confidence, "high");
+        assert_eq!(axes.witnessed_specific_slots, 2);
+        // Specific but single-witness: medium, not high.
+        let r = mk(
+            "Baz",
+            "inferred",
+            "low",
+            &["retval:kind-bool-1", "arg0:string-wstr"],
+        );
+        let axes = confidence_axes(
+            &r,
+            "user-mode",
+            "BOOL",
+            &["LPCWSTR".into()],
+        );
+        assert_eq!(axes.type_confidence, "medium");
+        assert_eq!(axes.proof_state, "unproven");
+        // Arg evidence beyond declared argc: contradiction,
+        // whatever the legacy tier says.
+        let r = mk(
+            "Qux",
+            "inferred",
+            "high",
+            &["callsites:9-agree", "arg2:deref-size>=4-widths-4-rw"],
+        );
+        let axes = confidence_axes(
+            &r,
+            "user-mode",
+            "DWORD",
+            &["DWORD".into()],
+        );
+        assert_eq!(axes.proof_state, "contradiction");
+        // Flow-inflow census beyond argc is register/frame-slot
+        // residue recorded for gate calibration, not position
+        // evidence: no contradiction, but the census stays
+        // visible in the reasons.  Caller-setup evidence beyond
+        // argc (generated when a stage believed argc larger)
+        // still contradicts.
+        let r = mk(
+            "Quux",
+            "inferred",
+            "high",
+            &[
+                "callsites:9-agree",
+                "owncode:prologue-1args",
+                "arg3:flow-inflow-5-9",
+                "arg11:flow-inflow-15-15",
+            ],
+        );
+        let axes = confidence_axes(
+            &r,
+            "user-mode",
+            "DWORD",
+            &["LPVOID".into()],
+        );
+        assert_eq!(axes.proof_state, "semi-circular");
+        assert!(axes
+            .proof_reasons
+            .iter()
+            .any(|r| r == "flow-census-beyond-argc:2tags"));
+        let r = mk(
+            "Corge",
+            "inferred",
+            "low",
+            &["owncode:stub", "arg4:setup-const-2"],
+        );
+        let axes = confidence_axes(
+            &r,
+            "user-mode",
+            "DWORD",
+            &["LPVOID".into(), "DWORD".into()],
+        );
+        assert_eq!(axes.proof_state, "contradiction");
+        // Exact PSL info confirming declared argc: beyond
+        // caller-setup tags are known residuals, not a
+        // contradiction; body-use beyond still contradicts.
+        let r = mk(
+            "Grault",
+            "inferred",
+            "high",
+            &[
+                "callsites:9-agree",
+                "psl-info-argc:2",
+                "arg4:setup-const-2",
+                "arg5:boolgen-condmov-1",
+            ],
+        );
+        let axes = confidence_axes(
+            &r,
+            "user-mode",
+            "DWORD",
+            &["LPVOID".into(), "DWORD".into()],
+        );
+        assert_eq!(axes.proof_state, "semi-circular");
+        assert!(axes.proof_reasons.iter().any(|r| {
+            r == "psl-info-confirmed-residual-setup-beyond-argc:2tags"
+        }));
+        let r = mk(
+            "Garply",
+            "inferred",
+            "high",
+            &["psl-info-argc:2", "arg4:test0"],
+        );
+        let axes = confidence_axes(
+            &r,
+            "user-mode",
+            "DWORD",
+            &["LPVOID".into(), "DWORD".into()],
+        );
+        assert_eq!(axes.proof_state, "contradiction");
+        // Body-use beyond canonical protects a duplicate copy
+        // from convergence; setup tags do not.
+        assert!(body_use_beyond_canonical(
+            &["arg4:test0".to_string()],
+            "DWORD Foo(LPVOID a0, LPVOID a1, DWORD a2, DWORD a3);"
+        ));
+        assert!(!body_use_beyond_canonical(
+            &["arg4:setup-const-1".to_string()],
+            "DWORD Foo(LPVOID a0, LPVOID a1, DWORD a2, DWORD a3);"
+        ));
+        // Stream contract argc mismatch: contradiction.
+        let r = mk("COM_Init", "inferred", "medium", &["owncode:stub"]);
+        let axes = confidence_axes(
+            &r,
+            "stream-driver-registration",
+            "DWORD",
+            &["DWORD".into()],
+        );
+        assert_eq!(axes.proof_state, "contradiction");
+        // Flow-inflow census never witnesses a type slot: a
+        // specific slot whose second family is only the census
+        // is not witnessed, so high drops to medium.
+        let r = mk(
+            "FlowWitness",
+            "inferred",
+            "medium",
+            &[
+                "retval:kind-bool-2",
+                "retval:cmp-0x1",
+                "arg0:string-wstr",
+                "arg0:flow-inflow-3-5",
+            ],
+        );
+        let axes = confidence_axes(
+            &r,
+            "user-mode",
+            "BOOL",
+            &["LPCWSTR".into()],
+        );
+        assert_eq!(axes.witnessed_specific_slots, 1);
+        assert_eq!(axes.type_confidence, "medium");
+        // Interval display: body-use lower bound only; caller
+        // setup and flow census never raise it; declared is
+        // not a proven ceiling without an exact witness.
+        let r = mk(
+            "IntervalFn",
+            "inferred",
+            "medium",
+            &[
+                "callsites:3-agree",
+                "arg0:deref-size>=4-widths-4-rw",
+                "arg2:setup-const-1",
+                "arg3:flow-inflow-1-2",
+            ],
+        );
+        let axes = confidence_axes(
+            &r,
+            "user-mode",
+            "DWORD",
+            &["LPVOID".into(), "DWORD".into(), "DWORD".into()],
+        );
+        assert_eq!(axes.argc_interval.lower_bound_body_use, Some(1));
+        assert_eq!(axes.argc_interval.declared_dword_argc, Some(3));
+        assert_eq!(axes.argc_interval.width, Some(2));
+        assert_eq!(axes.argc_interval.upper_bound_basis, None);
+        assert!(!axes.argc_interval.powerless);
+        // Generic return with no narrowing evidence: powerless
+        // full set.  Deref-witnessed LPVOID param: narrowed to
+        // pointer.  Plain DWORD param: powerless.
+        assert!(axes.type_class_sets[0].powerless);
+        assert_eq!(
+            axes.type_class_sets[0].classes.len(),
+            GENERIC_CLASS_SET.len()
+        );
+        assert_eq!(axes.type_class_sets[1].classes, vec!["pointer"]);
+        assert!(!axes.type_class_sets[1].powerless);
+        assert!(axes.type_class_sets[2].powerless);
+        assert!(interval_comment(&axes).contains("body-use>=1"));
+        assert!(interval_comment(&axes).contains("upper=unproven"));
+        // PSL exact witness is the only proven ceiling.
+        let r = mk(
+            "ExactFn",
+            "inferred",
+            "high",
+            &["psl-info-argc:1", "arg0:test0"],
+        );
+        let axes =
+            confidence_axes(&r, "user-mode", "DWORD", &["DWORD".into()]);
+        assert_eq!(
+            axes.argc_interval.upper_bound_basis.as_deref(),
+            Some("psl-info-exact")
+        );
+        assert_eq!(axes.argc_interval.width, Some(0));
+        // Unknown placeholder and data export.
+        let r = mk("Ordinal_9", "unknown", "none", &["no-evidence"]);
+        let axes = confidence_axes(&r, "user-mode", "void *", &[]);
+        assert_eq!(axes.type_confidence, "none");
+        assert_eq!(axes.proof_state, "unproven");
+        assert!(axes.argc_interval.powerless);
+        assert!(interval_comment(&axes).contains("powerless"));
+        let mut r = mk("DataThing", "unknown", "low", &["section:data"]);
+        r.export_kind = "data".into();
+        let axes =
+            confidence_axes(&r, "user-mode", "unsigned char", &[]);
+        assert_eq!(axes.argc_confidence, "n/a");
+        assert_eq!(axes.type_confidence, "n/a");
+        assert_eq!(axes.proof_state, "n/a");
+        assert_eq!(axes.argc_declared, None);
+    }
+
+    #[test]
+    fn proof_substate_original_evidence_split() {
+        // Cycle 35: semi-circular split by original-evidence
+        // class count.  Analyzer agreement on the same body
+        // bytes is one vote; derived/unmapped tags are zero.
+        assert_eq!(
+            original_evidence_class("owncode:prologue-2args"),
+            Some("body")
+        );
+        assert_eq!(
+            original_evidence_class("retdec-analyzer:agree"),
+            Some("body")
+        );
+        assert_eq!(
+            original_evidence_class("callsites:9-agree"),
+            Some("caller")
+        );
+        assert_eq!(
+            original_evidence_class("arg0:psl-marshal-in-LPCWSTR"),
+            Some("reg-table")
+        );
+        assert_eq!(
+            original_evidence_class("psl-info-argc:2"),
+            Some("reg-table")
+        );
+        assert_eq!(
+            original_evidence_class("demangle:argc-3"),
+            Some("name-table")
+        );
+        assert_eq!(original_evidence_class("twin-agreement:2"), None);
+        assert_eq!(
+            original_evidence_class("argc-witness:second-twin-body"),
+            None
+        );
+        assert_eq!(original_evidence_class("debug:whatever"), None);
+        let mk = |evidence: &[&str]| -> ResolvedExport {
+            let mut r = ResolvedExport::new(Export {
+                ordinal: 1,
+                name: Some("Fn".to_string()),
+                rva: 0,
+                forwarder: None,
+            });
+            r.c_name = "Fn".to_string();
+            r.sig_source = "inferred".to_string();
+            r.sig_confidence = "high".to_string();
+            r.sig_evidence =
+                evidence.iter().map(|s| s.to_string()).collect();
+            r
+        };
+        // owncode + retdec: two design families, one class.
+        let r = mk(&["owncode:prologue-1args", "retdec-analyzer:agree"]);
+        let axes =
+            confidence_axes(&r, "user-mode", "DWORD", &["DWORD".into()]);
+        assert_eq!(axes.proof_state, "semi-circular");
+        assert_eq!(
+            axes.proof_substate,
+            "semi-circular-single-original-evidence"
+        );
+        assert_eq!(axes.original_evidence_classes, vec!["body"]);
+        assert!(confidence_axes_comment(&axes)
+            .contains("proof=semi-circular(single-original-evidence)"));
+        // owncode + callsites: two classes.
+        let r = mk(&["owncode:prologue-1args", "callsites:9-agree"]);
+        let axes =
+            confidence_axes(&r, "user-mode", "DWORD", &["DWORD".into()]);
+        assert_eq!(
+            axes.proof_substate,
+            "semi-circular-multiple-original-evidence"
+        );
+        assert_eq!(
+            axes.original_evidence_classes,
+            vec!["body", "caller"]
+        );
+        // Cycle 56: caller site support is a lower-bound
+        // display dimension; legacy substate does not move.
+        let mut r = mk(&["owncode:prologue-1args", "callsites:9-agree"]);
+        r.caller_matched_sites = Some(7);
+        let axes =
+            confidence_axes(&r, "user-mode", "DWORD", &["DWORD".into()]);
+        assert_eq!(
+            axes.caller_site_support,
+            "caller-multiple-matched-sites"
+        );
+        assert_eq!(
+            axes.proof_substate,
+            "semi-circular-multiple-original-evidence"
+        );
+        assert!(confidence_axes_comment(&axes).contains(
+            "proof=semi-circular(multiple-original-evidence,\
+             caller-matched-sites>=2)"
+        ));
+        assert!(axes
+            .proof_reasons
+            .iter()
+            .any(|x| x.starts_with("caller-matched-sites>=7")));
+        r.caller_matched_sites = Some(0);
+        let axes =
+            confidence_axes(&r, "user-mode", "DWORD", &["DWORD".into()]);
+        assert_eq!(axes.caller_site_support, "caller-0-matched-sites");
+        assert!(confidence_axes_comment(&axes)
+            .contains("caller-matched-sites=0)"));
+        r.caller_matched_sites = None;
+        let axes =
+            confidence_axes(&r, "user-mode", "DWORD", &["DWORD".into()]);
+        assert_eq!(axes.caller_site_support, "caller-sites-unrecorded");
+        assert!(confidence_axes_comment(&axes).contains(
+            "proof=semi-circular(multiple-original-evidence) --"
+        ));
+        // Body-only single rows carry no caller suffix.
+        let r = mk(&["owncode:prologue-1args", "retdec-analyzer:agree"]);
+        let axes =
+            confidence_axes(&r, "user-mode", "DWORD", &["DWORD".into()]);
+        assert_eq!(axes.caller_site_support, "no-caller-class");
+        // Non-semi states repeat proof_state as substate.
+        let r = mk(&["owncode:prologue-1args"]);
+        let axes =
+            confidence_axes(&r, "user-mode", "DWORD", &["DWORD".into()]);
+        assert_eq!(axes.proof_substate, axes.proof_state);
+    }
+
+    #[test]
+    fn dup_identical_prototype_provenance_adoption() {
+        // Same name, identical prototype, one copy inferred and
+        // one unknown: the unknown copy adopts provenance only.
+        // Prototype, confidence tier and proof state must not
+        // move; data groups are not adopted.
+        let mk_mod = |mod_name: &str,
+                      source: &str,
+                      kind: &str|
+         -> KitModule {
+            let mut r = ResolvedExport::new(Export {
+                ordinal: 1,
+                name: Some("TwinFn".to_string()),
+                rva: 0,
+                forwarder: None,
+            });
+            r.c_name = "TwinFn".to_string();
+            r.prototype = "void * TwinFn(DWORD a0);".to_string();
+            r.sig_source = source.to_string();
+            r.sig_confidence = "low".to_string();
+            r.sig_gate_confidence = "medium".to_string();
+            r.sig_usable = true;
+            r.export_kind = kind.to_string();
+            r.sig_evidence = vec!["owncode:stub".to_string()];
+            KitModule {
+                name: mod_name.to_string(),
+                path: String::new(),
+                pe_bytes: Vec::new(),
+                origin: "rom".to_string(),
+                pe: PEFile {
+                    machine: 0,
+                    characteristics: 0,
+                    timestamp: 0,
+                    image_base: 0,
+                    entry_rva: 0,
+                    subsystem: 0,
+                    subsystem_major: 0,
+                    subsystem_minor: 0,
+                    image_major: 0,
+                    image_minor: 0,
+                    sections: Vec::new(),
+                    exports: Vec::new(),
+                    export_base: 1,
+                    export_dll_name: String::new(),
+                    imports: Vec::new(),
+                    has_resources: false,
+                    has_debug: false,
+                    data_directories: Vec::new(),
+                },
+                exports: vec![r],
+                sha256: String::new(),
+                crc32: 0,
+                stem_override: String::new(),
+            }
+        };
+        let mut modules = vec![
+            mk_mod("a.dll", "inferred", "function"),
+            mk_mod("k.a.dll", "unknown", "function"),
+        ];
+        let mut choices: Vec<Json> = Vec::new();
+        let rewritten = normalize_duplicate_names(
+            &mut modules,
+            Some(&mut choices),
+            None,
+            None,
+        );
+        assert_eq!(rewritten, 1);
+        let adopted = &modules[1].exports[0];
+        assert_eq!(adopted.sig_source, "inferred");
+        assert_eq!(adopted.sig_confidence, "low");
+        assert_eq!(adopted.prototype, "void * TwinFn(DWORD a0);");
+        assert!(adopted
+            .sig_evidence
+            .iter()
+            .any(|e| e == "dup-normalized-from:unknown"));
+        assert_eq!(choices.len(), 1);
+        // Proof state stays unproven: adoption is not evidence.
+        let axes = confidence_axes(
+            adopted,
+            "user-mode",
+            "void *",
+            &["DWORD".into()],
+        );
+        assert_eq!(axes.proof_state, "unproven");
+        // All-unknown group: nothing to adopt from.
+        let mut modules = vec![
+            mk_mod("a.dll", "unknown", "function"),
+            mk_mod("k.a.dll", "unknown", "function"),
+        ];
+        assert_eq!(
+            normalize_duplicate_names(&mut modules, None, None, None),
+            0
+        );
+        assert_eq!(modules[0].exports[0].sig_source, "unknown");
+        // Data group: provenance is not adopted.
+        let mut modules = vec![
+            mk_mod("a.dll", "inferred", "data"),
+            mk_mod("k.a.dll", "unknown", "data"),
+        ];
+        assert_eq!(
+            normalize_duplicate_names(&mut modules, None, None, None),
+            0
+        );
+        assert_eq!(modules[1].exports[0].sig_source, "unknown");
+    }
+
+    #[test]
     fn header_surface() {
         // The full basic-type table is emitted, including the
         // semantic types the coarse prototypes never name.
@@ -6559,6 +9402,13 @@ mod tests {
                 &[]
             ),
             "extern LPVOID MessageBoxW(DWORD a0, LPCWSTR pwsz, LPCWSTR pwsz2, DWORD a3);"
+        );
+        assert_eq!(
+            const_string_params(
+                "extern DWORD CopyW(LPWSTR pwsz, LPWSTR pwsz2);",
+                &["arg0:deref-transfer-size>=4-widths-2-w".to_string()]
+            ),
+            "extern DWORD CopyW(LPWSTR pwsz, LPCWSTR pwsz2);"
         );
         assert_eq!(
             const_string_params("extern LPWSTR GetCommandLineW(void);", &[]),

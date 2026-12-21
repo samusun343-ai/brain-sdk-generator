@@ -280,10 +280,22 @@ fn main() {
             args.get(7).map(|s| s.as_str()).unwrap_or("fresh"),
         ),
         Some("modscan") => modscan(args.get(2).expect("emmc")),
+        Some("psl-labels") => psl_labels(args.get(2).expect("emmc")),
+        Some("reg-labels") => reg_labels(args.get(2).expect("emmc")),
+        Some("s4-census") => s4_census(args.get(2).expect("emmc")),
+        Some("label-census") => label_census(args.get(2).expect("emmc")),
+        Some("disasm-va") => disasm_va_cli(&args),
+        Some("stack-census") => stack_census(args.get(2).expect("emmc")),
+        Some("disasm-export") => disasm_export(
+            args.get(2).expect("emmc"),
+            args.get(3).expect("module"),
+            args.get(4).expect("name"),
+        ),
         Some("analyze-harness") => analyze(args.get(2).expect("emmc")),
         Some("analyze-all") => analyze_all(args.get(2).expect("emmc")),
         Some("infer-sig") => infer_sig(args.get(2).expect("emmc")),
         Some("callsites") => callsites(args.get(2).expect("emmc")),
+        Some("format-census") => format_census(args.get(2).expect("emmc")),
         Some("stub") => stub(
             args.get(2).expect("emmc"),
             args.get(3).expect("inference.json"),
@@ -306,6 +318,84 @@ fn main() {
             // Unknown / missing subcommand: the product CLI's
             // argparse-style error (exit 2).
             std::process::exit(wince_core::cli::main(&args[1..]));
+        }
+    }
+}
+
+fn psl_labels(emmc: &str) {
+    let rom = wince_core::romimage::parse_emmc(emmc, None).expect("parse emmc");
+    let modules: Vec<(String, Vec<u8>)> = rom
+        .modules
+        .iter()
+        .map(|m| (m.name.clone(), m.pe.clone()))
+        .collect();
+    let doc = wince_core::psl_labels::psl_labels_json(&modules);
+    println!("{}", doc.to_compact());
+}
+
+fn label_census(emmc: &str) {
+    let doc = wince_core::label_census::label_census_json(&rom_modules(emmc));
+    println!("{}", doc.to_compact());
+}
+
+fn reg_labels(emmc: &str) {
+    let doc = wince_core::reg_labels::reg_labels_json(&rom_modules(emmc));
+    println!("{}", doc.to_compact());
+}
+
+fn s4_census(emmc: &str) {
+    // ROM modules + shipped extras (incl. zero-export caller
+    // modules), the same 185-module population as the kit.
+    let rom = wince_core::romimage::parse_emmc(emmc, None).expect("parse emmc");
+    let all_extras = wince_core::extras::collect_extra_modules(emmc, &rom);
+    let mut mods: Vec<(String, Vec<u8>)> = Vec::new();
+    for m in &rom.modules {
+        mods.push((m.name.clone(), m.pe.clone()));
+    }
+    for e in all_extras
+        .iter()
+        .filter(|e| e.shipped && e.exports > 0)
+        .chain(all_extras.iter().filter(|e| e.shipped && e.exports == 0))
+    {
+        mods.push((e.name.clone(), e.pe.clone()));
+    }
+    let doc = wince_core::s4_census::s4_census_json(&mods);
+    println!("{}", doc.to_compact());
+}
+
+fn disasm_va_cli(args: &[String]) {
+    let va = u32::from_str_radix(
+        args.get(4).expect("va").trim_start_matches("0x"), 16).expect("va hex");
+    let len = u32::from_str_radix(
+        args.get(5).map(|s| s.as_str()).unwrap_or("400").trim_start_matches("0x"), 16)
+        .expect("len hex");
+    match wince_core::reg_labels::disasm_va(
+        &rom_modules(args.get(2).expect("emmc")),
+        args.get(3).expect("module"), va, len) {
+        Some(text) => print!("{text}"),
+        None => { eprintln!("module not found"); std::process::exit(1); }
+    }
+}
+
+fn rom_modules(emmc: &str) -> Vec<(String, Vec<u8>)> {
+    let rom = wince_core::romimage::parse_emmc(emmc, None).expect("parse emmc");
+    rom.modules
+        .iter()
+        .map(|m| (m.name.clone(), m.pe.clone()))
+        .collect()
+}
+
+fn stack_census(emmc: &str) {
+    let doc = wince_core::psl_labels::stack_census_json(&rom_modules(emmc));
+    println!("{}", doc.to_compact());
+}
+
+fn disasm_export(emmc: &str, module: &str, name: &str) {
+    match wince_core::psl_labels::disasm_export(&rom_modules(emmc), module, name) {
+        Some(text) => print!("{text}"),
+        None => {
+            eprintln!("export not found: {module} {name}");
+            std::process::exit(1);
         }
     }
 }
@@ -1234,6 +1324,7 @@ fn fw(emmc: &str, inference: &str, detail_path: &str, owncode_out: &str, rules_c
         _ => Vec::new(),
     };
     let callsites: Vec<wince_core::final_witness::CallSite> = Vec::new();
+    let loso_mask = wince_core::loso::Mask::new();
     let inputs = wince_core::final_witness::FwInputs {
         owncode: &owncode,
         callsites: &callsites,
@@ -1241,6 +1332,7 @@ fn fw(emmc: &str, inference: &str, detail_path: &str, owncode_out: &str, rules_c
         ghidra_argc: None,
         mods: &mods,
         ce_version: Some((6, 0)),
+        loso_mask: &loso_mask,
     };
     type RuleFn = fn(&mut wince_core::model::Results, &wince_core::final_witness::FwInputs)
         -> wince_core::final_witness::RuleOut;
@@ -1357,6 +1449,233 @@ fn callsites(emmc: &str) {
     println!("{{{}}}", out.join(","));
 }
 
+
+/// Format-string census harness (cycle 32, P09): every call
+/// site in the production module set (ROM + shipped extras +
+/// caller extras) with its setup argc and '%'-literals by
+/// argument position, a per-export body census of cmp #'%'
+/// (callee-side format parsing corroboration), and a raw
+/// section scan for format-like string runs (the unlinked
+/// denominator; approximate, boundary rules in the output).
+fn format_census(emmc: &str) {
+    let t0 = std::time::Instant::now();
+    let rom = wince_core::romimage::parse_emmc(emmc, None).expect("parse_emmc");
+    let all_extras = wince_core::extras::collect_extra_modules(emmc, &rom);
+    let (gmap, _ce) =
+        wince_core::extras::global_va_map_and_ce_version(&rom, &all_extras);
+    let mut mods: Vec<(String, Vec<u8>)> = Vec::new();
+    for m in &rom.modules {
+        mods.push((m.name.clone(), m.pe.clone()));
+    }
+    for e in all_extras
+        .iter()
+        .filter(|e| e.shipped && e.exports > 0)
+        .chain(all_extras.iter().filter(|e| e.shipped && e.exports == 0))
+    {
+        mods.push((e.name.clone(), e.pe.clone()));
+    }
+    // Ordinal import resolution through the export tables, in
+    // production order (later modules overwrite), mirroring
+    // infer::apply_width_types' by_dll_ord.
+    let mut by_dll_ord: std::collections::BTreeMap<(String, i64), String> =
+        std::collections::BTreeMap::new();
+    for (name, data) in &mods {
+        if let Ok(pe) = parse_pe(data) {
+            for e in &pe.exports {
+                by_dll_ord.insert(
+                    (name.to_lowercase(), e.ordinal as i64),
+                    wince_core::callsites::export_key(e),
+                );
+            }
+        }
+    }
+    let resolve = |dll: &str, key: &str| -> String {
+        if let Some(n) = key
+            .strip_prefix("Ordinal_")
+            .and_then(|n| n.parse::<i64>().ok())
+        {
+            if let Some(k) = by_dll_ord.get(&(dll.to_string(), n)) {
+                return k.clone();
+            }
+        }
+        key.to_string()
+    };
+    let mut site_rows: Vec<String> = Vec::new();
+    let mut body_rows: Vec<String> = Vec::new();
+    let (mut unl_ascii, mut unl_utf16) = (0usize, 0usize);
+    let mut n_modules = 0usize;
+    for (name, data) in &mods {
+        let pe = match parse_pe(data) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        n_modules += 1;
+        let mlow = name.to_lowercase();
+        let (exports_by_rva, func_starts, iat) =
+            wince_core::callsites::module_inputs(&pe, data);
+        let sites = wince_core::callsites::scan_callsites(
+            &pe, data, &mlow, &exports_by_rva, &iat, &func_starts, &gmap,
+        );
+        for cs in &sites {
+            let lits: Vec<String> = cs
+                .arg_format_literals
+                .iter()
+                .map(|(pos, lit)| {
+                    format!(
+                        "{}:{{\"utf16\":{},\"text\":{},\"route\":{},\"truncated\":{}}}",
+                        esc(&pos.to_string()),
+                        lit.utf16,
+                        esc(&lit.text),
+                        esc(&lit.route),
+                        lit.truncated
+                    )
+                })
+                .collect();
+            site_rows.push(format!(
+                "{{\"caller\":{},\"caller_rva\":{},\"target_dll\":{},\"target_key\":{},\"target_key_resolved\":{},\"argc\":{},\"format_literals\":{{{}}}}}",
+                esc(&mlow),
+                cs.caller_rva.map(|v| v.to_string()).unwrap_or("null".into()),
+                esc(&cs.target_dll),
+                esc(&cs.target_key),
+                esc(&resolve(&cs.target_dll, &cs.target_key)),
+                cs.argc.map(|v| v.to_string()).unwrap_or("null".into()),
+                lits.join(",")
+            ));
+        }
+        // Body census: cmp #'%' inside each export's span
+        // (export RVA to next known function start, cap 16KiB).
+        let sorted: Vec<i64> = func_starts.iter().copied().collect();
+        for e in &pe.exports {
+            if e.forwarder.is_some() {
+                continue;
+            }
+            let start = (e.rva & !1) as i64;
+            let end = sorted
+                .iter()
+                .copied()
+                .find(|f| *f > start)
+                .unwrap_or(start + 4096)
+                .min(start + 16384);
+            if end <= start {
+                continue;
+            }
+            let off = match pe.rva_to_offset(start as u32) {
+                Some(o) => o,
+                None => continue,
+            };
+            if off >= data.len() {
+                continue;
+            }
+            let code = &data[off..(off + (end - start) as usize).min(data.len())];
+            let base_va = pe.image_base.wrapping_add(start as u32);
+            let decoded = if e.rva & 1 == 1 {
+                wince_core::thumb::disasm_thumb(code, base_va)
+            } else {
+                disasm_arm(code, base_va)
+            };
+            let (mut pct, mut conv) = (0usize, 0usize);
+            for ins in &decoded {
+                let mne = wince_core::arm::base_mnemonic(&ins.mnemonic);
+                if mne == "cmp" || mne == "teq" || mne == "sub" {
+                    let op = wince_core::opstr::format_operands(ins);
+                    if let Some(imm) = owncode::parse_imm(&op) {
+                        if imm == 0x25 {
+                            pct += 1;
+                        } else if b"diouxXeEfFgGaAcspnS".contains(&(imm as u8))
+                            && imm < 128
+                        {
+                            conv += 1;
+                        }
+                    }
+                }
+            }
+            if pct > 0 {
+                body_rows.push(format!(
+                    "{{\"module\":{},\"key\":{},\"cmp_percent\":{},\"cmp_conv\":{},\"span\":{}}}",
+                    esc(&mlow),
+                    esc(&wince_core::callsites::export_key(e)),
+                    pct,
+                    conv,
+                    end - start
+                ));
+            }
+        }
+        // Unlinked format-like runs: maximal printable ASCII
+        // runs (>=4) and UTF-16 ASCII runs (>=4 units) that
+        // contain '%' followed by a specifier-ish tail.  Raw
+        // section bytes; code bytes can form false runs, so
+        // this is an upper-bound denominator only.
+        let spec_tail = |b: u8| {
+            b"diouxXeEfFgGaAcspnSC%0123456789.*-+ #Ihl".contains(&b)
+        };
+        for s in &pe.sections {
+            let lo = s.raw_offset as usize;
+            let hi = (lo + s.raw_size as usize).min(data.len());
+            if lo >= hi {
+                continue;
+            }
+            let raw = &data[lo..hi];
+            let mut i = 0usize;
+            while i < raw.len() {
+                if (0x20..0x7F).contains(&raw[i]) {
+                    let st = i;
+                    while i < raw.len() && (0x20..0x7F).contains(&raw[i]) {
+                        i += 1;
+                    }
+                    let run = &raw[st..i];
+                    if run.len() >= 4
+                        && run.windows(2).any(|w| w[0] == b'%' && spec_tail(w[1]))
+                    {
+                        unl_ascii += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            let mut i = 0usize;
+            while i + 1 < raw.len() {
+                if (0x20..0x7F).contains(&raw[i]) && raw[i + 1] == 0 {
+                    let st = i;
+                    let mut units: Vec<u8> = Vec::new();
+                    while i + 1 < raw.len()
+                        && (0x20..0x7F).contains(&raw[i])
+                        && raw[i + 1] == 0
+                    {
+                        units.push(raw[i]);
+                        i += 2;
+                    }
+                    let _ = st;
+                    if units.len() >= 4
+                        && units
+                            .windows(2)
+                            .any(|w| w[0] == b'%' && spec_tail(w[1]))
+                    {
+                        unl_utf16 += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    eprintln!(
+        "format-census modules={} sites={} body_pct_exports={} unlinked_ascii={} unlinked_utf16={} {:.1}s",
+        n_modules,
+        site_rows.len(),
+        body_rows.len(),
+        unl_ascii,
+        unl_utf16,
+        t0.elapsed().as_secs_f64()
+    );
+    println!(
+        "{{\"modules\":{},\"sites\":[{}],\"body_percent\":[{}],\"unlinked\":{{\"ascii_runs\":{},\"utf16_runs\":{},\"method\":\"maximal printable runs >=4 containing % + specifier-ish tail, raw section bytes; upper bound, code-byte false runs possible\"}}}}",
+        n_modules,
+        site_rows.join(","),
+        body_rows.join(","),
+        unl_ascii,
+        unl_utf16
+    );
+}
 
 fn modscan(emmc: &str) {
     let t0 = std::time::Instant::now();

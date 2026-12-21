@@ -143,6 +143,160 @@ device image itself (own code, call sites, IR lifting,
 call-graph propagation), never from documentation.
 Inferred prototypes are never presented as documented fact;
 their confidence says how much evidence stands behind them.
+That single confidence label measures argc evidence volume
+only, so each prototype also carries a CONFIDENCE AXES line
+separating three questions (the same axes are structured in
+manifest.json export_prototypes[].confidence_axes, with
+distributions in counts.confidence_axes):
+  argc=<tier>  evidence volume behind the argument count
+    (the legacy confidence label; high = many agreeing
+    call sites).  It says nothing about the types.
+  type=<tier>  specificity of the declared slots (return +
+    parameters): high = every slot has a specific type
+    (not DWORD/LPVOID/void*) backed by at least two kinds
+    of per-position evidence; medium = at least half the
+    slots specific; low = mostly generic placeholders;
+    none = unknown placeholder; n/a = data export.
+    Specificity is not correctness: a slot whose true type
+    really is DWORD still counts as generic.
+  proof=<state>  whether the signature is proven:
+    independent / semi-circular (several design-consumed
+    evidence sources agree -- explicitly NOT independent
+    proof) / unproven / contradiction (position evidence
+    contradicts the declared argc; the argN:flow-inflow-*
+    census tags record where a producer's return value was
+    seen residing at a call -- register/frame-slot residue,
+    not an argument position -- so they are listed in the
+    manifest proof reasons as flow-census-beyond-argc
+    instead of counting as a contradiction; the
+    argN:pair-setup-* caller-shape census tags are listed
+    the same way as pair-setup-census-beyond-argc, and
+    evidence positions are dword positions, so arg3
+    evidence on a (DOUBLE, DOUBLE) declaration is inside
+    it, not beyond it) / n/a (data).
+    Unless the line says
+    "independently proven", treat the signature as not
+    proven; an unused trailing argument is in principle
+    invisible to both caller and callee analysis, so argc
+    is at best partially identified.  Stream-driver Init
+    declarations carry this explicitly: where the second
+    argument is not witnessed in the body or at a call
+    site, the proof reasons state the interval
+    stream-init-argc-interval:[1,2]-contract-adopted-2 --
+    argc 2 is the family-contract value, not a point
+    identification, and absence of use does not prove
+    argc 1 either.
+    Semi-circular is split by original-evidence class
+    count, in the header line and as proof_substate in
+    the manifest (distribution in
+    counts.confidence_axes.proof_substate, summing to the
+    legacy proof distribution):
+    semi-circular(single-original-evidence) means the
+    agreeing sources all read effectively one original
+    evidence class -- body (callee body bytes; the own-code
+    analysis and the IR-lifting second opinions read the
+    same bytes, so their agreement is one vote, not
+    several), caller (call sites), name-table (export
+    name/forwarder strings) or reg-table (registration /
+    descriptor tables).  Derived tags (twin/joint/donor
+    propagation) and unmapped tags are zero votes.
+    semi-circular(multiple-original-evidence) means two
+    or more of those classes stand behind the declaration.
+    Neither substate is independent proof: every class
+    listed in original_evidence_classes was consumed by
+    the design that produced the signature.  The class
+    mapping is by evidence-tag family only; a more
+    generous mapping (counting twin propagation or
+    unmapped tags as a vote) would move some
+    single-original-evidence rows to multiple, so the
+    single count is the conservative reading, not a
+    claim that those signatures are wrong.
+    Semi-circular rows whose classes include caller also
+    show the caller agreement scale in the header line,
+    as caller-matched-sites=0, =1 or >=2 inside the
+    proof display, and as caller_site_support in the
+    manifest (distribution in
+    counts.confidence_axes.caller_site_support): the
+    number of distinct call sites that per-tag records
+    reconcile to the declared argc.  It is a lower bound
+    -- caller tags outside the per-tag scope and tags
+    that do not reconcile at the declared argc (for
+    example forwarder-cloned or variadic declarations)
+    contribute nothing, so caller-matched-sites=0 does
+    not mean there is no caller evidence, and >=2 is
+    not a vote count.  Rows without a caller class show
+    no site suffix.  This dimension is display only; the
+    proof state and substate above are unchanged and no
+    site count makes a row independently proven.
+    Count definitions (manifest.json counts): the usable
+    contract flag is counted at three stages.
+    sig_usable_inference counts inference entries with
+    the flag set.  sig_usable_before_dup_normalization
+    counts analyzed exports after generate-stage
+    resolution, where unknown-placeholder rows drop the
+    flag.  sig_usable counts kit exports after
+    duplicate-name normalization adopts the canonical
+    copy's flag.  The three can differ without any
+    signature changing; sig_usable is the kit-facing
+    count.  In counts.interval_display,
+    variadic_declarations is prototype-basis (the final
+    declaration contains "...", including
+    duplicate-normalized copies of a variadic canonical
+    form), while stub_variadic_tagged_declarations and
+    format_variadic_tagged_declarations count the
+    evidence tags; a stub-tagged row whose canonical form
+    is fixed is in the tag count but not the prototype
+    count, and a duplicate copy of a format-proven
+    variadic is in the prototype count but not the tag
+    count.
+64-bit values: a DOUBLE / LONGLONG / ULONGLONG slot means
+the image shows one 8-byte value there -- pair consumption
+at call sites (the high word is read, stored adjacently,
+or forwarded as a pair) plus kind evidence (soft-float
+exponent-unpack shape in the body for DOUBLE, carry-chain
+/ 64-bit-multiply shape for the integer types, sign- or
+zero-extension setup for signedness), or the kind carried
+across a recorded value flow from a slot decided that way.
+Pair width without kind evidence is not typed: the
+evidence carries retval:width-pair-unresolved (or
+retval:width-int64-unknown-sign) and the slot stays DWORD,
+so a DWORD return next to that tag is half of an 8-byte
+value whose kind the image did not decide.
+Each prototype also carries an INTERVAL line (structured in
+manifest.json as confidence_axes.argc_interval and
+confidence_axes.type_class_sets, aggregates in
+counts.interval_display).  argc is partially identified:
+"body-use>=L" is the highest dword position the callee body
+is observed using, plus one -- a lower bound from body
+evidence only (caller setup never raises it, because setup
+beyond argc can be register/frame residue).  "declared=Ddword"
+is the dword width of the declared parameters (an 8-byte
+slot counts 2; variadic counts the fixed part only), and
+"width" is declared minus the lower bound: the freedom the
+point declaration hides.  The upper bound is unproven
+unless the line says upper=psl-info-exact (the descriptor
+info argc read from the image equals the declared argc);
+upper=stream-contract-adopted is the family-contract value,
+not a proven ceiling.  An unused trailing argument cannot
+be excluded either way.  Unknown placeholders are marked
+powerless: their declared form is not a claim.  Wide
+intervals are the expected state, not an error.
+The type-classes part shows, per slot, the class set the
+image evidence supports: a specific declared slot shows its
+declared class; a generic slot (DWORD/LPVOID/void*) narrowed
+by evidence (deref, string stride, call-through, handle
+flow, constant shape, caller stack-address, out-value flow)
+shows the supported classes; a generic slot with no
+narrowing evidence shows the full dword-width set
+{scalar|pointer|handle|bool|string|function-pointer} marked
+powerless -- the image did not decide that slot's class.
+Supported is not proven exclusion, except deref/call-through
+body observations.  The flow-inflow census tags
+(argN:flow-inflow-*) never witness a type: they record where
+a producer's return value was seen residing at a call.
+The tiers are ordinal evidence labels, not calibrated
+probabilities.
+{loso_calibration}
 Where a second opinion exists it is printed, not hidden:
 a GHIDRA line under a prototype prints Ghidra's actual
 prototype text when Ghidra disagreed (or supplied the form

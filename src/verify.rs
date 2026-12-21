@@ -607,6 +607,20 @@ pub fn verify_kit(
                 "{name}: {sig_marks} sig-marking comments != exports {expected}"
             ));
         }
+        // Separated confidence axes: one CONFIDENCE AXES line
+        // per declaration.  Older kits without the lines skip
+        // this check; a partial set is a failure.
+        let axes_marks = hdr_text
+            .lines()
+            .filter(|line| {
+                line.trim().starts_with("/* CONFIDENCE AXES:")
+            })
+            .count();
+        if axes_marks != 0 && axes_marks != expected {
+            failures.push(format!(
+                "{name}: {axes_marks} confidence-axes comments != exports {expected}"
+            ));
+        }
         let naming_blocks = hdr_text.matches("/* NAMING-GENERATED").count()
             + hdr_text.matches("/* NAMING-PENDING").count();
         if naming_blocks != expected {
@@ -696,6 +710,12 @@ pub fn verify_kit(
             HashMap::new();
         let mut hdr_maps: HashMap<String, HashMap<String, String>> =
             HashMap::new();
+        // CONFIDENCE AXES line per declared name, for the
+        // header-vs-manifest axes cross-check below.
+        let mut axes_maps: HashMap<
+            String,
+            HashMap<String, (String, String, String)>,
+        > = HashMap::new();
         for module in &modules {
             let name = json_str(module.get("name"));
             let def_name = json_str(module.get("def"));
@@ -708,12 +728,44 @@ pub fn verify_kit(
                     .map(|(n, o, _, d)| (n, (o, d)))
                     .collect(),
             );
-            hdr_maps.insert(
-                name,
-                header_decl_lines(&read_text_lossy(
-                    &kit.join("include").join(&header_name),
-                )),
+            let hdr_text = read_text_lossy(
+                &kit.join("include").join(&header_name),
             );
+            hdr_maps.insert(name.clone(), header_decl_lines(&hdr_text));
+            let mut axes_map: HashMap<
+                String,
+                (String, String, String),
+            > = HashMap::new();
+            let mut pending_axes: Option<(String, String, String)> = None;
+            for line in hdr_text.lines() {
+                let line = line.trim();
+                if let Some(rest) =
+                    line.strip_prefix("/* CONFIDENCE AXES:")
+                {
+                    let field = |key: &str| {
+                        rest.split_whitespace()
+                            .find_map(|tok| {
+                                tok.strip_prefix(key)
+                                    .map(|v| v.to_string())
+                            })
+                            .unwrap_or_default()
+                    };
+                    pending_axes = Some((
+                        field("argc="),
+                        field("type="),
+                        field("proof="),
+                    ));
+                } else if line.starts_with("extern ")
+                    && !line.starts_with("extern \"")
+                {
+                    if let (Some(axes), Some((decl_name, _, _))) =
+                        (pending_axes.take(), decl_summary(line))
+                    {
+                        axes_map.insert(decl_name, axes);
+                    }
+                }
+            }
+            axes_maps.insert(name, axes_map);
         }
         let mut mismatches: Vec<String> = Vec::new();
         for row in summary {
@@ -769,6 +821,81 @@ pub fn verify_kit(
                 None => mismatches.push(format!(
                     "{module}:{decl_name} in summary but not declared in header"
                 )),
+            }
+            // Header CONFIDENCE AXES line vs manifest axes.
+            // Kits predating the axes have neither side and skip.
+            if let Some(axes) = row.get("confidence_axes") {
+                if let Some(want_argc) = axes.get("argc_confidence") {
+                    // Header proof display splits semi-circular
+                    // by original-evidence class count (cycle
+                    // 35); older kits carry the plain state.
+                    let proof_display = match json_str(
+                        axes.get("proof_substate"),
+                    )
+                    .as_str()
+                    {
+                        "semi-circular-single-original-evidence" => {
+                            "semi-circular(single-original-evidence)"
+                                .to_string()
+                        }
+                        "semi-circular-multiple-original-evidence" => {
+                            "semi-circular(multiple-original-evidence)"
+                                .to_string()
+                        }
+                        _ => json_str(axes.get("proof_state")),
+                    };
+                    // Cycle 56: semi-circular rows with a
+                    // caller class append the per-tag matched
+                    // call-site scale.  Kits predating the
+                    // field carry no suffix and still verify.
+                    let proof_display = {
+                        let suffix = match json_str(
+                            axes.get("caller_site_support"),
+                        )
+                        .as_str()
+                        {
+                            "caller-multiple-matched-sites" => {
+                                ",caller-matched-sites>=2"
+                            }
+                            "caller-1-matched-site" => {
+                                ",caller-matched-sites=1"
+                            }
+                            "caller-0-matched-sites" => {
+                                ",caller-matched-sites=0"
+                            }
+                            _ => "",
+                        };
+                        if suffix.is_empty()
+                            || !proof_display.starts_with("semi-circular(")
+                        {
+                            proof_display
+                        } else {
+                            match proof_display.strip_suffix(')') {
+                                Some(head) => {
+                                    format!("{head}{suffix})")
+                                }
+                                None => proof_display,
+                            }
+                        }
+                    };
+                    let want = (
+                        json_str(Some(want_argc)),
+                        json_str(axes.get("type_confidence")),
+                        proof_display,
+                    );
+                    match axes_maps
+                        .get(&module)
+                        .and_then(|m| m.get(&decl_name))
+                    {
+                        Some(got) if *got == want => {}
+                        Some(got) => mismatches.push(format!(
+                            "{module}:{decl_name} header confidence axes {got:?} != manifest {want:?}"
+                        )),
+                        None => mismatches.push(format!(
+                            "{module}:{decl_name} manifest has confidence axes but header line is missing"
+                        )),
+                    }
+                }
             }
             if mismatches.len() >= 5 {
                 break;
@@ -839,6 +966,151 @@ pub fn verify_kit(
                         "manifest export_prototypes {module} ordinal {ordinal} confidence_axes inconsistent with param_types"
                     ));
                     break;
+                }
+                // Separated axes (newer kits): tier values,
+                // slot arithmetic, and the proof claim must be
+                // internally consistent.  This checks display
+                // consistency, not signature truth.
+                if axes.get("argc_confidence").is_some() {
+                    let argc_tier =
+                        json_str(axes.get("argc_confidence"));
+                    let type_tier =
+                        json_str(axes.get("type_confidence"));
+                    let proof = json_str(axes.get("proof_state"));
+                    // Proof substate (cycle 35): when present it
+                    // must agree with proof_state and the
+                    // original-evidence class count.
+                    let substate =
+                        json_str(axes.get("proof_substate"));
+                    let class_count = axes
+                        .get("original_evidence_classes")
+                        .and_then(|v| v.as_arr())
+                        .map(|a| a.len() as i64);
+                    let substate_bad = !substate.is_empty()
+                        && match substate.as_str() {
+                            "semi-circular-single-original-evidence" => {
+                                proof != "semi-circular"
+                                    || class_count
+                                        .map(|c| c > 1)
+                                        .unwrap_or(true)
+                            }
+                            "semi-circular-multiple-original-evidence" => {
+                                proof != "semi-circular"
+                                    || class_count
+                                        .map(|c| c < 2)
+                                        .unwrap_or(true)
+                            }
+                            other => other != proof,
+                        };
+                    let independent = axes
+                        .get("independent_proof")
+                        .map(|v| v.truthy())
+                        .unwrap_or(false);
+                    let specific = json_i64(axes.get("specific_slots"));
+                    let generic = json_i64(axes.get("generic_slots"));
+                    let witnessed =
+                        json_i64(axes.get("witnessed_specific_slots"));
+                    let data = row
+                        .get("data")
+                        .map(|v| v.truthy())
+                        .unwrap_or(false);
+                    let slots = if data {
+                        0
+                    } else {
+                        1 + row
+                            .get("param_types")
+                            .and_then(|v| v.as_arr())
+                            .map(|a| {
+                                a.iter()
+                                    .filter(|t| {
+                                        t.as_str() != Some("...")
+                                    })
+                                    .count() as i64
+                            })
+                            .unwrap_or(0)
+                    };
+                    let bad = !matches!(
+                        argc_tier.as_str(),
+                        "high" | "medium" | "low" | "none" | "n/a"
+                    ) || !matches!(
+                        type_tier.as_str(),
+                        "high" | "medium" | "low" | "none" | "n/a"
+                    ) || !matches!(
+                        proof.as_str(),
+                        "independent"
+                            | "semi-circular"
+                            | "unproven"
+                            | "contradiction"
+                            | "n/a"
+                    ) || substate_bad
+                        || independent != (proof == "independent")
+                        || specific < 0
+                        || generic < 0
+                        || witnessed < 0
+                        || witnessed > specific
+                        || specific + generic != slots
+                        || (data
+                            && (argc_tier != "n/a"
+                                || type_tier != "n/a"
+                                || proof != "n/a"));
+                    if bad {
+                        failures.push(format!(
+                            "manifest export_prototypes {module} ordinal {ordinal} separated confidence axes inconsistent: argc={argc_tier} type={type_tier} proof={proof} specific={specific} generic={generic} witnessed={witnessed} slots={slots}"
+                        ));
+                        break;
+                    }
+                    // Interval display (newer kits): arithmetic
+                    // and slot-set shape must be internally
+                    // consistent; a proven upper bound may only
+                    // be claimed on the psl-info-exact basis.
+                    if let Some(iv) = axes.get("argc_interval") {
+                        let lower = iv
+                            .get("lower_bound_body_use")
+                            .and_then(|v| v.as_i64());
+                        let declared = iv
+                            .get("declared_dword_argc")
+                            .and_then(|v| v.as_i64());
+                        let width = iv
+                            .get("width_declared_minus_lower")
+                            .and_then(|v| v.as_i64());
+                        let basis =
+                            json_str(iv.get("upper_bound_basis"));
+                        let upper_proven = iv
+                            .get("upper_bound_proven")
+                            .map(|v| v.truthy())
+                            .unwrap_or(false);
+                        let sets_len = axes
+                            .get("type_class_sets")
+                            .and_then(|v| v.as_arr())
+                            .map(|a| a.len() as i64);
+                        let bad_iv = if data {
+                            lower.is_some()
+                                || declared.is_some()
+                                || sets_len != Some(0)
+                        } else {
+                            match (lower, declared, width) {
+                                (Some(l), Some(d), Some(w)) => {
+                                    l < 0
+                                        || d < 0
+                                        || w != d - l
+                                        || sets_len != Some(slots)
+                                }
+                                _ => true,
+                            }
+                        } || upper_proven != (basis == "psl-info-exact")
+                            || (!basis.is_empty()
+                                && !matches!(
+                                    basis.as_str(),
+                                    "psl-info-exact"
+                                        | "stream-contract-adopted"
+                                ));
+                        if bad_iv {
+                            failures.push(format!(
+                                "manifest export_prototypes {module} ordinal {ordinal} argc_interval/type_class_sets inconsistent: lower={lower:?} declared={declared:?} width={width:?} basis={basis} upper_proven={upper_proven} sets={sets_len:?} slots={slots}"
+                            ));
+                            break;
+                        }
+                    }
                 }
             }
             export_keys.insert((module.clone(), ordinal));

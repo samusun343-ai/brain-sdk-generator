@@ -1016,6 +1016,7 @@ pub struct InferStageOptions {
     pub apply_dynamic_registration: bool,
     pub apply_wrapper_forward_argc: bool,
     pub apply_zeroarg_twin: bool,
+    pub loso_mask: crate::loso::Mask,
 }
 
 pub fn stage_infer(
@@ -1094,6 +1095,7 @@ pub fn stage_infer(
     infer_opts.apply_dynamic_registration = opts.apply_dynamic_registration;
     infer_opts.apply_wrapper_forward_argc = opts.apply_wrapper_forward_argc;
     infer_opts.apply_zeroarg_twin = opts.apply_zeroarg_twin;
+    infer_opts.loso_mask = opts.loso_mask.clone();
     let mut progress = |s: &str| {
         println!("  infer: {s}");
         use std::io::Write;
@@ -1214,6 +1216,7 @@ pub fn stage_generate(
     nand_evidence: Option<&str>,
     retired_conflicts: Option<&str>,
     content_data_ext: &[String],
+    loso_calibration: Option<crate::loso::CalibrationInput>,
 ) -> Result<Json, String> {
     let opts = AnalyzeOptions {
         fat_inventory_path: fat_inventory.map(|s| s.to_string()),
@@ -1222,6 +1225,7 @@ pub fn stage_generate(
         nand_evidence_path: nand_evidence.map(|s| s.to_string()),
         retired_conflicts_path: retired_conflicts.map(|s| s.to_string()),
         content_data_extensions: content_data_ext.to_vec(),
+        loso_calibration,
     };
     let stats = generate_kit(
         &image.to_string_lossy(),
@@ -1371,6 +1375,12 @@ pub struct PipelineOptions {
     pub qemu_arity_evidence: Option<String>,
     pub qemu_strong_proof_path: Option<String>,
     pub qemu_split_adjudication_path: Option<String>,
+    pub loso_mask: crate::loso::Mask,
+    /// Measure LOSO calibration (masked inference reruns) and
+    /// display held-out violation rates in the kit.  Opt-in:
+    /// it roughly doubles-to-triples wall time for a display
+    /// annotation and never changes the shipped signatures.
+    pub loso_calibration: bool,
 }
 
 impl Default for PipelineOptions {
@@ -1402,6 +1412,8 @@ impl Default for PipelineOptions {
             qemu_arity_evidence: None,
             qemu_strong_proof_path: None,
             qemu_split_adjudication_path: None,
+            loso_mask: crate::loso::Mask::new(),
+            loso_calibration: false,
         }
     }
 }
@@ -1540,6 +1552,7 @@ pub fn run_pipeline(
             apply_dynamic_registration: true,
             apply_wrapper_forward_argc: true,
             apply_zeroarg_twin: true,
+            loso_mask: opts.loso_mask.clone(),
         };
         let summary = stage_infer(image, &work, &infer_opts)?;
         let mode = summary
@@ -1584,6 +1597,107 @@ pub fn run_pipeline(
         set_stage(&mut manifest, "coverage", summary);
     }
 
+    // LOSO calibration (opt-in, display only): rerun inference
+    // with callsites / demangle masked, under the same options
+    // as the shipped inference, sequentially and sharing its
+    // cache.  Labels are stratified by the kit's argc axis at
+    // generation time; masked results never feed back into
+    // the shipped inference.
+    let loso_calibration_input: Option<crate::loso::CalibrationInput> =
+        if opts.loso_calibration {
+            if !stages.contains(&"infer") || !stages.contains(&"generate") {
+                return Err(
+                    "analyze: --loso-calibration needs the infer and generate stages in this run (masked inferences must match the shipped inference configuration)"
+                        .into(),
+                );
+            }
+            if opts.no_infer || opts.inference.is_some() {
+                return Err(
+                    "analyze: --loso-calibration conflicts with --no-infer/--inference (it measures this run's fresh inference)"
+                        .into(),
+                );
+            }
+            if !opts.loso_mask.is_empty() {
+                return Err(
+                    "analyze: --loso-calibration conflicts with --loso-mask (the shipped inference must be unmasked)"
+                        .into(),
+                );
+            }
+            let cache = opts.cache_dir.clone().unwrap_or_else(|| {
+                work.join("inference")
+                    .join("cache")
+                    .to_string_lossy()
+                    .into_owned()
+            });
+            let mut input = crate::loso::CalibrationInput::default();
+            for source in ["callsites", "demangle"] {
+                let sub = work.join(format!("loso-{source}"));
+                std::fs::create_dir_all(&sub)
+                    .map_err(|e| e.to_string())?;
+                let masked_opts = InferStageOptions {
+                    inference_path: None,
+                    no_infer: false,
+                    limit_modules: opts.limit_modules,
+                    cache_dir: Some(cache.clone()),
+                    qemu_pass_evidence: opts.qemu_pass_evidence.clone(),
+                    apply_qemu_pass: opts.apply_qemu_pass,
+                    retdec_argc_path: opts.retdec_argc_path.clone(),
+                    ghidra_argc_path: opts.ghidra_argc_path.clone(),
+                    internal_retdec: opts.internal_retdec,
+                    internal_ghidra: opts.internal_ghidra,
+                    qemu_arity_evidence: opts.qemu_arity_evidence.clone(),
+                    qemu_strong_proof_path: opts
+                        .qemu_strong_proof_path
+                        .clone(),
+                    qemu_split_adjudication_path: opts
+                        .qemu_split_adjudication_path
+                        .clone(),
+                    dynamic_registration_evidence: None,
+                    apply_dynamic_registration: true,
+                    apply_wrapper_forward_argc: true,
+                    apply_zeroarg_twin: true,
+                    loso_mask: crate::loso::parse_mask(source)?,
+                };
+                let started = std::time::Instant::now();
+                let summary = stage_infer(image, &sub, &masked_opts)?;
+                let elapsed_ms = started.elapsed().as_millis() as i64;
+                let masked_inference = load_json(&PathBuf::from(
+                    summary
+                        .get("inference")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(""),
+                ))?;
+                let claims = load_json(
+                    &sub.join("inference").join("loso-claims.json"),
+                )?;
+                let extraction = crate::loso::calibration_labels(
+                    source,
+                    &masked_inference,
+                    &claims,
+                );
+                println!(
+                    "loso-calibration: {source} masked infer {}ms, {} labels ({} raw claim rows, {} unresolved)",
+                    elapsed_ms,
+                    extraction.labels.len(),
+                    extraction.accounting.raw_claim_rows,
+                    extraction
+                        .accounting
+                        .unresolved
+                        .iter()
+                        .map(|(_, c)| *c)
+                        .sum::<i64>()
+                );
+                input.labels.extend(extraction.labels);
+                input
+                    .accounting
+                    .push((source.to_string(), extraction.accounting));
+                input.elapsed_ms.push((source.to_string(), elapsed_ms));
+            }
+            Some(input)
+        } else {
+            None
+        };
+
     if stages.contains(&"generate") {
         let summary = stage_generate(
             image,
@@ -1596,6 +1710,7 @@ pub fn run_pipeline(
             opts.nand_evidence.as_deref(),
             opts.retired_conflicts.as_deref(),
             &opts.content_data_ext,
+            loso_calibration_input,
         )?;
         println!("generate: kit in {}", kit_dir.display());
         set_stage(&mut manifest, "generate", summary);
@@ -1718,6 +1833,7 @@ fn common_flag_specs() -> Vec<FlagSpec> {
         bool_flag("no-internal-retdec"),
         bool_flag("no-internal-ghidra"),
         bool_flag("no-qemu-pass"),
+        flag("loso-mask"),
         flag("cache"),
         bool_flag("cross-check"),
         bool_flag("skip-verify"),
@@ -1935,6 +2051,7 @@ fn cmd_analyze(rest: &[String]) -> i32 {
     let mut specs = common_flag_specs();
     specs.push(flag("only"));
     specs.push(flag("from"));
+    specs.push(bool_flag("loso-calibration"));
     let args = match parse_or_exit(rest, &specs, prog) {
         Ok(a) => a,
         Err(code) => return code,
@@ -1956,6 +2073,16 @@ fn cmd_analyze(rest: &[String]) -> i32 {
             return Err(
                 "analyze: --only and --from conflict — use one: --only \
                  runs selected stages, --from resumes from a stage"
+                    .into(),
+            );
+        }
+        if args.has("loso-calibration")
+            && (args.has("no-infer")
+                || args.get("inference").is_some()
+                || args.get("loso-mask").is_some())
+        {
+            return Err(
+                "analyze: --loso-calibration conflicts with --no-infer/--inference/--loso-mask (it measures this run's fresh unmasked inference)"
                     .into(),
             );
         }
@@ -2092,6 +2219,11 @@ fn cmd_analyze(rest: &[String]) -> i32 {
             qemu_split_adjudication_path: args
                 .get("qemu-split-adjudication")
                 .map(|s| s.to_string()),
+            loso_mask: match args.get("loso-mask") {
+                Some(text) => crate::loso::parse_mask(text)?,
+                None => crate::loso::Mask::new(),
+            },
+            loso_calibration: args.has("loso-calibration"),
         };
         run_pipeline(&image, &out, &opts)
     };
@@ -2177,6 +2309,7 @@ fn cmd_infer(rest: &[String]) -> i32 {
         flag("qemu-suspend-enum"),
         flag("qemu-zeroarg-evidence"),
         flag("qemu-measured-arity-evidence"),
+        flag("loso-mask"),
     ];
     let args = match parse_or_exit(rest, &specs, prog) {
         Ok(a) => a,
@@ -2316,6 +2449,9 @@ fn cmd_infer(rest: &[String]) -> i32 {
         opts.qemu_measured_arity_evidence = args
             .get("qemu-measured-arity-evidence")
             .map(|s| s.to_string());
+        if let Some(text) = args.get("loso-mask") {
+            opts.loso_mask = crate::loso::parse_mask(text)?;
+        }
         let mut progress = |s: &str| {
             println!("{s}");
             use std::io::Write;
@@ -2378,6 +2514,10 @@ fn cmd_generate(rest: &[String]) -> i32 {
                 .get("retired-conflicts")
                 .map(|s| s.to_string()),
             content_data_extensions: args.get_all("content-data-ext"),
+            // Generate-only runs cannot reproduce masked
+            // inferences under the shipped configuration;
+            // calibration is measured by analyze.
+            loso_calibration: None,
         };
         generate_kit(&image, &out, &opts, &convention)
     };
