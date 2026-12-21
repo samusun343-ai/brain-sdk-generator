@@ -9,7 +9,10 @@
 //! with golden-checked identical semantics; comments naming the
 //! Python original are provenance for that port.
 
+pub mod anchors;
 pub mod analyze_module;
+pub mod format_string;
+pub mod loso;
 pub mod infer;
 pub mod joint;
 pub mod layers_agree;
@@ -43,6 +46,12 @@ pub mod thumb;
 pub mod transfer;
 pub mod trap;
 pub mod pseudo;
+pub mod psl_labels;
+pub mod reg_labels;
+pub mod provider_contract;
+pub mod s4_census;
+pub mod label_census;
+pub mod cfg_width;
 pub mod decompiler;
 pub mod infer_run;
 pub mod naming;
