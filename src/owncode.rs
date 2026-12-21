@@ -272,7 +272,8 @@ pub fn sp_offset(op_str: &str) -> Option<i64> {
     }
     let t = op_str.trim_end();
     if t.ends_with("[sp]") || t.ends_with("[r13]") || t.ends_with("[fp]")
-        || t.ends_with("[r11]")
+        || t.ends_with("[r11]") || t.ends_with("[sp]!") || t.ends_with("[r13]!")
+        || t.ends_with("[fp]!") || t.ends_with("[r11]!")
     {
         return Some(0);
     }
@@ -615,4 +616,187 @@ pub fn dispatcher_code(insns: &[TextInsn]) -> Option<[i64; 2]> {
         return None;
     }
     Some(code)
+}
+
+/// Width-shape census of one function body: which 64-bit
+/// value idioms the code itself contains, as sorted detail
+/// strings "class:idiom".  This is a census, not a verdict:
+/// each idiom class is recorded so a later gate can require
+/// two independent witnesses (body shape plus caller-side
+/// pair consumption/setup) before typing a return or an
+/// argument pair as an 8-byte value, and can separate the
+/// double shape from the int64 shape.
+///
+/// Classes:
+/// - fp64: soft-float double unpack/manipulation -- exponent
+///   extraction by a 20-bit shift of the high word, exponent/
+///   mantissa masks (0x7ff, 0x7ff00000, 0x000fffff), the
+///   implicit-bit orr (0x00100000), exponent bias arithmetic
+///   (0x3ff).  No single constant is unique to double code
+///   (0x7ff is also a generic mask), so the class only counts
+///   as a witness when several distinct idioms co-occur.
+/// - fp32: the float analogues (23-bit shift, 0x007fffff,
+///   0x00800000, 0x7f800000).  Recorded so float code is not
+///   mistaken for double code; a float return is 4 bytes.
+/// - int64: carry chains (adc/sbc), 64-bit multiplies
+///   (umull/smull/umlal/smlal), the conditional second half
+///   of a 64-bit compare, and sign extension of a 32-bit
+///   value into a pair (asr #31).  Carry chains also occur
+///   in multi-precision and crypto code, so again the gate
+///   needs a second witness.
+/// - pair: neutral pair production (the body writes r1 with
+///   a computed value rather than restoring it).  Weak: r1
+///   is also a scratch register.  Recorded for calibration
+///   of the stronger classes, never sufficient alone.
+///
+/// Register contact alone is deliberately not recorded as
+/// shape evidence.
+pub fn width_shape_census(insns: &[TextInsn]) -> Vec<String> {
+    use std::collections::BTreeSet;
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    let norm = |m: &str| -> String {
+        let b = base_mnemonic(m);
+        match b {
+            "ands" => "and".into(),
+            "orrs" => "orr".into(),
+            "eors" => "eor".into(),
+            "bics" => "bic".into(),
+            "movs" => "mov".into(),
+            "subs" => "sub".into(),
+            "adds" => "add".into(),
+            "lsls" => "lsl".into(),
+            "lsrs" => "lsr".into(),
+            "asrs" => "asr".into(),
+            "adcs" => "adc".into(),
+            "sbcs" => "sbc".into(),
+            other => other.to_string(),
+        }
+    };
+    // Shift amount in a shifted-register operand suffix
+    // (", lsr #0x14") or a standalone shift instruction.
+    let shift_amt = |base: &str, op: &str, kind: &str| -> Option<i64> {
+        if base == kind {
+            return parse_imm(op);
+        }
+        let needle = format!(", {kind} #");
+        let pos = op.find(&needle)?;
+        parse_imm(&op[pos + needle.len() - 1..])
+    };
+    let mut prev_base = String::new();
+    let mut prev_raw = String::new();
+    // Recent lsl #1 (sign bit shifted out) for the exponent
+    // extraction shift pair lsl #1 / lsr #21 (fp64) or
+    // lsr #24 (fp32): the soft-float unpack idiom when the
+    // exponent field is isolated without a mask constant.
+    let mut lsl1_age: Option<usize> = None;
+    for (i, (_o, raw, op, _z)) in insns.iter().enumerate() {
+        let base = norm(raw);
+        if shift_amt(&base, op, "lsl") == Some(1) {
+            lsl1_age = Some(i);
+        }
+        if let Some(j) = lsl1_age {
+            if i > j && i - j <= 3 {
+                match shift_amt(&base, op, "lsr") {
+                    Some(21) => {
+                        out.insert("fp64:exp-shiftpair".into());
+                    }
+                    Some(24) => {
+                        out.insert("fp32:exp-shiftpair".into());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for (_o, raw, op, _z) in insns {
+        let base = norm(raw);
+        let imm = effective_imm(op);
+        // --- fp64 / fp32 exponent extraction shifts ---
+        if shift_amt(&base, op, "lsr") == Some(20) {
+            out.insert("fp64:exp-shift20".into());
+        }
+        if shift_amt(&base, op, "lsr") == Some(23) {
+            out.insert("fp32:exp-shift23".into());
+        }
+        if shift_amt(&base, op, "lsl") == Some(11)
+            || shift_amt(&base, op, "lsr") == Some(11)
+        {
+            out.insert("fp64:mantissa-shift11".into());
+        }
+        // --- masks / bias constants in logic and compare ops ---
+        if matches!(
+            base.as_str(),
+            "and" | "orr" | "eor" | "bic" | "tst" | "teq" | "cmp" | "cmn"
+        ) {
+            match imm {
+                Some(0x7ff) | Some(0x7ff0_0000) | Some(0x000f_ffff) => {
+                    out.insert("fp64:exp-mask".into());
+                }
+                Some(0x0010_0000) if base == "orr" => {
+                    out.insert("fp64:implicit-bit".into());
+                }
+                Some(0x007f_ffff) | Some(0x7f80_0000) => {
+                    out.insert("fp32:exp-mask".into());
+                }
+                Some(0x0080_0000) if base == "orr" => {
+                    out.insert("fp32:implicit-bit".into());
+                }
+                // Sign-bit flip/clear/test on a word: the
+                // high-word operation of a double negate/abs
+                // (and of int64 negation's high half is
+                // different -- that is a carry chain).  Neutral
+                // alone; the gate combines it with pair
+                // consumption and argument-pair shape.
+                Some(0x8000_0000) if matches!(base.as_str(), "eor" | "bic" | "tst") => {
+                    out.insert("pair:sign-bit-op".into());
+                }
+                Some(0x7fff_ffff) if base == "and" => {
+                    out.insert("pair:sign-bit-op".into());
+                }
+                _ => {}
+            }
+        }
+        if matches!(base.as_str(), "add" | "sub" | "cmp" | "cmn")
+            && matches!(imm, Some(0x3ff) | Some(0x3fe))
+        {
+            out.insert("fp64:exp-bias".into());
+        }
+        // --- int64 shapes ---
+        if matches!(base.as_str(), "adc" | "sbc") {
+            out.insert("int64:carry-chain".into());
+        }
+        if matches!(base.as_str(), "umull" | "smull" | "umlal" | "smlal") {
+            out.insert("int64:mul64".into());
+        }
+        if shift_amt(&base, op, "asr") == Some(31) {
+            out.insert("int64:sign-extend".into());
+        }
+        // Conditional second half of a 64-bit compare: a
+        // predicated cmp/cmn (raw mnemonic carries a condition
+        // suffix) shortly after an unconditional cmp/cmn/subs.
+        if matches!(base.as_str(), "cmp" | "cmn")
+            && raw.as_str() != base.as_str()
+            && matches!(prev_base.as_str(), "cmp" | "cmn" | "sub")
+            && prev_raw == prev_base
+        {
+            out.insert("int64:pair-cmp".into());
+        }
+        if base == "clz" {
+            out.insert("pair:clz".into());
+        }
+        // --- neutral pair production ---
+        if writes_reg(&base, op, 1)
+            && !matches!(
+                base.as_str(),
+                "pop" | "ldm" | "ldmia" | "ldmfd" | "ldmdb" | "ldmib"
+            )
+        {
+            out.insert("pair:ret-high-write".into());
+        }
+        if base != ".byte" && base != "data" {
+            prev_base = base;
+            prev_raw = raw.clone();
+        }
+    }
+    out.into_iter().collect()
 }

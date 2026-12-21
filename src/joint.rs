@@ -630,9 +630,14 @@ fn l1_slot_kinds(
 pub struct JointData {
     pub inference: Json,
     pub ordinal_map: BTreeMap<String, BTreeMap<String, String>>,
-    pub import_sites: Vec<Json>,
+    /// Deduplicated (target, caller_module) import-site pairs.
+    /// The only consumer (`import_callers`) folds sites into a
+    /// per-target set of caller modules, so per-site Json
+    /// records (~1.2M, the parent transient RSS peak) carry no
+    /// information beyond this set; `n_import_sites` stats keep
+    /// the raw site count.
+    pub import_sites: std::collections::BTreeSet<(String, String)>,
     pub round8_targets: BTreeMap<String, Json>,
-    pub round8_sites: Vec<Json>,
     pub v5_targets: BTreeMap<String, Json>,
     pub bindiff_matches: Vec<Json>,
     pub thunk_tags: Vec<(String, String, String)>,
@@ -735,23 +740,19 @@ pub struct Graph {
 fn import_callers(
     index: &BTreeMap<Key, Json>,
     ordinal_map: &BTreeMap<String, BTreeMap<String, String>>,
-    sites: &[Json],
+    sites: &std::collections::BTreeSet<(String, String)>,
 ) -> BTreeMap<Key, BTreeSet<(Option<String>, Option<String>)>> {
     let mut out: BTreeMap<Key, BTreeSet<(Option<String>, Option<String>)>> =
         BTreeMap::new();
-    for site in sites {
-        if fs(site, "kind") != Some("import") {
-            continue;
-        }
-        let target = resolve_target(fs(site, "target"), ordinal_map);
+    for (target, caller_module) in sites {
+        let target = resolve_target(Some(target), ordinal_map);
         let target = match target {
             Some(t) if index.contains_key(&t) => t,
             _ => continue,
         };
-        out.entry(target).or_default().insert((
-            fs(site, "caller_module").map(|s| s.to_string()),
-            fs(site, "caller_func").map(|s| s.to_string()),
-        ));
+        out.entry(target)
+            .or_default()
+            .insert((Some(caller_module.clone()), None));
     }
     out
 }
@@ -1691,6 +1692,12 @@ pub struct SolveStats {
     pub widened_sccs: i64,
     pub conflicts: i64,
     pub mode_pin_lifts: Vec<(Key, Key, i64)>,
+    /// Per-iteration changed-node counts summed over SCCs
+    /// (index 0 = first SCC iteration).  Convergence record
+    /// only; does not affect the solve.
+    pub scc_iteration_changes: Vec<i64>,
+    /// Largest SCC iteration count actually run.
+    pub scc_iterations_max: i64,
 }
 
 fn apply_edge(
@@ -1767,6 +1774,8 @@ pub fn joint_solve(
     };
     let mut widened_sccs = 0i64;
     let mut conflicts = 0i64;
+    let mut scc_iteration_changes: Vec<i64> = Vec::new();
+    let mut scc_iterations_max = 0i64;
     for scc in &sccs {
         let in_scc: BTreeSet<Key> = scc.iter().cloned().collect();
         for key in scc {
@@ -1785,7 +1794,11 @@ pub fn joint_solve(
             .map(|k| (k.clone(), states[k].snapshot()))
             .collect();
         let mut converged = false;
-        for _it in 1..=MAX_ITERATIONS {
+        for it in 1..=MAX_ITERATIONS {
+            scc_iterations_max = scc_iterations_max.max(it as i64);
+            while scc_iteration_changes.len() < it {
+                scc_iteration_changes.push(0);
+            }
             let mut changed_any = false;
             for key in scc {
                 if states[key].frozen || states[key].conflict.is_some() {
@@ -1806,6 +1819,7 @@ pub fn joint_solve(
                     );
                     if states[key].changed(&before) {
                         changed_any = true;
+                        scc_iteration_changes[it - 1] += 1;
                     }
                 }
             }
@@ -1834,6 +1848,8 @@ pub fn joint_solve(
             widened_sccs,
             conflicts: conflicts_total,
             mode_pin_lifts: ctx.mode_pin_lifts,
+            scc_iteration_changes,
+            scc_iterations_max,
         },
     )
 }
@@ -2189,7 +2205,9 @@ fn build_joint_data_inner(
         }
     }
     let mut sites_by_target: BTreeMap<Key, Vec<&Json>> = BTreeMap::new();
-    let mut import_sites: Vec<Json> = Vec::new();
+    let mut import_sites: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::new();
+    let mut n_import_sites = 0i64;
     for a in analyses {
         let caller_mod = fs(a, "module").unwrap_or("").to_string();
         for cs in farr(a, "callsites") {
@@ -2204,22 +2222,29 @@ fn build_joint_data_inner(
             } else {
                 format!("{dll}!{key}")
             };
-            import_sites.push(obj(vec![
-                ("kind", Json::str("import")),
-                ("target", Json::str(&target)),
-                ("caller_module", Json::str(&caller_mod)),
-                ("caller_func", Json::Null),
-            ]));
+            n_import_sites += 1;
+            import_sites.insert((target, caller_mod.clone()));
             sites_by_target
                 .entry((dll, key))
                 .or_default()
                 .push(cs);
         }
     }
-    stats.insert("n_import_sites".into(), import_sites.len() as i64);
+    crate::infer_run::rss_trace(&format!(
+        "joint-data:sites-built n_sites={} pairs={} targets={} refs={}",
+        n_import_sites,
+        import_sites.len(),
+        sites_by_target.len(),
+        sites_by_target.values().map(|v| v.len()).sum::<usize>()
+    ));
+    stats.insert("n_import_sites".into(), n_import_sites);
     stats.insert("n_targets_with_sites".into(), sites_by_target.len() as i64);
     let mut round8_targets: BTreeMap<String, Json> = BTreeMap::new();
-    let mut round8_sites: Vec<Json> = Vec::new();
+    // round8_index is built directly (same key order and
+    // per-key value order as the former round8_sites records,
+    // which had no other consumer).
+    let mut round8_index: HashMap<Key, Vec<i64>> = HashMap::new();
+    let mut n_round8_sites = 0i64;
     for ((dll, key), sites) in &sites_by_target {
         let argcs: Vec<i64> = sites.iter().filter_map(|s| fi(s, "argc")).collect();
         if argcs.is_empty() {
@@ -2268,16 +2293,14 @@ fn build_joint_data_inner(
                 ("hint_slot_frac", hint_slot_frac),
             ]),
         );
-        for v in &argcs {
-            round8_sites.push(obj(vec![
-                ("module", Json::str(dll)),
-                ("export", Json::str(key)),
-                ("setup_argc", Json::int(*v)),
-            ]));
-        }
+        n_round8_sites += argcs.len() as i64;
+        round8_index
+            .entry((dll.clone(), key.clone()))
+            .or_default()
+            .extend(argcs.iter().copied());
     }
     stats.insert("n_round8_targets".into(), round8_targets.len() as i64);
-    stats.insert("n_round8_sites".into(), round8_sites.len() as i64);
+    stats.insert("n_round8_sites".into(), n_round8_sites);
     let mut v5_targets: BTreeMap<String, Json> = BTreeMap::new();
     for ((dll, key), sites) in &sites_by_target {
         let mut slots: BTreeSet<i64> = BTreeSet::new();
@@ -2340,6 +2363,7 @@ fn build_joint_data_inner(
             );
         }
     }
+    crate::infer_run::rss_trace("joint-data:round8+v5-built");
     stats.insert("n_v5_targets".into(), v5_targets.len() as i64);
     let mut inference = results.clone();
     let mut thunk_tags: Vec<(String, String, String)> = Vec::new();
@@ -2455,22 +2479,11 @@ fn build_joint_data_inner(
             set_evidence(rec, ev);
         }
     }
-    let mut round8_index: HashMap<Key, Vec<i64>> = HashMap::new();
-    for row in &round8_sites {
-        if let (Some(m), Some(e), Some(v)) = (
-            fs(row, "module"),
-            fs(row, "export"),
-            fi(row, "setup_argc"),
-        ) {
-            round8_index
-                .entry((m.to_string(), e.to_string()))
-                .or_default()
-                .push(v);
-        }
-    }
+    crate::infer_run::rss_trace("joint-data:inference-tagged");
     let (bindiff_matches, n_bindiff_groups) =
         build_bindiff_matches(analyses, &inference, Some(&sites_by_target));
     stats.insert("n_bindiff_matches".into(), bindiff_matches.len() as i64);
+    crate::infer_run::rss_trace("joint-data:bindiff-built");
     stats.insert("n_bindiff_groups".into(), n_bindiff_groups);
     (
         JointData {
@@ -2478,7 +2491,6 @@ fn build_joint_data_inner(
             ordinal_map,
             import_sites,
             round8_targets,
-            round8_sites,
             v5_targets,
             bindiff_matches,
             thunk_tags,
@@ -2792,19 +2804,25 @@ fn r6c_kind_of(t: Option<&str>) -> &'static str {
     "unknown"
 }
 
-pub struct AnalysesIndex {
-    pub owncode: HashMap<Key, Json>,
-    pub callsites: HashMap<(String, Option<String>), Vec<Json>>,
+/// Borrowed index over the analyses: owncode/callsite records
+/// are referenced, not deep-cloned.  The cloned form retained a
+/// second copy of every owncode record and callsite Json for
+/// the whole joint fixpoint and was the parent transient RSS
+/// peak (~1.2GB at 163k callsites); values read through the
+/// index are unchanged.
+pub struct AnalysesIndex<'a> {
+    pub owncode: HashMap<Key, &'a Json>,
+    pub callsites: HashMap<(String, Option<String>), Vec<&'a Json>>,
     pub ordinal_name: Vec<((String, i64), String)>,
     /// (module_lower, export name) -> ordinal-keyed sites, in
     /// ordinal_name order (the Python sites_for scan order).
-    pub ordinal_sites: HashMap<Key, Vec<Json>>,
+    pub ordinal_sites: HashMap<Key, Vec<&'a Json>>,
 }
 
-impl AnalysesIndex {
-    pub fn new(analyses: &[Json]) -> Self {
+impl<'a> AnalysesIndex<'a> {
+    pub fn new(analyses: &'a [Json]) -> Self {
         let mut owncode = HashMap::new();
-        let mut callsites: HashMap<(String, Option<String>), Vec<Json>> = HashMap::new();
+        let mut callsites: HashMap<(String, Option<String>), Vec<&Json>> = HashMap::new();
         let mut ordinal_name = Vec::new();
         for a in analyses {
             let mod_name = fs(a, "module").unwrap_or("").to_lowercase();
@@ -2818,7 +2836,7 @@ impl AnalysesIndex {
             }
             if let Some(oc) = a.get("owncode") {
                 for (name, own) in oc.fields() {
-                    owncode.insert((mod_name.clone(), name.clone()), own.clone());
+                    owncode.insert((mod_name.clone(), name.clone()), own);
                 }
             }
             for cs in farr(a, "callsites") {
@@ -2826,10 +2844,10 @@ impl AnalysesIndex {
                     fs(cs, "target_dll").unwrap_or("").to_lowercase(),
                     fs(cs, "target_key").map(|s| s.to_string()),
                 );
-                callsites.entry(key).or_default().push(cs.clone());
+                callsites.entry(key).or_default().push(cs);
             }
         }
-        let mut ordinal_sites: HashMap<Key, Vec<Json>> = HashMap::new();
+        let mut ordinal_sites: HashMap<Key, Vec<&Json>> = HashMap::new();
         for ((mod_name, ordinal), ename) in &ordinal_name {
             if let Some(sites) = callsites.get(&(
                 mod_name.clone(),
@@ -2838,7 +2856,7 @@ impl AnalysesIndex {
                 ordinal_sites
                     .entry((mod_name.clone(), ename.clone()))
                     .or_default()
-                    .extend(sites.iter().cloned());
+                    .extend(sites.iter().copied());
             }
         }
         AnalysesIndex {
@@ -2849,8 +2867,8 @@ impl AnalysesIndex {
         }
     }
 
-    pub fn sites_for(&self, module_lower: &str, name: &str) -> Vec<Json> {
-        let mut out = self
+    pub fn sites_for(&self, module_lower: &str, name: &str) -> Vec<&'a Json> {
+        let mut out: Vec<&Json> = self
             .callsites
             .get(&(module_lower.to_string(), Some(name.to_string())))
             .cloned()
@@ -2859,7 +2877,7 @@ impl AnalysesIndex {
             .ordinal_sites
             .get(&(module_lower.to_string(), name.to_string()))
         {
-            out.extend(sites.iter().cloned());
+            out.extend(sites.iter().copied());
         }
         out
     }
@@ -2870,15 +2888,16 @@ impl AnalysesIndex {
         name: &str,
         pos: i64,
     ) -> (Option<&'static str>, String) {
+        let empty = Json::Obj(Vec::new());
         let oc = self
             .owncode
             .get(&(module_lower.to_string(), name.to_string()))
-            .cloned()
-            .unwrap_or(Json::Obj(Vec::new()));
-        if ints(farr(&oc, "arg_deref")).contains(&pos) {
+            .copied()
+            .unwrap_or(&empty);
+        if ints(farr(oc, "arg_deref")).contains(&pos) {
             return (Some("ptr"), "owncode:arg_deref".to_string());
         }
-        if pos >= 4 && ints(farr(&oc, "stack_ptr")).contains(&(pos - 4)) {
+        if pos >= 4 && ints(farr(oc, "stack_ptr")).contains(&(pos - 4)) {
             return (Some("ptr"), "owncode:stack_ptr".to_string());
         }
         for site in self.sites_for(module_lower, name) {
@@ -2921,12 +2940,12 @@ impl AnalysesIndex {
         name: &str,
     ) -> (Option<&'static str>, String) {
         for site in self.sites_for(module_lower, name) {
-            if fb(&site, "retval_used_ptr") {
+            if fb(site, "retval_used_ptr") {
                 return (Some("ptr"), "callsite:retval-used-ptr".to_string());
             }
         }
         for site in self.sites_for(module_lower, name) {
-            if fb(&site, "retval_checked_null") {
+            if fb(site, "retval_checked_null") {
                 return (Some("ptr"), "callsite:retval-checked-null".to_string());
             }
         }
@@ -2934,14 +2953,15 @@ impl AnalysesIndex {
     }
 
     pub fn slot_read(&self, module_lower: &str, name: &str, pos: i64) -> bool {
+        let empty = Json::Obj(Vec::new());
         let oc = self
             .owncode
             .get(&(module_lower.to_string(), name.to_string()))
-            .cloned()
-            .unwrap_or(Json::Obj(Vec::new()));
-        ints(farr(&oc, "rbw_regs")).contains(&pos)
-            || ints(farr(&oc, "arg_deref")).contains(&pos)
-            || (pos >= 4 && ints(farr(&oc, "stack_ptr")).contains(&(pos - 4)))
+            .copied()
+            .unwrap_or(&empty);
+        ints(farr(oc, "rbw_regs")).contains(&pos)
+            || ints(farr(oc, "arg_deref")).contains(&pos)
+            || (pos >= 4 && ints(farr(oc, "stack_ptr")).contains(&(pos - 4)))
     }
 }
 
@@ -3036,7 +3056,7 @@ pub struct Change {
 fn validate_slot_change(
     change: &Change,
     baseline: &Json,
-    idx: &AnalysesIndex,
+    idx: &AnalysesIndex<'_>,
     extra_sources: &[Key],
     prior_accepted: &(BTreeSet<(String, String, i64, String)>, BTreeSet<(String, String, String)>),
 ) -> (bool, String) {
@@ -3161,7 +3181,7 @@ fn validate_slot_change(
 fn validate_ret_change(
     change: &Change,
     baseline: &Json,
-    idx: &AnalysesIndex,
+    idx: &AnalysesIndex<'_>,
     extra_sources: &[Key],
     prior_accepted: &(BTreeSet<(String, String, i64, String)>, BTreeSet<(String, String, String)>),
 ) -> (bool, String) {
@@ -3238,18 +3258,19 @@ fn validate_ret_change(
     if new_kind != "void" {
         return (false, "non-void-non-ptr-ret-change-out-of-scope".to_string());
     }
+    let empty = Json::Obj(Vec::new());
     let oc = idx
         .owncode
         .get(&(change.module.to_lowercase(), change.name.clone()))
-        .cloned()
-        .unwrap_or(Json::Obj(Vec::new()));
-    if fb(&oc, "returns_value") || fb(&oc, "saw_return") {
+        .copied()
+        .unwrap_or(&empty);
+    if fb(oc, "returns_value") || fb(oc, "saw_return") {
         return (
             false,
             format!(
                 "dest-returns-value: owncode returns_value={} saw_return={}",
-                fb(&oc, "returns_value"),
-                fb(&oc, "saw_return")
+                fb(oc, "returns_value"),
+                fb(oc, "saw_return")
             ),
         );
     }
@@ -3265,13 +3286,13 @@ fn validate_ret_change(
         let toc = idx
             .owncode
             .get(&(tmod.to_lowercase(), change.name.clone()))
-            .cloned()
-            .unwrap_or(Json::Obj(Vec::new()));
+            .copied()
+            .unwrap_or(&empty);
         let ev = evidence_of(&trec);
         if ev.iter().any(|t| t == "owncode:no-retval")
-            && !fb(&toc, "saw_tailcall")
-            && !fb(&toc, "is_thunk")
-            && !fb(&toc, "jumpthrough_call_live")
+            && !fb(toc, "saw_tailcall")
+            && !fb(toc, "is_thunk")
+            && !fb(toc, "jumpthrough_call_live")
         {
             return (true, format!("measured-void-source: {tmod}!{}", change.name));
         }
@@ -3286,7 +3307,7 @@ fn validate_ret_change(
 pub fn validate_prototype_parts(
     change: &Change,
     baseline: &Json,
-    idx: &AnalysesIndex,
+    idx: &AnalysesIndex<'_>,
     extra_sources: &[Key],
     prior_accepted: &(BTreeSet<(String, String, i64, String)>, BTreeSet<(String, String, String)>),
 ) -> (bool, String, String) {
@@ -3364,7 +3385,7 @@ pub fn apply_joint_fixpoint_pass(
     analyses: &[Json],
     results: &mut Json,
 ) -> (Vec<Json>, Json) {
-    apply_joint_fixpoint_pass_inner(analyses, results, false)
+    apply_joint_fixpoint_pass_inner(analyses, results, false, &crate::loso::Mask::new())
 }
 
 /// As `apply_joint_fixpoint_pass`, for analyses already run
@@ -3373,14 +3394,28 @@ pub fn apply_joint_fixpoint_pass_prerenamed(
     analyses: &[Json],
     results: &mut Json,
 ) -> (Vec<Json>, Json) {
-    apply_joint_fixpoint_pass_inner(analyses, results, true)
+    apply_joint_fixpoint_pass_inner(analyses, results, true, &crate::loso::Mask::new())
+}
+
+/// As `apply_joint_fixpoint_pass_prerenamed`, with a
+/// leave-one-source-out mask: masking `twin` removes the
+/// twin/bindiff/forward/retfwd cross-entry edges and maps
+/// from the constraint graph (see crate::loso).
+pub fn apply_joint_fixpoint_pass_prerenamed_masked(
+    analyses: &[Json],
+    results: &mut Json,
+    loso_mask: &crate::loso::Mask,
+) -> (Vec<Json>, Json) {
+    apply_joint_fixpoint_pass_inner(analyses, results, true, loso_mask)
 }
 
 fn apply_joint_fixpoint_pass_inner(
     analyses: &[Json],
     results: &mut Json,
     prerenamed: bool,
+    loso_mask: &crate::loso::Mask,
 ) -> (Vec<Json>, Json) {
+    let loso_twin = crate::loso::masked(loso_mask, "twin");
     let r6c_idx = AnalysesIndex::new(analyses);
     let mut gate_validated = 0i64;
     let mut gate_accepted = 0i64;
@@ -3392,11 +3427,25 @@ fn apply_joint_fixpoint_pass_inner(
     let mut stats = Json::Obj(Vec::new());
     let mut lift_total = 0i64;
     let mut lift_list: Vec<(Key, Key, i64)> = Vec::new();
+    let mut round_changes: Vec<i64> = Vec::new();
     for round in 0..5 {
         let (data, astats) = build_joint_data_inner(analyses, results, "liveness", prerenamed);
+        crate::infer_run::rss_trace(&format!("joint:r{round}-data-built"));
         let index = build_index(&data.inference);
-        let graph = build_graph(&index, &data.ordinal_map, &data);
+        let mut graph = build_graph(&index, &data.ordinal_map, &data);
+        crate::infer_run::rss_trace(&format!("joint:r{round}-graph-built"));
+        if loso_twin {
+            graph.edges.retain(|(_, _, k)| {
+                !matches!(k.as_str(), "twin" | "bindiff" | "forward" | "retfwd")
+            });
+            graph.twins.clear();
+            graph.retfwd.clear();
+            graph.forward.clear();
+            graph.pe_targets.clear();
+            graph.n_bindiff_edges = 0;
+        }
         let (states, sstats) = joint_solve(&index, &graph, &data);
+        crate::infer_run::rss_trace(&format!("joint:r{round}-solved"));
         lift_total += sstats.mode_pin_lifts.len() as i64;
         lift_list.extend(sstats.mode_pin_lifts.iter().cloned());
         let mut changes: Vec<Json> = Vec::new();
@@ -3539,6 +3588,30 @@ fn apply_joint_fixpoint_pass_inner(
             ("conflicts", Json::int(sstats.conflicts)),
             ("rounds", Json::int(round + 1)),
             (
+                "round_changes",
+                Json::Arr(
+                    round_changes
+                        .iter()
+                        .chain(std::iter::once(&(changes.len() as i64)))
+                        .map(|n| Json::int(*n))
+                        .collect(),
+                ),
+            ),
+            (
+                "scc_iteration_changes",
+                Json::Arr(
+                    sstats
+                        .scc_iteration_changes
+                        .iter()
+                        .map(|n| Json::int(*n))
+                        .collect(),
+                ),
+            ),
+            (
+                "scc_iterations_max",
+                Json::int(sstats.scc_iterations_max),
+            ),
+            (
                 "gate",
                 obj(vec![
                     ("validated", Json::int(gate_validated)),
@@ -3575,6 +3648,7 @@ fn apply_joint_fixpoint_pass_inner(
             ),
         ]);
         let n_changes = changes.len();
+        round_changes.push(n_changes as i64);
         all_changes.extend(changes);
         if n_changes == 0 {
             break;

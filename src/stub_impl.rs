@@ -279,7 +279,9 @@ fn match_ldr_pc(op: &str) -> Option<String> {
     if dst.is_empty() || !dst.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return None;
     }
-    if rest.trim_start().starts_with("[pc,") {
+    let rest = rest.trim_start();
+    // [pc] with no #imm is offset 0 (cycle 98).
+    if rest.starts_with("[pc,") || rest.starts_with("[pc]") {
         Some(dst.to_string())
     } else {
         None
@@ -561,6 +563,7 @@ fn apply_census(
     doc: &DynDoc,
     changes: &mut Vec<Json>,
     held: &mut Vec<Json>,
+    allow_twin: bool,
 ) {
     let mut names_per_trap: HashMap<(i64, i64), HashSet<Option<String>>> = HashMap::new();
     for r in &drv.rows {
@@ -635,8 +638,13 @@ fn apply_census(
         let floor = oc.argc;
         let stack = oc.argc_stack;
         let (pure, _) = stub_purity(&mods[m_idx], &name);
-        // Twin entry facts.
-        let (twin_usable, twin_filed) = {
+        // Twin entry facts.  The census-twin-slot mechanism
+        // and the shared-impl exception read the twin entry's
+        // filed argc (cross-entry transfer, LOSO twin source);
+        // under a twin mask they must not fire (cycle 77, X2).
+        let (twin_usable, twin_filed) = if !allow_twin {
+            (false, None)
+        } else {
             let twin = res_by_lower
                 .get(&twin_of(module).to_lowercase())
                 .and_then(|k| results.entry(k, &name));
@@ -904,9 +912,11 @@ fn thunk_iat(
         if mn == "bx" {
             break;
         }
-        if mn.starts_with("ldr") && op.contains("[pc,") {
+        if mn.starts_with("ldr") && (op.contains("[pc,") || op.contains("[pc]")) {
             let dst = op.split(',').next().unwrap_or("").trim().to_string();
-            if let Some(imm) = first_imm(op) {
+            // [pc] with no #imm is offset 0 (cycle 98).
+            let imm = first_imm(op).or_else(|| op.contains("[pc]").then_some(0));
+            if let Some(imm) = imm {
                 vals.insert(
                     dst,
                     mod_.dw(i.addr.wrapping_add(8).wrapping_add(imm as u32)),
@@ -1035,7 +1045,8 @@ fn post_ok(x: &str) -> bool {
         "beq #",
         "bne #",
     ];
-    PREFIXES.iter().any(|p| x.starts_with(p))
+    // [r0] with no #imm is offset 0 (cycle 98).
+    PREFIXES.iter().any(|p| x.starts_with(p)) || x.starts_with("ldr r0, [r0]")
 }
 
 fn apply_bl_wrappers(
@@ -1276,6 +1287,17 @@ pub fn apply_stub_impl(
     results: &mut Results,
     mods: &[Mod],
 ) -> (Vec<Json>, Vec<Json>, Json) {
+    apply_stub_impl_masked(results, mods, true)
+}
+
+/// As `apply_stub_impl`, with the twin-constituent mechanisms
+/// (census-twin-slot, shared-impl twin exception) disabled
+/// when the twin source is masked (crate::loso).
+pub fn apply_stub_impl_masked(
+    results: &mut Results,
+    mods: &[Mod],
+    allow_twin: bool,
+) -> (Vec<Json>, Vec<Json>, Json) {
     let mut changes: Vec<Json> = Vec::new();
     let mut held: Vec<Json> = Vec::new();
     let drv = derive_from_mods(mods);
@@ -1301,7 +1323,7 @@ pub fn apply_stub_impl(
         map
     };
     let doc = derive_dynamic_registration(mods, &drv);
-    apply_census(results, &drv, mods, &mod_index, &doc, &mut changes, &mut held);
+    apply_census(results, &drv, mods, &mod_index, &doc, &mut changes, &mut held, allow_twin);
     let census_changes = changes.len();
     apply_bl_wrappers(results, mods, &mut changes, &mut held);
     let mut by_mechanism: Vec<(String, Json)> = Vec::new();

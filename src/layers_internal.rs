@@ -368,7 +368,14 @@ pub fn apply_internal_callee_confirm_zero(
     changes
 }
 
-fn sites_by_target(analyses: &[Json]) -> HashMap<(String, String), Vec<Json>> {
+/// {(target_dll_lower, resolved target_key): [site]} borrowing the
+/// callsites from the analyses.  Cloning every site (163k Json
+/// objects, empty dll/key included) was the round12 RSS spike
+/// (+0.46GB, cycle 89); key construction, ordinal resolution and
+/// scan order are unchanged.
+fn sites_by_target<'a>(
+    analyses: &'a [Json],
+) -> HashMap<(String, String), Vec<&'a Json>> {
     let mut by_dll_ord: HashMap<(String, i64), &Json> = HashMap::new();
     for a in analyses {
         let mod_ = fs(a, "module").unwrap_or("").to_lowercase();
@@ -378,7 +385,7 @@ fn sites_by_target(analyses: &[Json]) -> HashMap<(String, String), Vec<Json>> {
             }
         }
     }
-    let mut out: HashMap<(String, String), Vec<Json>> = HashMap::new();
+    let mut out: HashMap<(String, String), Vec<&Json>> = HashMap::new();
     for a in analyses {
         for cs in farr(a, "callsites") {
             let dll = fs(cs, "target_dll").unwrap_or("").to_lowercase();
@@ -387,13 +394,13 @@ fn sites_by_target(analyses: &[Json]) -> HashMap<(String, String), Vec<Json>> {
                 fs(cs, "target_key").unwrap_or(""),
                 &by_dll_ord,
             );
-            out.entry((dll, key)).or_default().push(cs.clone());
+            out.entry((dll, key)).or_default().push(cs);
         }
     }
     out
 }
 
-fn site_vetoes_correction(sites: &[Json], derived: i64) -> bool {
+fn site_vetoes_correction(sites: &[&Json], derived: i64) -> bool {
     for s in sites {
         let argc = match fi(s, "argc") {
             Some(a) if a > derived => a,
@@ -541,11 +548,11 @@ pub fn apply_internal_callee_argc_correction(
             if fb(&own, "sealed_zero") {
                 continue;
             }
-            let sites = sites_map
+            let sites: &[&Json] = sites_map
                 .get(&(mod_.to_lowercase(), key.clone()))
-                .cloned()
-                .unwrap_or_default();
-            if site_vetoes_correction(&sites, derived) {
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+            if site_vetoes_correction(sites, derived) {
                 continue;
             }
             if !fb(&own, "is_stub") {
@@ -556,7 +563,7 @@ pub fn apply_internal_callee_argc_correction(
                 }
             } else if filed > derived {
                 let mut ok = false;
-                for s in &sites {
+                for s in sites {
                     let strong = s.get("arg_strong").cloned().unwrap_or(Json::Obj(vec![]));
                     let consts = s.get("arg_consts").cloned().unwrap_or(Json::Obj(vec![]));
                     for pos in 0..derived {
@@ -723,6 +730,7 @@ pub fn apply_setup_tailcall_rewrite(
     retdec_argc: Option<&Json>,
     measured_argc: Option<&MeasuredArgc>,
     veto: &VetoSet,
+    allow_forwarder_copies: bool,
 ) -> Vec<Json> {
     let ghidra_argc = match ghidra_argc.filter(|g| g.truthy()) {
         Some(g) => g,
@@ -830,7 +838,15 @@ pub fn apply_setup_tailcall_rewrite(
                 "round12:setup-tailcall:rewrite"
             };
             let old_proto = entry.get("prototype").cloned().unwrap_or(Json::Null);
-            let new_proto = if is_zero {
+            // Confirm-zero must materialize the prototype when
+            // the old one is the void* placeholder: keeping it
+            // left sig_source unknown and blocked the later
+            // final-witness promotion (cycle 98).
+            let old_is_placeholder = old_proto
+                .as_str()
+                .map(|p| p.starts_with("void *"))
+                .unwrap_or(false);
+            let new_proto = if is_zero && !old_is_placeholder {
                 old_proto.clone()
             } else {
                 let ret = choose_ret(&target_own, &[]).unwrap_or("DWORD");
@@ -843,9 +859,21 @@ pub fn apply_setup_tailcall_rewrite(
             };
             let mut targets: Vec<(String, String, &'static str)> =
                 vec![(mod_.clone(), key.clone(), "setup-tailcall")];
-            if let Some(copies) = fwd_in.get(&(mod_.to_lowercase(), key.clone())) {
-                for (m, k) in copies {
-                    targets.push((m.clone(), k.clone(), "setup-tailcall:forwarder-copy"));
+            // Forwarder copies are cross-entry (twin) transfer;
+            // suppressed when the twin source is masked
+            // (cycle 69, W4).  The primary entry is body
+            // evidence and is unaffected.
+            if allow_forwarder_copies {
+                if let Some(copies) =
+                    fwd_in.get(&(mod_.to_lowercase(), key.clone()))
+                {
+                    for (m, k) in copies {
+                        targets.push((
+                            m.clone(),
+                            k.clone(),
+                            "setup-tailcall:forwarder-copy",
+                        ));
+                    }
                 }
             }
             for (tmod, tkey, via) in targets {
@@ -896,9 +924,7 @@ pub fn apply_setup_tailcall_rewrite(
                 ]));
                 new_tgt.set("prototype", new_proto.clone());
                 new_tgt.set("sig_confidence", Json::str("medium"));
-                if !is_zero {
-                    new_tgt.set("sig_source", Json::str("inferred"));
-                }
+                new_tgt.set("sig_source", Json::str("inferred"));
                 set_evidence(&mut new_tgt, evidence);
                 set_entry(results, &tmod, &tkey, new_tgt);
             }
@@ -987,11 +1013,11 @@ pub fn apply_internal_callee_argc_correction_medium(
                 if fb(&own, "sealed_zero") {
                     continue;
                 }
-                let sites = sites_map
+                let sites: &[&Json] = sites_map
                     .get(&(mod_.to_lowercase(), key.clone()))
-                    .cloned()
-                    .unwrap_or_default();
-                if site_vetoes_correction(&sites, derived) {
+                    .map(|v| v.as_slice())
+                    .unwrap_or(&[]);
+                if site_vetoes_correction(sites, derived) {
                     continue;
                 }
                 let how = if twin_or_analyzer_agrees(

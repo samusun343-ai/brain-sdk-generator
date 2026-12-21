@@ -40,7 +40,17 @@ fn literal_target_rva(
     op_str: &str,
     is_thumb: bool,
 ) -> Option<i64> {
-    let imm = parse_imm(op_str)?;
+    // Post-index reads offset 0; register-offset is not a
+    // literal (cycle 98).
+    if op_str.contains("[pc,") && !op_str.contains("[pc, #") {
+        return None;
+    }
+    let imm = if op_str.contains("[pc],") {
+        0
+    } else {
+        parse_imm(op_str)
+            .or_else(|| op_str.contains("[pc]").then_some(0))?
+    };
     let lit_rva = insn_rva + if is_thumb { 4 } else { 8 } + imm;
     read_u32(pe, data, lit_rva).map(|v| v as i64 - pe.image_base as i64)
 }
@@ -100,7 +110,7 @@ pub fn resolve_iat_thunk_target(
         return None;
     }
     let mut val_rva = literal_target_rva(pe, data, trva, s0, false);
-    if val_rva.is_none() && parse_imm(s0).is_none() {
+    if val_rva.is_none() && s0.contains("[pc]") {
         if let Some(v) = read_u32(pe, data, trva + 8) {
             val_rva = Some(v as i64 - pe.image_base as i64);
         }
@@ -137,6 +147,10 @@ fn cf_lit_reg(op: &str) -> Option<&str> {
         return None;
     }
     let rest = rest.trim_start();
+    // [pc] with no #imm is offset 0 (cycle 98).
+    if rest == "[pc]" {
+        return Some(reg);
+    }
     let inner = rest.strip_prefix("[pc,")?.strip_suffix(']')?.trim();
     let imm = inner.strip_prefix('#')?;
     let ok = if let Some(hex) = imm.strip_prefix("0x") {

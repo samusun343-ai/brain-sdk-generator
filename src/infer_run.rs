@@ -18,8 +18,10 @@ use crate::final_witness::{CallSite as FwCallSite, FwInputs};
 use crate::infer::{
     analysis_json, apply_bool_arg_flow, apply_bool_forward_witness,
     apply_bool_return, apply_handle_arg_flow, apply_return_flow_typing,
-    apply_placeholder_twin_transfer,
-    apply_twin_transfer_rule, evidence_of,
+    apply_pointer_types, apply_return_semantics, apply_string_types,
+    apply_placeholder_twin_transfer, apply_stream_family_contract_gate,
+    apply_twin_transfer_rule, evidence_of, stream_contract_argc,
+    stream_family_members,
     farr, fi, fs, is_jumpthrough_stub, norm_type, obj, set_evidence,
 };
 use crate::layers_agree::{
@@ -91,6 +93,9 @@ pub struct InferOptions {
     pub qemu_split_adjudication_path: Option<String>,
     pub qemu_zeroarg_evidence: Option<String>,
     pub qemu_measured_arity_evidence: Option<String>,
+    /// Leave-one-source-out ablation mask (see crate::loso).
+    /// Empty (default) is the unmasked engine, unchanged.
+    pub loso_mask: crate::loso::Mask,
 }
 
 impl InferOptions {
@@ -118,6 +123,7 @@ impl InferOptions {
             qemu_split_adjudication_path: None,
             qemu_zeroarg_evidence: None,
             qemu_measured_arity_evidence: None,
+            loso_mask: crate::loso::Mask::new(),
         }
     }
 }
@@ -315,6 +321,7 @@ pub fn owncode_from_json(v: &Json) -> OwnCode {
         returns_value: j_bool(v, "returns_value"),
         returns_boolish: j_bool(v, "returns_boolish"),
         returns_ptr: j_bool(v, "returns_ptr"),
+        returns_arg0: j_bool(v, "returns_arg0"),
         saw_return: j_bool(v, "saw_return"),
         frame_bytes: j_i64(v, "frame_bytes").unwrap_or(0),
         n_insns: j_i64(v, "n_insns").unwrap_or(0) as usize,
@@ -347,6 +354,7 @@ pub fn owncode_from_json(v: &Json) -> OwnCode {
         alias_returns_value: j_opt_bool(v, "alias_returns_value"),
         alias_returns_boolish: j_opt_bool(v, "alias_returns_boolish"),
         alias_returns_ptr: j_opt_bool(v, "alias_returns_ptr"),
+        alias_returns_arg0: j_opt_bool(v, "alias_returns_arg0"),
         alias_saw_return: j_opt_bool(v, "alias_saw_return"),
         alias_arg_deref: j_opt_u8s(v, "alias_arg_deref"),
         alias_stack_ptr: j_opt_i64s(v, "alias_stack_ptr"),
@@ -462,6 +470,8 @@ pub fn owncode_from_json(v: &Json) -> OwnCode {
         arg_deref_transfer: j_u8s(v, "arg_deref_transfer"),
         arg_deref_detail_transfer: j_strs(v, "arg_deref_detail_transfer"),
         return_kinds_detail: j_strs(v, "return_kinds_detail"),
+        width_shape: j_strs(v, "width_shape"),
+        cfg_width: j_strs(v, "cfg_width"),
         arg_atomic: j_strs(v, "arg_atomic"),
         arg_branch_cond: j_strs(v, "arg_branch_cond"),
         passthrough_argc: j_i64(v, "passthrough_argc"),
@@ -515,6 +525,19 @@ pub fn owncode_map_from_analyses(analyses: &[Json]) -> OwncodeMap {
 }
 
 pub fn fw_callsites_from_analyses(analyses: &[Json]) -> Vec<FwCallSite> {
+    // Ordinal resolution for the format-variadic layer, through
+    // the analyses' export tables in production order (later
+    // modules overwrite), as in apply_width_types.
+    let mut by_dll_ord: std::collections::BTreeMap<(String, i64), String> =
+        std::collections::BTreeMap::new();
+    for a in analyses {
+        let module = fs(a, "module").unwrap_or("").to_lowercase();
+        for e in farr(a, "exports") {
+            if let (Some(ord), Some(key)) = (fi(e, "ordinal"), fs(e, "key")) {
+                by_dll_ord.insert((module.clone(), ord), key.to_string());
+            }
+        }
+    }
     let mut out = Vec::new();
     for a in analyses {
         let caller = fs(a, "module").unwrap_or("").to_string();
@@ -524,6 +547,37 @@ pub fn fw_callsites_from_analyses(analyses: &[Json]) -> Vec<FwCallSite> {
                     .map(|v| v.fields().to_vec())
                     .unwrap_or_default()
             };
+            let mut arg_format_literals = std::collections::BTreeMap::new();
+            if let Some(lits) = cs.get("arg_format_literals") {
+                for (pos, lit) in lits.fields() {
+                    if let (Ok(pos), Some(arr)) =
+                        (pos.parse::<i64>(), lit.as_arr())
+                    {
+                        let get = |i: usize| arr.get(i);
+                        arg_format_literals.insert(
+                            pos,
+                            crate::callsites::FormatLiteral {
+                                utf16: matches!(
+                                    get(0),
+                                    Some(Json::Bool(true))
+                                ),
+                                text: get(1)
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                route: get(2)
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                truncated: matches!(
+                                    get(3),
+                                    Some(Json::Bool(true))
+                                ),
+                            },
+                        );
+                    }
+                }
+            }
             out.push(FwCallSite {
                 caller: caller.clone(),
                 target_dll: fs(cs, "target_dll").unwrap_or("").to_string(),
@@ -532,6 +586,17 @@ pub fn fw_callsites_from_analyses(analyses: &[Json]) -> Vec<FwCallSite> {
                 arg_strong: fields("arg_strong"),
                 arg_consts: fields("arg_consts"),
                 arg_types: fields("arg_types"),
+                arg_format_literals,
+                caller_rva: fi(cs, "caller_rva"),
+                target_key_resolved: {
+                    let dll =
+                        fs(cs, "target_dll").unwrap_or("").to_lowercase();
+                    let key = fs(cs, "target_key").unwrap_or("");
+                    key.strip_prefix("Ordinal_")
+                        .and_then(|n| n.parse::<i64>().ok())
+                        .and_then(|n| by_dll_ord.get(&(dll, n)).cloned())
+                        .unwrap_or_else(|| key.to_string())
+                },
             });
         }
     }
@@ -582,10 +647,35 @@ const BASIC_TYPES: &[&str] = &[
 ///   >=1 agreeing callsite or owncode prologue/stack argc
 ///   evidence -> medium; otherwise low.  Data exports keep
 ///   their tier (size-bound evidence, not a signature).
+///   One floor: a stream-family member filed at its contract
+///   argc displays at least medium -- the family contract is
+///   evidence of the same order as owncode argc evidence, and
+///   without the floor contract-conforming rows displayed low
+///   while contract-violating owncode rows displayed medium
+///   (calibration inversion).  The floor never overrides the
+///   unknown/variadic/split/data low cases above.
 ///
 /// Prototypes and sources are untouched; returns change records
 /// for entries whose display tier moved.
-pub fn recalibrate_confidence(results: &mut Json) -> Vec<Json> {
+pub fn recalibrate_confidence(
+    results: &mut Json,
+    ce_version: Option<(i64, i64)>,
+) -> Vec<Json> {
+    recalibrate_confidence_masked(results, ce_version, &crate::loso::Mask::new())
+}
+
+/// As `recalibrate_confidence`, with the stream-contract
+/// display floor disabled when the contract source is masked.
+pub fn recalibrate_confidence_masked(
+    results: &mut Json,
+    ce_version: Option<(i64, i64)>,
+    loso_mask: &crate::loso::Mask,
+) -> Vec<Json> {
+    let family_members = if crate::loso::masked(loso_mask, "contract") {
+        std::collections::BTreeMap::new()
+    } else {
+        stream_family_members(results)
+    };
     fn agree_count(ev: &[String]) -> i64 {
         let mut best = 0i64;
         for t in ev {
@@ -614,14 +704,20 @@ pub fn recalibrate_confidence(results: &mut Json) -> Vec<Json> {
             let gate = fs(entry, "sig_confidence").unwrap_or("none").to_string();
             let usable = matches!(gate.as_str(), "medium" | "high");
             let ev = evidence_of(entry);
-            let (display, basis) = if fs(entry, "export_kind") == Some("data") {
+            let (mut display, mut basis) = if fs(entry, "export_kind") == Some("data") {
                 (gate.clone(), "data-export")
             } else if fs(entry, "sig_source") == Some("unknown") {
                 ("low".to_string(), "unknown-source")
             } else if fs(entry, "prototype")
                 .map(|p| p.contains("..."))
                 .unwrap_or(false)
+                && !ev
+                    .iter()
+                    .any(|t| t.starts_with("callsites:format-variadic-"))
             {
+                // A format-proven variadic (P09) is not a stub:
+                // its fixed part is confirmed, so it falls
+                // through to the evidence-volume tiers below.
                 ("low".to_string(), "stub-variadic-argc-unconfirmed")
             } else if has_split(&ev) {
                 ("low".to_string(), "callsite-argc-split")
@@ -637,6 +733,26 @@ pub fn recalibrate_confidence(results: &mut Json) -> Vec<Json> {
             } else {
                 ("low".to_string(), "no-callsite-or-owncode-argc-evidence")
             };
+            if display == "low"
+                && basis == "no-callsite-or-owncode-argc-evidence"
+            {
+                if let Some(verb) =
+                    family_members.get(&(module.clone(), name.clone()))
+                {
+                    let filed = fs(entry, "prototype").and_then(|p| {
+                        parse_prototype(p.trim_end_matches(';'))
+                            .2
+                            .map(|v| v as i64)
+                    });
+                    if filed.is_some()
+                        && filed
+                            == stream_contract_argc(verb, ce_version)
+                    {
+                        display = "medium".to_string();
+                        basis = "stream-family-contract-conforming";
+                    }
+                }
+            }
             entry.set("sig_usable", Json::Bool(usable));
             entry.set("sig_confidence_gate", Json::Str(gate.clone()));
             entry.set("sig_confidence", Json::Str(display.clone()));
@@ -798,6 +914,9 @@ pub fn run_inference(
         };
         global_va_map_and_ce_version(&limited_rom, &all_extras)
     };
+    // The ROM image (module PE copies + file table) is not used
+    // again; modules/extras hold the bytes later stages need.
+    drop(rom);
     let ce_version: Option<(i64, i64)> = ce.map(|(maj, min)| (maj as i64, min as i64));
     let resolutions = load_resolutions(opts.resolutions_path.as_deref());
     progress(&format!(
@@ -805,109 +924,154 @@ pub fn run_inference(
         resolutions.len(),
         modules.len()
     ));
-    let mut analyses: Vec<Json> = Vec::new();
-    let analyze_one = |name: &str, pe_bytes: &[u8]| -> Result<Json, String> {
-        let a = analyze_module(name, pe_bytes, &global_va_map)?;
-        Ok(analysis_json(&a))
-    };
-    let fallback_analysis = |name: &str, pe_bytes: &[u8]| -> Json {
-        let exports = parse_pe(pe_bytes)
-            .map(|pe| {
-                pe.exports
-                    .iter()
-                    .map(|e| {
-                        obj(vec![
-                            ("key", Json::str(&export_key(e))),
-                            ("ordinal", Json::int(e.ordinal as i64)),
-                            ("rva", Json::int(e.rva as i64)),
-                            (
-                                "name",
-                                e.name
-                                    .as_ref()
-                                    .map(|n| Json::str(n))
-                                    .unwrap_or(Json::Null),
-                            ),
-                            (
-                                "forwarder",
-                                e.forwarder
-                                    .as_ref()
-                                    .map(|f| Json::str(f))
-                                    .unwrap_or(Json::Null),
-                            ),
-                        ])
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        obj(vec![
-            ("module", Json::str(&name.to_lowercase())),
-            ("exports", Json::Arr(exports)),
-            ("owncode", obj(vec![])),
-            ("callsites", Json::Arr(vec![])),
-            ("thunk_map", obj(vec![])),
-            ("pdb", Json::Null),
-            ("n_funcs", Json::int(0)),
-        ])
-    };
-    for (i, (name, pe_bytes)) in modules.iter().enumerate() {
-        if i % 10 == 0 || i == modules.len() - 1 {
-            progress(&format!("module {}/{}: {}", i + 1, modules.len(), name));
-        }
-        match analyze_one(name, pe_bytes) {
-            Ok(a) => analyses.push(a),
-            Err(e) => {
-                progress(&format!(
-                    "  WARNING {name}: analysis failed ({e:?}); exports marked unknown"
-                ));
-                analyses.push(fallback_analysis(name, pe_bytes));
-            }
-        }
-    }
-    for ex in &extras {
-        progress(&format!("extra module: {} ({})", ex.name, ex.origin));
-        match analyze_one(&ex.name, &ex.pe) {
-            Ok(a) => analyses.push(a),
-            Err(e) => {
-                progress(&format!(
-                    "  WARNING {}: analysis failed ({e:?}); exports marked unknown",
-                    ex.name
-                ));
-                analyses.push(fallback_analysis(&ex.name, &ex.pe));
-            }
-        }
-    }
-    for ex in &caller_extras {
-        progress(&format!("caller module: {} ({})", ex.name, ex.origin));
-        match analyze_one(&ex.name, &ex.pe) {
-            Ok(a) => analyses.push(a),
-            Err(e) => {
-                progress(&format!(
-                    "  WARNING {}: analysis failed ({e:?}); call sites skipped",
-                    ex.name
-                ));
-            }
-        }
-    }
-    rss_trace("analyses-built");
-    // Rename once, in place on the layer copy, and hand the
-    // renamed analyses to inference: previously inference and
-    // the joint pass each cloned the full analyses again
-    // (peak-RSS measure; results identical).
-    let layer_rename_map = crate::infer::forwarder_rename_map(&analyses);
-    let (layer_analyses, renamed): (Vec<Json>, std::collections::BTreeSet<(String, String)>) =
-        if !layer_rename_map.is_empty() {
-            crate::infer::apply_forwarder_rename_owned(analyses.clone(), &layer_rename_map)
-        } else {
-            (analyses.clone(), std::collections::BTreeSet::new())
+    // Analyses are a pure function of the module bytes and the
+    // global VA map, so they can be released while the internal
+    // decompilers run (the RetDec child alone peaks near its
+    // 3GiB cap; retaining two Json copies of the analyses
+    // alongside it OOM-killed cold-cache runs) and rebuilt
+    // deterministically afterwards.  Values are unchanged:
+    // same inputs, same order, same rename/strip applied.
+    let build_analyses = |progress: &mut dyn FnMut(&str)| -> Vec<Json> {
+        let mut analyses: Vec<Json> = Vec::new();
+        let analyze_one = |name: &str, pe_bytes: &[u8]| -> Result<Json, String> {
+            let a = analyze_module(name, pe_bytes, &global_va_map)?;
+            Ok(analysis_json(&a))
         };
+        let fallback_analysis = |name: &str, pe_bytes: &[u8]| -> Json {
+            let exports = parse_pe(pe_bytes)
+                .map(|pe| {
+                    pe.exports
+                        .iter()
+                        .map(|e| {
+                            obj(vec![
+                                ("key", Json::str(&export_key(e))),
+                                ("ordinal", Json::int(e.ordinal as i64)),
+                                ("rva", Json::int(e.rva as i64)),
+                                (
+                                    "name",
+                                    e.name
+                                        .as_ref()
+                                        .map(|n| Json::str(n))
+                                        .unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "forwarder",
+                                    e.forwarder
+                                        .as_ref()
+                                        .map(|f| Json::str(f))
+                                        .unwrap_or(Json::Null),
+                                ),
+                            ])
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            obj(vec![
+                ("module", Json::str(&name.to_lowercase())),
+                ("exports", Json::Arr(exports)),
+                ("owncode", obj(vec![])),
+                ("callsites", Json::Arr(vec![])),
+                ("thunk_map", obj(vec![])),
+                ("pdb", Json::Null),
+                ("n_funcs", Json::int(0)),
+            ])
+        };
+        for (i, (name, pe_bytes)) in modules.iter().enumerate() {
+            if i % 10 == 0 || i == modules.len() - 1 {
+                progress(&format!("module {}/{}: {}", i + 1, modules.len(), name));
+            }
+            match analyze_one(name, pe_bytes) {
+                Ok(a) => analyses.push(a),
+                Err(e) => {
+                    progress(&format!(
+                        "  WARNING {name}: analysis failed ({e:?}); exports marked unknown"
+                    ));
+                    analyses.push(fallback_analysis(name, pe_bytes));
+                }
+            }
+        }
+        for ex in &extras {
+            progress(&format!("extra module: {} ({})", ex.name, ex.origin));
+            match analyze_one(&ex.name, &ex.pe) {
+                Ok(a) => analyses.push(a),
+                Err(e) => {
+                    progress(&format!(
+                        "  WARNING {}: analysis failed ({e:?}); exports marked unknown",
+                        ex.name
+                    ));
+                    analyses.push(fallback_analysis(&ex.name, &ex.pe));
+                }
+            }
+        }
+        for ex in &caller_extras {
+            progress(&format!("caller module: {} ({})", ex.name, ex.origin));
+            match analyze_one(&ex.name, &ex.pe) {
+                Ok(a) => analyses.push(a),
+                Err(e) => {
+                    progress(&format!(
+                        "  WARNING {}: analysis failed ({e:?}); call sites skipped",
+                        ex.name
+                    ));
+                }
+            }
+        }
+        analyses
+    };
+    let mut analyses = build_analyses(progress);
+    rss_trace("analyses-built");
+    // Single-copy analyses (cycle 78): the renamed (layer) and
+    // unrenamed analyses differ only at the forwarder-rename
+    // positions, so retain ONE copy plus a positional rename
+    // patch and toggle it in place between the two states at
+    // consumer-cluster boundaries below.  Each retained copy
+    // was ~0.74GB of Json; the two states produced by toggling
+    // are exactly the two copies previously held side by side
+    // (unit-tested in infer::rename_patch_tests, and the full
+    // pipeline output is diffed over all 7,553 declarations).
+    // Default state is RENAMED; `apply_rename_patch(.., false)`
+    // switches to unrenamed for the evidence/data clusters and
+    // `apply_rename_patch(.., true)` switches back.
+    let layer_rename_map = crate::infer::forwarder_rename_map(&analyses);
+    let (mut rename_patch, renamed) =
+        crate::infer::build_rename_patch(&analyses, &layer_rename_map);
+    crate::infer::apply_rename_patch(&mut analyses, &rename_patch, true);
+    if std::env::var_os("WINCE_RSS_TRACE").is_some() {
+        eprintln!(
+            "rss[rename-patch] entries={} renamed={}",
+            rename_patch.len(),
+            renamed.len()
+        );
+    }
+    // Leave-one-source-out ablation (crate::loso): capture the
+    // held-out claims from the unstripped analyses, then remove
+    // input-strip sources from the analyses so no
+    // downstream consumer can see them.  Empty mask (default)
+    // strips nothing and captures nothing.
+    let loso_mask = &opts.loso_mask;
+    let masked = |name: &str| crate::loso::masked(loso_mask, name);
+    let loso_claims: Option<Json> = if loso_mask.is_empty() {
+        None
+    } else {
+        Some(crate::loso::claims_from_analyses(&analyses))
+    };
+    if !loso_mask.is_empty() {
+        progress(&format!(
+            "loso: masking evidence source(s): {}",
+            loso_mask.iter().cloned().collect::<Vec<_>>().join(",")
+        ));
+        crate::loso::strip_analyses(&mut analyses, loso_mask);
+        rename_patch.retain_after_strip(masked("callsites"), masked("owncode"));
+    }
     let (mut results, joint_stats) =
-        crate::infer::infer_signatures_with_stats_prerenamed(
-            &layer_analyses,
+        crate::infer::infer_signatures_with_stats_prerenamed_masked(
+            &analyses,
             &renamed,
             &resolutions,
             ce_version,
+            loso_mask,
         );
     rss_trace("infer-signatures+layer-analyses");
+    rss_trim();
     let cache_dir: Option<PathBuf> = opts.cache_dir.as_ref().map(PathBuf::from);
     let out_dir = opts.out_dir.as_str();
 
@@ -960,10 +1124,10 @@ pub fn run_inference(
         module_pes.into_iter().collect();
 
     let derive_internal = |tool: &str,
+                           cand: &std::collections::BTreeSet<String>,
                            results: &Json,
                            progress: &mut dyn FnMut(&str)|
      -> (Option<Json>, Json) {
-        let cand = candidate_modules(results, &layer_analyses, tool);
         let mods: Vec<(String, Vec<u8>)> = cand
             .iter()
             .filter_map(|c| module_pes_map.get(c).cloned())
@@ -987,6 +1151,12 @@ pub fn run_inference(
         } else {
             derive_ghidra_argc(&mods, cache_dir.as_deref(), progress)
         };
+        // Return derivation arenas to the OS before the next
+        // phase: in-process ghidra derivation grows the heap by
+        // >1GiB on a cold cache and glibc otherwise keeps those
+        // pages mapped alongside the RetDec child (whose own
+        // peak is near its 3GiB cap).
+        rss_trim();
         dsummary.set("candidates", Json::int(cand.len() as i64));
         if !dsummary.get("applied").map(|v| v.truthy()).unwrap_or(false) {
             return (None, dsummary);
@@ -997,14 +1167,47 @@ pub fn run_inference(
         )
     };
 
+    // Candidate sets are computed from the pre-agreement results
+    // and layer analyses (exactly as derivation consumed them
+    // before); then the analyses copy is released for the
+    // duration of internal derivation and rebuilt afterwards.
+    // Derivation conditions (tool binary, memory cap, timeout,
+    // selective name set, engine version) are untouched.
+    // Mirrors the branch below: a masked file path falls through
+    // to internal derivation when enabled (and not itself masked,
+    // which the same mask guarantees cannot both hold).
+    let derive_ghidra_internal = opts.internal_ghidra && !masked("ghidra");
+    let derive_retdec_internal =
+        opts.retdec_argc_path.is_none() && opts.internal_retdec && !masked("retdec");
+    let ghidra_cand = if derive_ghidra_internal {
+        candidate_modules(&results, &analyses, "ghidra")
+    } else {
+        std::collections::BTreeSet::new()
+    };
+    let retdec_cand = if derive_retdec_internal {
+        candidate_modules(&results, &analyses, "retdec")
+    } else {
+        std::collections::BTreeSet::new()
+    };
+    let release_analyses = derive_ghidra_internal || derive_retdec_internal;
+    if release_analyses {
+        drop(std::mem::take(&mut analyses));
+        rss_trim();
+        rss_trace("pre-decompiler-released");
+    }
+
     let mut ghidra_internal_summary: Option<Json> = None;
     let mut ghidra_argc_preload: Option<Json> = None;
-    if let Some(path) = &opts.ghidra_argc_path {
+    if let Some(path) = opts
+        .ghidra_argc_path
+        .as_ref()
+        .filter(|_| !masked("ghidra"))
+    {
         let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let doc = Json::parse(&text).map_err(|e| e.to_string())?;
         ghidra_argc_preload = Some(rename_layer_map_keys(&doc, &layer_rename_map));
-    } else if opts.internal_ghidra {
-        let (amap, dsummary) = derive_internal("ghidra", &results, progress);
+    } else if opts.internal_ghidra && !masked("ghidra") {
+        let (amap, dsummary) = derive_internal("ghidra", &ghidra_cand, &results, progress);
         ghidra_argc_preload = amap;
         ghidra_internal_summary = Some(dsummary);
     }
@@ -1026,23 +1229,41 @@ pub fn run_inference(
     let mut retdec_changes: Vec<Json> = Vec::new();
     let mut retdec_internal_summary: Option<Json> = None;
     let mut retdec_argc: Option<Json> = None;
-    if opts.retdec_argc_path.is_none() && opts.internal_retdec {
-        let (amap, dsummary) = derive_internal("retdec", &results, progress);
+    if opts.retdec_argc_path.is_none() && opts.internal_retdec && !masked("retdec") {
+        let (amap, dsummary) = derive_internal("retdec", &retdec_cand, &results, progress);
         if !dsummary.get("applied").map(|v| v.truthy()).unwrap_or(false) {
             retdec_summary = dsummary.clone();
         }
         retdec_argc = amap;
         retdec_internal_summary = Some(dsummary);
     }
-    if let Some(path) = &opts.retdec_argc_path {
+    if let Some(path) = opts
+        .retdec_argc_path
+        .as_ref()
+        .filter(|_| !masked("retdec"))
+    {
         let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let doc = Json::parse(&text).map_err(|e| e.to_string())?;
         retdec_argc = Some(rename_layer_map_keys(&doc, &layer_rename_map));
     }
+    if release_analyses {
+        // Deterministic rebuild of the released analyses (same
+        // builder, same rename, same LOSO strip as the first
+        // build); agreement layers below consume them as before.
+        analyses = build_analyses(&mut |_| {});
+        let (patch, _) = crate::infer::build_rename_patch(&analyses, &layer_rename_map);
+        rename_patch = patch;
+        crate::infer::apply_rename_patch(&mut analyses, &rename_patch, true);
+        if !loso_mask.is_empty() {
+            crate::loso::strip_analyses(&mut analyses, loso_mask);
+            rename_patch.retain_after_strip(masked("callsites"), masked("owncode"));
+        }
+        rss_trace("analyses-rebuilt");
+    }
     if let Some(retdec_map) = &retdec_argc {
         retdec_changes = apply_retdec_agreement_rule(
             &mut results,
-            &layer_analyses,
+            &analyses,
             retdec_map,
             ghidra_argc_preload.as_ref(),
             Some(&measured_argc),
@@ -1085,7 +1306,7 @@ pub fn run_inference(
     if let Some(preload) = ghidra_argc_preload {
         ghidra_changes = apply_ghidra_agreement_rule(
             &mut results,
-            &layer_analyses,
+            &analyses,
             &preload,
             "V1",
             Some(&measured_argc),
@@ -1120,7 +1341,7 @@ pub fn run_inference(
     if let (Some(retdec_map), Some(ghidra_map)) = (&retdec_argc, &ghidra_argc) {
         layer_agreement_changes = apply_ghidra_retdec_agreement_rule(
             &mut results,
-            &layer_analyses,
+            &analyses,
             ghidra_map,
             retdec_map,
             Some(&measured_argc),
@@ -1238,6 +1459,7 @@ pub fn run_inference(
         }
         set
     };
+    crate::infer::apply_rename_patch(&mut analyses, &rename_patch, false); // -> unrenamed
     let jt_set = jt_exclude(&analyses);
     let jt_guarded = jt_set
         .iter()
@@ -1249,12 +1471,16 @@ pub fn run_inference(
                 == Some("none")
         })
         .count();
-    let twin_transfer_2_changes = apply_twin_transfer_rule(
-        &mut results,
-        Some(&jt_set),
-        Some("round22:twin-transfer-post-qemu"),
-        None,
-    );
+    let twin_transfer_2_changes = if masked("twin") {
+        Vec::new()
+    } else {
+        apply_twin_transfer_rule(
+            &mut results,
+            Some(&jt_set),
+            Some("round22:twin-transfer-post-qemu"),
+            None,
+        )
+    };
     let twin_transfer_2_summary = obj(vec![
         ("applied", Json::Bool(true)),
         ("changes", Json::int(twin_transfer_2_changes.len() as i64)),
@@ -1266,7 +1492,11 @@ pub fn run_inference(
     ));
     write_changes(out_dir, "twin-transfer-2-changes.json", &twin_transfer_2_changes);
 
-    let placeholder_changes = apply_placeholder_twin_transfer(&mut results);
+    let placeholder_changes = if masked("twin") {
+        Vec::new()
+    } else {
+        apply_placeholder_twin_transfer(&mut results)
+    };
     let placeholder_summary = applied_changes(&placeholder_changes);
     let _ = &placeholder_summary;
     progress(&format!(
@@ -1279,12 +1509,13 @@ pub fn run_inference(
         &placeholder_changes,
     );
 
+    crate::infer::apply_rename_patch(&mut analyses, &rename_patch, true); // -> renamed
     let mut slot_passthrough_summary = not_applied();
     let mut slot_passthrough_changes: Vec<Json> = Vec::new();
     match load_slot_passthrough(opts.qemu_slot_passthrough_path.as_deref()) {
         Ok(entries) => {
             slot_passthrough_changes =
-                apply_slot_passthrough_to_results(&mut results, &layer_analyses, &entries);
+                apply_slot_passthrough_to_results(&mut results, &analyses, &entries);
             slot_passthrough_summary = obj(vec![
                 ("applied", Json::Bool(true)),
                 ("changes", Json::int(slot_passthrough_changes.len() as i64)),
@@ -1409,6 +1640,8 @@ pub fn run_inference(
         ));
     }
 
+    crate::infer::apply_rename_patch(&mut analyses, &rename_patch, false); // -> unrenamed
+    rss_trace("late-pre-proto-correct");
     // proto-correct / transfer-read
     let mut proto_correct_summary = not_applied();
     let mut proto_correct_changes: Vec<Json> = Vec::new();
@@ -1465,8 +1698,11 @@ pub fn run_inference(
             );
             verdicts.insert((module.to_lowercase(), name.clone()), v);
         }
-        let (changes, stats, _blocked) =
-            apply_transfer_read_corrections(&mut results, &tr_evidence, &verdicts);
+        let (changes, stats, _blocked) = if masked("owncode") {
+            (Vec::new(), obj(vec![]), Vec::new())
+        } else {
+            apply_transfer_read_corrections(&mut results, &tr_evidence, &verdicts)
+        };
         transfer_read_changes = changes;
         transfer_read_summary = obj(vec![
             ("applied", Json::Bool(true)),
@@ -1494,6 +1730,7 @@ pub fn run_inference(
         ));
     }
 
+    crate::infer::apply_rename_patch(&mut analyses, &rename_patch, true); // -> renamed
     // round9 fixpoint
     let mut round9_fixpoint_summary = not_applied();
     let mut round9_fixpoint_changes: Vec<Json> = Vec::new();
@@ -1504,7 +1741,7 @@ pub fn run_inference(
             if let Some(retdec_map) = &retdec_argc {
                 round_changes.extend(apply_retdec_agreement_rule(
                     &mut results,
-                    &layer_analyses,
+                    &analyses,
                     retdec_map,
                     ghidra_argc.as_ref(),
                     Some(&measured_argc),
@@ -1514,19 +1751,21 @@ pub fn run_inference(
             if let Some(ghidra_map) = &ghidra_argc {
                 round_changes.extend(apply_ghidra_agreement_rule(
                     &mut results,
-                    &layer_analyses,
+                    &analyses,
                     ghidra_map,
                     "V1",
                     Some(&measured_argc),
                     &round9_veto,
                 ));
             }
-            round_changes.extend(apply_forwarder_propagation_promotion(
-                &mut results,
-                &layer_analyses,
-                &round9_veto,
-                &HashSet::new(),
-            ));
+            if !masked("twin") {
+                round_changes.extend(apply_forwarder_propagation_promotion(
+                    &mut results,
+                    &analyses,
+                    &round9_veto,
+                    &HashSet::new(),
+                ));
+            }
             rounds += 1;
             let n = round_changes.len();
             round9_fixpoint_changes.extend(round_changes);
@@ -1547,6 +1786,8 @@ pub fn run_inference(
     }
 
     // data-export reclassification
+    crate::infer::apply_rename_patch(&mut analyses, &rename_patch, false); // -> unrenamed
+    rss_trace("late-post-transfer-read");
     let mut qemu_data_summary = not_applied();
     let mut data_report = obj(vec![]);
     {
@@ -1565,7 +1806,8 @@ pub fn run_inference(
             }
         }
         let sections = sections_by_module(&modules, progress, "data-export");
-        let (section_data, held) = classify_data_exports(&flat_rows, &sections);
+        let (section_data, held) =
+            classify_data_exports(&flat_rows, &sections, &modules);
         data_report = obj(vec![
             ("section_data", Json::Arr(section_data.clone())),
             ("unmapped", Json::Arr(held.clone())),
@@ -1621,17 +1863,25 @@ pub fn run_inference(
     // round10
     let mut round10_summaries = obj(vec![]);
     {
-        let nand_changes = apply_nand_consensus_promotion(
-            &mut results,
-            &HashSet::new(),
-            ghidra_argc.as_ref(),
-        );
+        let nand_changes = if masked("twin") {
+            Vec::new()
+        } else {
+            apply_nand_consensus_promotion(
+                &mut results,
+                &HashSet::new(),
+                ghidra_argc.as_ref(),
+            )
+        };
         round10_summaries.set("nand_consensus", applied_changes(&nand_changes));
         progress(&format!(
             "round10-nand: {} promotions",
             nand_changes.len()
         ));
-        let demangle_changes = apply_demangle_rule(&mut results);
+        let demangle_changes = if masked("demangle") {
+            Vec::new()
+        } else {
+            apply_demangle_rule(&mut results)
+        };
         round10_summaries.set("msvc_demangle", applied_changes(&demangle_changes));
         progress(&format!(
             "round10-demangle: {} promotions",
@@ -1657,8 +1907,11 @@ pub fn run_inference(
             lane_changes.len(),
             lane_held.len()
         ));
-        let alias_report =
-            apply_alias_adjudication(&mut results, &build_alias_groups(&analyses));
+        let alias_report = if masked("twin") {
+            obj(vec![])
+        } else {
+            apply_alias_adjudication(&mut results, &build_alias_groups(&analyses))
+        };
         let alias_changes: i64 = alias_report
             .get("verdicts")
             .and_then(|v| v.as_arr())
@@ -1721,11 +1974,15 @@ pub fn run_inference(
         write_changes(out_dir, "round10-deref-changes.json", &deref_changes);
     }
 
+    rss_trace("late-pre-round11");
     // round11
     let mut round11_summaries = obj(vec![]);
     {
-        let (twin_changes, twin_held) =
-            apply_twin_agreement_promotion(&mut results, &analyses);
+        let (twin_changes, twin_held) = if masked("twin") {
+            (Vec::new(), Vec::new())
+        } else {
+            apply_twin_agreement_promotion(&mut results, &analyses)
+        };
         round11_summaries.set(
             "twin_agreement",
             obj(vec![
@@ -1750,6 +2007,7 @@ pub fn run_inference(
         );
     }
 
+    crate::infer::apply_rename_patch(&mut analyses, &rename_patch, true); // -> renamed
     // round12 (run twice: before/after twin-owncode)
     let run_round12 = |results: &mut Json,
                        suffix: &str,
@@ -1759,48 +2017,68 @@ pub fn run_inference(
         let mut summaries = obj(vec![]);
         let ic_changes = apply_internal_callee_rule(
             results,
-            &layer_analyses,
+            &analyses,
             Some(&measured_argc),
             &round9_veto,
         );
+        rss_trace(&format!("r12{suffix}-after-ic"));
         let cz_changes = apply_internal_callee_confirm_zero(
             results,
-            &layer_analyses,
+            &analyses,
             ghidra_argc.as_ref(),
             Some(&measured_argc),
             &round9_veto,
         );
-        let st_changes = apply_setup_tailcall_rewrite(
-            results,
-            &layer_analyses,
-            ghidra_argc.as_ref(),
-            retdec_argc.as_ref(),
-            Some(&measured_argc),
-            &round9_veto,
-        );
-        let prop_changes = apply_forwarder_propagation_promotion(
-            results,
-            &layer_analyses,
-            &round9_veto,
-            &HashSet::new(),
-        );
+        // Setup-tailcall constituents: own-body setup record +
+        // ghidra agreement (both body evidence; not caller
+        // evidence despite the tag name).  Explicit gate
+        // (cycle 69, W4); forwarder copies are twin transfer
+        // and are suppressed under a twin mask.
+        rss_trace(&format!("r12{suffix}-after-cz"));
+        let st_changes = if masked("owncode") || masked("ghidra") {
+            Vec::new()
+        } else {
+            apply_setup_tailcall_rewrite(
+                results,
+                &analyses,
+                ghidra_argc.as_ref(),
+                retdec_argc.as_ref(),
+                Some(&measured_argc),
+                &round9_veto,
+                !masked("twin"),
+            )
+        };
+        rss_trace(&format!("r12{suffix}-after-st"));
+        let prop_changes = if masked("twin") {
+            Vec::new()
+        } else {
+            apply_forwarder_propagation_promotion(
+                results,
+                &analyses,
+                &round9_veto,
+                &HashSet::new(),
+            )
+        };
+        rss_trace(&format!("r12{suffix}-after-prop"));
         let argc_correct_changes = apply_internal_callee_argc_correction(
             results,
-            &layer_analyses,
+            &analyses,
             ghidra_argc.as_ref(),
             retdec_argc.as_ref(),
             Some(&measured_argc),
             &round9_veto,
         );
+        rss_trace(&format!("r12{suffix}-after-argc-correct"));
         let argc_correct_med_changes = apply_internal_callee_argc_correction_medium(
             results,
-            &layer_analyses,
+            &analyses,
             ghidra_argc.as_ref(),
             retdec_argc.as_ref(),
             Some(&measured_argc),
             Some(&qemu_pass_argc),
             &round9_veto,
         );
+        rss_trace(&format!("r12{suffix}-after-argc-correct-med"));
         summaries.set("internal_callee", applied_changes(&ic_changes));
         summaries.set(
             "internal_callee_confirm_zero",
@@ -1816,13 +2094,18 @@ pub fn run_inference(
             "internal_callee_argc_correct_medium",
             applied_changes(&argc_correct_med_changes),
         );
-        let jt_changes = apply_jumpthrough_forwarding(
-            results,
-            &layer_analyses,
-            Some(&measured_argc),
-            &round9_veto,
-        );
+        let jt_changes = if masked("twin") {
+            Vec::new()
+        } else {
+            apply_jumpthrough_forwarding(
+                results,
+                &analyses,
+                Some(&measured_argc),
+                &round9_veto,
+            )
+        };
         summaries.set("jumpthrough_forwarding", applied_changes(&jt_changes));
+        rss_trace(&format!("r12{suffix}-after-jt"));
         progress(&format!(
             "{label}-internal-callee: {} promotions",
             ic_changes.len()
@@ -1890,6 +2173,7 @@ pub fn run_inference(
         );
         summaries
     };
+    rss_trace("late-pre-round12");
     let round12_summaries = run_round12(&mut results, "", "round12", progress);
 
     let r12_left: BTreeSet<(String, String)> = jt_set
@@ -1903,7 +2187,7 @@ pub fn run_inference(
         })
         .cloned()
         .collect();
-    let r12_recovery_changes = if !r12_left.is_empty() {
+    let r12_recovery_changes = if !r12_left.is_empty() && !masked("twin") {
         apply_twin_transfer_rule(
             &mut results,
             None,
@@ -1925,6 +2209,7 @@ pub fn run_inference(
         r12_left.len()
     ));
     write_changes(out_dir, "r12-recovery-changes.json", &r12_recovery_changes);
+    rss_trace("late-post-r12-recovery");
 
     let rule_e_n: i64 = results
         .fields()
@@ -1938,6 +2223,7 @@ pub fn run_inference(
         ("changes", Json::int(rule_e_n)),
     ]);
 
+    rss_trace("late-pre-tier-floor");
     let mut tier_floor_summary = not_applied();
     let mut tier_floor_changes: Vec<Json> = Vec::new();
     {
@@ -1948,7 +2234,7 @@ pub fn run_inference(
             .collect();
         let (changes, _held, stats) = apply_tier_floor_corrections(
             &mut results,
-            &layer_analyses,
+            &analyses,
             &corrections,
             retdec_argc.as_ref(),
             ghidra_argc.as_ref(),
@@ -1983,7 +2269,7 @@ pub fn run_inference(
         Some(path) => match load_qemu_split(path) {
             Ok(rows) => {
                 let (changes, stats) =
-                    apply_qemu_split_adjudication(&mut results, &rows, &layer_analyses);
+                    apply_qemu_split_adjudication(&mut results, &rows, &analyses);
                 qemu_split_changes = changes;
                 qemu_split_summary = obj(vec![
                     ("applied", Json::Bool(true)),
@@ -2011,8 +2297,12 @@ pub fn run_inference(
         },
     }
 
-    let twin_owncode_changes =
-        apply_twin_owncode_agreement_rule(&mut results, &layer_analyses);
+    rss_trace("late-pre-twin-layers");
+    let twin_owncode_changes = if masked("twin") {
+        Vec::new()
+    } else {
+        apply_twin_owncode_agreement_rule(&mut results, &analyses)
+    };
     let twin_owncode_summary = applied_changes(&twin_owncode_changes);
     progress(&format!(
         "round22-twin-owncode: {} promotions",
@@ -2027,7 +2317,11 @@ pub fn run_inference(
     let round12_rerun_summaries =
         run_round12(&mut results, "-rerun", "round12-rerun", progress);
 
-    let twin_type_changes = apply_twin_type_transfer_rule(&mut results, &layer_analyses);
+    let twin_type_changes = if masked("twin") {
+        Vec::new()
+    } else {
+        apply_twin_type_transfer_rule(&mut results, &analyses)
+    };
     let twin_type_summary = applied_changes(&twin_type_changes);
     progress(&format!(
         "round22-twin-type: {} transfers",
@@ -2039,8 +2333,11 @@ pub fn run_inference(
         &twin_type_changes,
     );
 
-    let twin_jumpthrough_changes =
-        apply_twin_jumpthrough_adjudication_rule(&mut results, &layer_analyses);
+    let twin_jumpthrough_changes = if masked("twin") {
+        Vec::new()
+    } else {
+        apply_twin_jumpthrough_adjudication_rule(&mut results, &analyses)
+    };
     let twin_jumpthrough_summary = applied_changes(&twin_jumpthrough_changes);
     progress(&format!(
         "round23-twin-jumpthrough: {} promotions",
@@ -2052,15 +2349,23 @@ pub fn run_inference(
         &twin_jumpthrough_changes,
     );
 
-    let twin_ceiling_changes = apply_twin_body_ceiling(&mut results, &analyses);
+    crate::infer::apply_rename_patch(&mut analyses, &rename_patch, false); // -> unrenamed
+    let twin_ceiling_changes = if masked("twin") {
+        Vec::new()
+    } else {
+        apply_twin_body_ceiling(&mut results, &analyses)
+    };
     let twin_ceiling_summary = applied_changes(&twin_ceiling_changes);
     progress(&format!(
         "round24-twin-ceiling: {} caps",
         twin_ceiling_changes.len()
     ));
     let r24_sections = sections_by_module(&modules, progress, "round24-mangled-data");
-    let mangled_data_changes =
-        apply_mangled_data_reclassification(&mut results, &analyses, &r24_sections);
+    let mangled_data_changes = if masked("demangle") {
+        Vec::new()
+    } else {
+        apply_mangled_data_reclassification(&mut results, &analyses, &r24_sections)
+    };
     let mangled_data_summary = applied_changes(&mangled_data_changes);
     progress(&format!(
         "round24-mangled-data: {} reclassified",
@@ -2092,6 +2397,7 @@ pub fn run_inference(
     );
 
     // ROM module Mods shared by trap/dynreg/dispatch/round30/stub/fw.
+    rss_trace("late-pre-rom-mods");
     let rom_mods: Vec<Mod> = modules
         .iter()
         .filter_map(|(name, pe_bytes)| Mod::new(name.clone(), pe_bytes.clone()))
@@ -2099,7 +2405,11 @@ pub fn run_inference(
     let trap_drv = crate::trap::derive_from_mods(&rom_mods);
 
     let (trap_dispatch_changes, trap_dispatch_held, trap_dispatch_summary) =
-        crate::trap::apply_trap_dispatch_derived(&mut results, &rom_mods, &trap_drv);
+        if masked("contract") || masked("owncode") {
+            (Vec::new(), Vec::new(), not_applied())
+        } else {
+            crate::trap::apply_trap_dispatch_derived(&mut results, &rom_mods, &trap_drv)
+        };
     progress(&format!(
         "round27-trap-dispatch: {} adoptions",
         trap_dispatch_changes.len()
@@ -2116,7 +2426,9 @@ pub fn run_inference(
     );
 
     let (dynamic_registration_changes, dynamic_registration_held, dynamic_registration_summary) =
-        if opts.apply_dynamic_registration {
+        if masked("contract") || masked("owncode") {
+            (Vec::new(), Vec::new(), not_applied())
+        } else if opts.apply_dynamic_registration {
             match &opts.dynamic_registration_evidence {
                 Some(path) => {
                     let doc = load_doc(Some(path), "dynamic-registration")
@@ -2236,6 +2548,7 @@ pub fn run_inference(
         ]);
     }
 
+    rss_trace("late-post-dynreg");
     let jt_set_3 = jt_exclude(&analyses);
     let jt_guarded_3 = jt_set_3
         .iter()
@@ -2247,12 +2560,16 @@ pub fn run_inference(
                 == Some("none")
         })
         .count();
-    let twin_transfer_3_changes = apply_twin_transfer_rule(
-        &mut results,
-        Some(&jt_set_3),
-        Some("round26:twin-transfer-post-qemu-2"),
-        None,
-    );
+    let twin_transfer_3_changes = if masked("twin") {
+        Vec::new()
+    } else {
+        apply_twin_transfer_rule(
+            &mut results,
+            Some(&jt_set_3),
+            Some("round26:twin-transfer-post-qemu-2"),
+            None,
+        )
+    };
     let twin_transfer_3_summary = obj(vec![
         ("applied", Json::Bool(true)),
         ("changes", Json::int(twin_transfer_3_changes.len() as i64)),
@@ -2269,7 +2586,11 @@ pub fn run_inference(
             let calls = load_qemu_pass_calls(Some(path))
                 .map_err(|e| e.message().to_string())?;
             let verified = build_qemu_pass_verified(&calls, &results);
-            apply_measured_twin_promotion(&mut results, &verified, &HashSet::new())
+            if masked("twin") {
+                Vec::new()
+            } else {
+                apply_measured_twin_promotion(&mut results, &verified, &HashSet::new())
+            }
         }
         _ => Vec::new(),
     };
@@ -2307,7 +2628,12 @@ pub fn run_inference(
         }
     }
 
-    let cxx_demangle_changes = apply_demangle_adjudication(&mut results);
+    rss_trace("late-pre-cxx-demangle");
+    let cxx_demangle_changes = if masked("demangle") {
+        Vec::new()
+    } else {
+        apply_demangle_adjudication(&mut results)
+    };
     let cxx_demangle_summary = applied_changes(&cxx_demangle_changes);
     progress(&format!(
         "round25-cxx-demangle: {} adjudicated",
@@ -2319,7 +2645,11 @@ pub fn run_inference(
         &cxx_demangle_changes,
     );
 
-    let wrapper_shift_changes = apply_wrapper_shift_demangle(&mut results, &analyses);
+    let wrapper_shift_changes = if masked("demangle") {
+        Vec::new()
+    } else {
+        apply_wrapper_shift_demangle(&mut results, &analyses)
+    };
     let wrapper_shift_summary = applied_changes(&wrapper_shift_changes);
     progress(&format!(
         "round26-wrapper-shift: {} adjudicated",
@@ -2370,25 +2700,44 @@ pub fn run_inference(
         }
     }
 
+    rss_trace("late-pre-dispatch");
     // dispatch / round30 / stub operate on the Results type.
     let owncode_map_analyses = owncode_map_from_analyses(&analyses);
+    crate::infer::apply_rename_patch(&mut analyses, &rename_patch, true); // -> renamed
     let mut results_typed = Results::from_json(&results);
     let (mut dispatch_argc_changes, mut dispatch_argc_held, dispatch_argc_summary) =
-        crate::dispatch::apply_dispatch_info_zero(&mut results_typed, &rom_mods);
+        if masked("contract") || masked("owncode") {
+            (Vec::new(), Vec::new(), not_applied())
+        } else {
+            crate::dispatch::apply_dispatch_info_zero(&mut results_typed, &rom_mods)
+        };
+    // Forwarded-identity constituents are trap dispatch table
+    // (contract) + wrapper/impl body (owncode) + same-name donor
+    // types (twin); gate on all three like the sibling dispatch
+    // layers (cycle 69, W4: twin-only gating leaked through a
+    // contract mask).
     let (fwd_changes, fwd_held, dispatch_forwarded_summary) =
-        crate::dispatch::apply_forwarded_identity(
-            &mut results_typed,
-            &owncode_map_analyses,
-            &rom_mods,
-        );
+        if masked("contract") || masked("owncode") || masked("twin") {
+            (Vec::new(), Vec::new(), not_applied())
+        } else {
+            crate::dispatch::apply_forwarded_identity(
+                &mut results_typed,
+                &owncode_map_analyses,
+                &rom_mods,
+            )
+        };
     dispatch_argc_changes.extend(fwd_changes);
     dispatch_argc_held.extend(fwd_held);
     let (vt_changes, vt_held, dispatch_vtable_summary) =
-        crate::dispatch::apply_vtable_slot_arity(
-            &mut results_typed,
-            &owncode_map_analyses,
-            &rom_mods,
-        );
+        if masked("contract") || masked("owncode") {
+            (Vec::new(), Vec::new(), not_applied())
+        } else {
+            crate::dispatch::apply_vtable_slot_arity(
+                &mut results_typed,
+                &owncode_map_analyses,
+                &rom_mods,
+            )
+        };
     dispatch_argc_changes.extend(vt_changes);
     dispatch_argc_held.extend(vt_held);
     progress(&format!(
@@ -2410,13 +2759,17 @@ pub fn run_inference(
         };
     let mut results_typed = Results::from_json(&results);
     let (wf_changes, wf_held, zt_changes, zt_held, r30_summary) =
-        crate::round30::apply_round30_shared_trap(
-            &mut results_typed,
-            &rom_mods,
-            opts.apply_wrapper_forward_argc,
-            opts.apply_zeroarg_twin,
-            &zeroarg_evidence,
-        );
+        if masked("contract") || masked("twin") || masked("owncode") {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), obj(vec![]))
+        } else {
+            crate::round30::apply_round30_shared_trap(
+                &mut results_typed,
+                &rom_mods,
+                opts.apply_wrapper_forward_argc,
+                opts.apply_zeroarg_twin,
+                &zeroarg_evidence,
+            )
+        };
     results = results_typed.to_json();
     let wrapper_forward_summary = r30_summary
         .get("wrapper_forward_argc")
@@ -2440,7 +2793,15 @@ pub fn run_inference(
 
     let mut results_typed = Results::from_json(&results);
     let (stub_impl_changes, stub_impl_held, stub_impl_summary) =
-        crate::stub_impl::apply_stub_impl(&mut results_typed, &rom_mods);
+        if masked("contract") || masked("owncode") {
+            (Vec::new(), Vec::new(), not_applied())
+        } else {
+            crate::stub_impl::apply_stub_impl_masked(
+                &mut results_typed,
+                &rom_mods,
+                !masked("twin"),
+            )
+        };
     results = results_typed.to_json();
     progress(&format!(
         "stub-impl: {} adoptions, {} held",
@@ -2450,10 +2811,10 @@ pub fn run_inference(
     write_changes(out_dir, "stub-impl-changes.json", &stub_impl_changes);
     write_changes(out_dir, "stub-impl-held.json", &stub_impl_held);
 
-    drop(analyses);
+    rss_trace("late-pre-drop-analyses");
     rss_trim();
     let (cs_changes, cs_held, callsite_consensus_summary) =
-        apply_callsite_consensus(&mut results, &layer_analyses);
+        apply_callsite_consensus(&mut results, &analyses);
     progress(&format!(
         "callsite-consensus: {} promotions, {} held",
         cs_changes.len(),
@@ -2475,23 +2836,27 @@ pub fn run_inference(
             module_pe.push((ex.name.to_lowercase(), ex.pe.clone()));
         }
     }
-    // PE bytes now live only in module_pe; drop the ROM image,
-    // module list and extras (each held its own PE copies).
+    // PE bytes now live only in module_pe; drop the module list
+    // and extras (each held its own PE copies; the ROM image was
+    // already dropped right after the global VA map was built).
     drop(extras);
     drop(caller_extras);
     drop(all_extras);
     drop(modules);
-    drop(rom);
     rss_trim();
     rss_trace("pre-pseudo");
     let (pseudo_dynamic_changes, pseudo_dynamic_summary, pseudo_detail) =
-        crate::pseudo::apply_pseudo_dynamic(
-            &mut results,
-            &layer_analyses,
-            &module_pe,
-            cache_dir.as_deref(),
-            progress,
-        );
+        if masked("pseudo") || masked("owncode") {
+            (Vec::new(), not_applied(), Vec::new())
+        } else {
+            crate::pseudo::apply_pseudo_dynamic(
+                &mut results,
+                &analyses,
+                &module_pe,
+                cache_dir.as_deref(),
+                progress,
+            )
+        };
     progress(&format!(
         "pseudo-dynamic: {} lifts ({} candidates, {} observed)",
         pseudo_dynamic_summary
@@ -2519,15 +2884,20 @@ pub fn run_inference(
         false,
     );
 
+    rss_trace("late-pre-pseudo-zero");
     // pseudo-zero
-    let owncode_map_layer = owncode_map_from_analyses(&layer_analyses);
+    let owncode_map_layer = owncode_map_from_analyses(&analyses);
     let mut results_typed = Results::from_json(&results);
     let (pz_changes, pz_held, pseudo_zero_summary) =
-        crate::dispatch::apply_pseudo_zero_correction(
-            &mut results_typed,
-            &owncode_map_layer,
-            &pseudo_detail,
-        );
+        if masked("pseudo") || masked("owncode") {
+            (Vec::new(), Vec::new(), not_applied())
+        } else {
+            crate::dispatch::apply_pseudo_zero_correction(
+                &mut results_typed,
+                &owncode_map_layer,
+                &pseudo_detail,
+            )
+        };
     results = results_typed.to_json();
     progress(&format!(
         "pseudo-zero-correct: {} corrections, {} held",
@@ -2542,7 +2912,78 @@ pub fn run_inference(
         .iter()
         .filter_map(|(name, pe_bytes)| Mod::new(name.clone(), pe_bytes.clone()))
         .collect();
-    let fw_callsites = fw_callsites_from_analyses(&layer_analyses);
+    // Return typing from typed consumer positions first, so
+    // the consumer types it reads are not flow-derived in the
+    // same pass; the argument-flow rules below can then use
+    // the newly typed producers.
+    let return_flow_changes = apply_return_flow_typing(&mut results, &analyses);
+    progress(&format!(
+        "return-flow-typing: {} returns typed",
+        return_flow_changes.len()
+    ));
+    write_changes(out_dir, "return-flow-typing-changes.json", &return_flow_changes);
+    // Handle-argument typing from HANDLE-producer flow (needs
+    // the callsite analyses; twin reconciliation afterwards
+    // spreads the specific type to the twin copy).
+    let handle_arg_changes = apply_handle_arg_flow(&mut results, &analyses);
+    progress(&format!(
+        "handle-arg-flow: {} argument positions typed",
+        handle_arg_changes.len()
+    ));
+    write_changes(out_dir, "handle-arg-flow-changes.json", &handle_arg_changes);
+    // BOOL-argument second witnesses that need the analyses:
+    // BOOL-producer return flow and forwarding-target body.
+    let bool_arg_flow_changes = apply_bool_arg_flow(&mut results, &analyses);
+    progress(&format!(
+        "bool-arg-flow: {} argument positions typed",
+        bool_arg_flow_changes.len()
+    ));
+    write_changes(out_dir, "bool-arg-flow-changes.json", &bool_arg_flow_changes);
+    let bool_forward_changes =
+        apply_bool_forward_witness(&mut results, &analyses);
+    progress(&format!(
+        "bool-forward-witness: {} argument positions typed",
+        bool_forward_changes.len()
+    ));
+    write_changes(
+        out_dir,
+        "bool-forward-witness-changes.json",
+        &bool_forward_changes,
+    );
+    // 64-bit width typing (DOUBLE/LONGLONG/ULONGLONG return
+    // slots and folded argument pairs; see
+    // infer::apply_width_types).  Needs both body-shape
+    // (owncode) and caller pair-consumption (callsites)
+    // witnesses, so it is disabled when either source is
+    // masked.  Before twin reconciliation so twins spread
+    // the typed slot.
+    let width_type_changes = if masked("owncode") || masked("callsites") {
+        Vec::new()
+    } else {
+        crate::infer::apply_width_types(&mut results, &analyses)
+    };
+    progress(&format!(
+        "width-types: {} slots typed",
+        width_type_changes.len()
+    ));
+    write_changes(out_dir, "width-types-changes.json", &width_type_changes);
+    // Original-evidence anchors (R5 stages 1-2, record only):
+    // index built from the post-LOSO-strip analyses; attached
+    // after every layer, before inference.json is written.
+    // No consumer reads them.
+    rss_trace("late-post-width-types");
+    rss_trace("late-pre-anchor-index");
+    let anchor_index = crate::anchors::build_index(&analyses);
+    // fw_callsites/ghidra map are built only after the anchor
+    // index (cycle 103): both derive from `analyses`, and
+    // building the ~145MB callsite copy first made it coexist
+    // with the anchor-index transient at the parent peak.
+    // Neither is read by the return/handle/bool/width layers
+    // above; first use is FwInputs below.  Order of derivation
+    // only -- inputs and outputs are unchanged.
+    rss_trace("late-pre-fw-callsites");
+    let fw_callsites = fw_callsites_from_analyses(&analyses);
+    rss_trace("late-post-fw-callsites");
     let ghidra_map_typed: Option<HashMap<String, HashMap<String, Json>>> =
         ghidra_argc.as_ref().map(|g| {
             g.fields()
@@ -2559,45 +3000,8 @@ pub fn run_inference(
                 })
                 .collect()
         });
-    // Return typing from typed consumer positions first, so
-    // the consumer types it reads are not flow-derived in the
-    // same pass; the argument-flow rules below can then use
-    // the newly typed producers.
-    let return_flow_changes = apply_return_flow_typing(&mut results, &layer_analyses);
-    progress(&format!(
-        "return-flow-typing: {} returns typed",
-        return_flow_changes.len()
-    ));
-    write_changes(out_dir, "return-flow-typing-changes.json", &return_flow_changes);
-    // Handle-argument typing from HANDLE-producer flow (needs
-    // the callsite analyses; twin reconciliation afterwards
-    // spreads the specific type to the twin copy).
-    let handle_arg_changes = apply_handle_arg_flow(&mut results, &layer_analyses);
-    progress(&format!(
-        "handle-arg-flow: {} argument positions typed",
-        handle_arg_changes.len()
-    ));
-    write_changes(out_dir, "handle-arg-flow-changes.json", &handle_arg_changes);
-    // BOOL-argument second witnesses that need the analyses:
-    // BOOL-producer return flow and forwarding-target body.
-    let bool_arg_flow_changes = apply_bool_arg_flow(&mut results, &layer_analyses);
-    progress(&format!(
-        "bool-arg-flow: {} argument positions typed",
-        bool_arg_flow_changes.len()
-    ));
-    write_changes(out_dir, "bool-arg-flow-changes.json", &bool_arg_flow_changes);
-    let bool_forward_changes =
-        apply_bool_forward_witness(&mut results, &layer_analyses);
-    progress(&format!(
-        "bool-forward-witness: {} argument positions typed",
-        bool_forward_changes.len()
-    ));
-    write_changes(
-        out_dir,
-        "bool-forward-witness-changes.json",
-        &bool_forward_changes,
-    );
-    drop(layer_analyses);
+    rss_trace("late-post-ghidra-map");
+    drop(analyses);
     rss_trim();
     rss_trace("pre-fw");
     let fw_inputs = FwInputs {
@@ -2607,6 +3011,7 @@ pub fn run_inference(
         ghidra_argc: ghidra_map_typed.as_ref(),
         mods: &fw_mods,
         ce_version,
+        loso_mask,
     };
     let mut final_witness_summaries = obj(vec![]);
     {
@@ -2653,7 +3058,12 @@ pub fn run_inference(
         ];
         let mut results_typed = Results::from_json(&results);
         for (name, rule) in layers {
-            let (changes, held, summary) = rule(&mut results_typed, &fw_inputs);
+            let (changes, held, summary) =
+                if crate::loso::fw_rule_masked(name, loso_mask) {
+                    (Vec::new(), Vec::new(), not_applied())
+                } else {
+                    rule(&mut results_typed, &fw_inputs)
+                };
             progress(&format!(
                 "final-witness {name}: {} promotions, {} held",
                 changes.len(),
@@ -2683,7 +3093,36 @@ pub fn run_inference(
         bool_return_changes.len()
     ));
     write_changes(out_dir, "bool-return-changes.json", &bool_return_changes);
-    let twin_reconcile_changes = apply_twin_reconcile(&mut results);
+    // Return-semantics two-witness layer (BOOL/HANDLE/LPVOID),
+    // before twin reconciliation so twins spread the class.
+    let return_semantics_changes = apply_return_semantics(&mut results);
+    progress(&format!(
+        "return-semantics: {} returns typed",
+        return_semantics_changes.len()
+    ));
+    write_changes(
+        out_dir,
+        "return-semantics-changes.json",
+        &return_semantics_changes,
+    );
+    // String-type layer (direct/transfer stride + A/W pair),
+    // before twin reconciliation so twins spread the class.
+    let string_type_changes =
+        crate::infer::apply_string_types_masked(&mut results, !masked("twin"));
+    progress(&format!(
+        "string-types: {} argument positions typed",
+        string_type_changes.len()
+    ));
+    write_changes(
+        out_dir,
+        "string-types-changes.json",
+        &string_type_changes,
+    );
+    let twin_reconcile_changes = if masked("twin") {
+        Vec::new()
+    } else {
+        apply_twin_reconcile(&mut results)
+    };
     progress(&format!(
         "twin-reconcile: {} entries reconciled",
         twin_reconcile_changes.len()
@@ -2697,7 +3136,11 @@ pub fn run_inference(
     // same-name prototypes across strongly-overlapping export
     // name sets, guarded slot merge, argc conflicts held.
     let (family_reconcile_changes, family_reconcile_held) =
-        apply_family_reconcile(&mut results);
+        if masked("contract") || masked("twin") {
+            (Vec::new(), Vec::new())
+        } else {
+            apply_family_reconcile(&mut results)
+        };
     progress(&format!(
         "family-reconcile: {} entries reconciled, {} held",
         family_reconcile_changes.len(),
@@ -2714,10 +3157,117 @@ pub fn run_inference(
         &family_reconcile_held,
     );
 
+    // Family-contract gate: stream-family members filed below
+    // their contract argc (owncode under-estimation of unused
+    // trailing parameters) are raised to the contract argc.
+    // Runs last among adoption layers so no later layer can
+    // reintroduce a contract violation; strong counter-evidence
+    // holds a row instead (see infer::apply_stream_family_contract_gate).
+    let (family_contract_changes, family_contract_held) = if masked("contract") {
+        (Vec::new(), Vec::new())
+    } else {
+        apply_stream_family_contract_gate(&mut results, ce_version)
+    };
+    progress(&format!(
+        "family-contract-gate: {} entries raised, {} held",
+        family_contract_changes.len(),
+        family_contract_held.len()
+    ));
+    write_changes(
+        out_dir,
+        "family-contract-gate-changes.json",
+        &family_contract_changes,
+    );
+    write_changes(
+        out_dir,
+        "family-contract-gate-held.json",
+        &family_contract_held,
+    );
+
+    // Provider-contract gate (cycle 57, V2): contract argc
+    // derived from the image's provider registration table +
+    // loader + dispatch setup (see provider_contract).  Same
+    // adoption position as the family-contract gate; strong
+    // counter-evidence holds a row.  Masking is by constituent
+    // (cycle 69, W4): the table half is contract evidence and
+    // the dispatch-setup half is caller evidence read directly
+    // from module bytes, so `contract` and `callsites` masks
+    // each disable the gate via the provider-table /
+    // provider-setup sources; either half alone derives nothing.
+    let (provider_contract_changes, provider_contract_held) =
+        crate::provider_contract::apply_provider_contract_gate(
+            &mut results,
+            &module_pe,
+            !masked("provider-table"),
+            !masked("provider-setup"),
+        );
+    progress(&format!(
+        "provider-contract-gate: {} entries raised, {} held",
+        provider_contract_changes.len(),
+        provider_contract_held.len()
+    ));
+    write_changes(
+        out_dir,
+        "provider-contract-gate-changes.json",
+        &provider_contract_changes,
+    );
+    write_changes(
+        out_dir,
+        "provider-contract-gate-held.json",
+        &provider_contract_held,
+    );
+
+    // Pointer-type layer (scalar out / in-out length +
+    // contract position types), after the family-contract
+    // gate so appended contract positions are typed too.
+    let pointer_type_changes =
+        crate::infer::apply_pointer_types_masked(&mut results, ce_version, loso_mask);
+    progress(&format!(
+        "pointer-types: {} argument positions typed",
+        pointer_type_changes.len()
+    ));
+    write_changes(
+        out_dir,
+        "pointer-types-changes.json",
+        &pointer_type_changes,
+    );
+
+    // Format-variadic layer (P09, cycle 32): declarations whose
+    // call sites prove format consumption (literal specifiers
+    // tracking setup argc) become `(fixed, ...)`.  Last among
+    // adoption layers so twin/family merges cannot undo the
+    // conversion; caller evidence only, so masking callsites
+    // disables it.
+    let (format_variadic_changes, format_variadic_held) =
+        if masked("callsites") {
+            (Vec::new(), Vec::new())
+        } else {
+            crate::format_string::apply_format_variadic(
+                &mut results,
+                &fw_callsites,
+            )
+        };
+    progress(&format!(
+        "format-variadic: {} declarations converted, {} held",
+        format_variadic_changes.len(),
+        format_variadic_held.len()
+    ));
+    write_changes(
+        out_dir,
+        "format-variadic-changes.json",
+        &format_variadic_changes,
+    );
+    write_changes(
+        out_dir,
+        "format-variadic-held.json",
+        &format_variadic_held,
+    );
+
     // Confidence recalibration (display only; see
     // recalibrate_confidence).  Must stay after every adoption
     // layer: gates read the pre-recalibration tier.
-    let confidence_recalibration_changes = recalibrate_confidence(&mut results);
+    let confidence_recalibration_changes =
+        recalibrate_confidence_masked(&mut results, ce_version, loso_mask);
     progress(&format!(
         "confidence-recalibration: {} display tiers moved",
         confidence_recalibration_changes.len()
@@ -2832,6 +3382,86 @@ pub fn run_inference(
         .filter(|t| !t.is_empty() && !BASIC_TYPES.contains(&t.as_str()) && *t != "...")
         .cloned()
         .collect();
+    // Leave-one-source-out held-out claims (masked runs only):
+    // the claims each source makes about each export, captured
+    // without feeding them back into inference.  Analysis
+    // checks masked predictions against these.
+    if let Some(mut claims) = loso_claims {
+        claims.set(
+            "mask",
+            Json::Arr(
+                loso_mask
+                    .iter()
+                    .map(|s| Json::str(s))
+                    .collect(),
+            ),
+        );
+        claims.set(
+            "retdec",
+            retdec_argc.clone().unwrap_or_else(|| obj(vec![])),
+        );
+        claims.set(
+            "ghidra",
+            ghidra_argc.clone().unwrap_or_else(|| obj(vec![])),
+        );
+        claims.set("pseudo_detail", Json::Arr(pseudo_detail.clone()));
+        let mut contract_rows: Vec<(String, Json)> = Vec::new();
+        let mut contract_by_mod: std::collections::BTreeMap<
+            String,
+            Vec<(String, Json)>,
+        > = std::collections::BTreeMap::new();
+        for ((module, key), verb) in stream_family_members(&results) {
+            if let Some(argc) = stream_contract_argc(verb, ce_version) {
+                contract_by_mod.entry(module).or_default().push((
+                    key,
+                    obj(vec![
+                        ("verb", Json::str(verb)),
+                        ("argc", Json::int(argc)),
+                    ]),
+                ));
+            }
+        }
+        for (module, rows) in contract_by_mod {
+            contract_rows.push((module, Json::Obj(rows)));
+        }
+        claims.set("contract", Json::Obj(contract_rows));
+        let mut demangle_rows: Vec<(String, Json)> = Vec::new();
+        for (module, mod_out) in results.fields() {
+            let mut rows: Vec<(String, Json)> = Vec::new();
+            for (key, _) in mod_out.fields() {
+                if let Some((ret, args, _mem, _stat, _ctor)) =
+                    crate::msvc_demangle::demangle_msvc(key)
+                {
+                    rows.push((
+                        key.clone(),
+                        obj(vec![
+                            (
+                                "ret",
+                                ret.map(Json::str).unwrap_or(Json::Null),
+                            ),
+                            (
+                                "args",
+                                Json::Arr(
+                                    args.iter().map(|a| Json::str(a)).collect(),
+                                ),
+                            ),
+                            ("argc", Json::int(args.len() as i64)),
+                        ]),
+                    ));
+                }
+            }
+            if !rows.is_empty() {
+                demangle_rows.push((module.clone(), Json::Obj(rows)));
+            }
+        }
+        claims.set("demangle", Json::Obj(demangle_rows));
+        write_json(out_dir, "loso-claims.json", &claims, true);
+    }
+    let (anchored_entries, anchor_records) =
+        crate::anchors::attach(&mut results, &anchor_index);
+    progress(&format!(
+        "anchors: {anchored_entries} entries with anchors, {anchor_records} records (record only)"
+    ));
     write_json(out_dir, "inference.json", &results, true);
     write_changes(out_dir, "qemu-pass-changes.json", &qemu_pass_changes);
     let qemu_pass_none_changes: Vec<Json> = qemu_pass_changes
@@ -2981,8 +3611,33 @@ pub fn run_inference(
             "conflicts",
             joint_stats.get("conflicts").cloned().unwrap_or(Json::Null),
         ),
+        (
+            "round_changes",
+            joint_stats
+                .get("round_changes")
+                .cloned()
+                .unwrap_or(Json::Arr(vec![])),
+        ),
+        (
+            "scc_iteration_changes",
+            joint_stats
+                .get("scc_iteration_changes")
+                .cloned()
+                .unwrap_or(Json::Arr(vec![])),
+        ),
+        (
+            "scc_iterations_max",
+            joint_stats
+                .get("scc_iterations_max")
+                .cloned()
+                .unwrap_or(Json::Null),
+        ),
     ]);
     let summary = obj(vec![
+        (
+            "loso_mask",
+            Json::Arr(loso_mask.iter().map(|s| Json::str(s)).collect()),
+        ),
         ("total_exports", Json::int(total)),
         ("modules", Json::int(results.fields().len() as i64)),
         ("by_source", counter_json(&counts)),
@@ -3076,6 +3731,13 @@ pub fn run_inference(
             ]),
         ),
         (
+            "string_types",
+            obj(vec![
+                ("applied", Json::Bool(true)),
+                ("changes", Json::int(string_type_changes.len() as i64)),
+            ]),
+        ),
+        (
             "twin_reconcile",
             obj(vec![
                 ("applied", Json::Bool(true)),
@@ -3091,6 +3753,24 @@ pub fn run_inference(
                     Json::int(family_reconcile_changes.len() as i64),
                 ),
                 ("held", Json::int(family_reconcile_held.len() as i64)),
+            ]),
+        ),
+        (
+            "family_contract_gate",
+            obj(vec![
+                ("applied", Json::Bool(true)),
+                (
+                    "changes",
+                    Json::int(family_contract_changes.len() as i64),
+                ),
+                ("held", Json::int(family_contract_held.len() as i64)),
+            ]),
+        ),
+        (
+            "pointer_types",
+            obj(vec![
+                ("applied", Json::Bool(true)),
+                ("changes", Json::int(pointer_type_changes.len() as i64)),
             ]),
         ),
         ("twin_jumpthrough_adjudication", twin_jumpthrough_summary),

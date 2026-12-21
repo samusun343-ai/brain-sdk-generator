@@ -26,6 +26,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub struct CallSite {
     pub target_dll: String,
     pub target_key: String,
+    /// RVA of the call instruction in the caller module
+    /// (original-evidence anchor, R5 stage 1).  Record only:
+    /// no rule reads it.  `None` for sites constructed outside
+    /// the scan.
+    pub caller_rva: Option<i64>,
     pub argc: Option<i64>,
     pub arg_types: BTreeMap<i64, BTreeMap<String, i64>>,
     pub arg_strong: BTreeMap<i64, BTreeSet<String>>,
@@ -68,6 +73,54 @@ pub struct CallSite {
     /// The return value is compared against -1 (the
     /// INVALID_HANDLE_VALUE pattern) shortly after the call.
     pub retval_checked_minus1: bool,
+    /// Precise consumer zero test of the return value:
+    /// cmp r0,#0 / tst r0,r0 / teq r0,r0 in the immediate
+    /// window, or the same shapes on an alias register in
+    /// the flow tracker.  Unlike retval_checked_null (any
+    /// cmp/tst/teq on r0, operand unchecked), this only
+    /// fires on a comparison against zero.
+    pub retval_zero_test: bool,
+    /// The caller reads r1 (the high half of a 64-bit
+    /// return) before it is overwritten or a call clobbers
+    /// it: str r1,[..], mov rX,r1, or cmp r1,.. in the
+    /// immediate window.  Census for return width; pair
+    /// consumption alone does not separate double from
+    /// int64.
+    pub retval_pair_used: bool,
+    /// The caller stores the return pair to adjacent slots
+    /// (str r0,[rX,#k] with str r1,[rX,#k+4], or an stm
+    /// containing r0,r1 adjacently): the pair is kept as one
+    /// 8-byte object, not two independent values.  Census
+    /// for return width; a two-value return (quotient/
+    /// remainder) is stored apart, not adjacently as a unit
+    /// -- although a struct of two words stores the same way,
+    /// so this is one witness, not a proof.
+    pub retval_pair_store_adjacent: bool,
+    /// The caller forwards the return pair into the next
+    /// call's argument pair: "explicit" (mov r2,r0 with
+    /// mov r3,r1 before a call) or "implicit" (r0/r1 both
+    /// unwritten when the next call happens, so the pair
+    /// occupies its first two argument registers).  The
+    /// implicit form also fires when the next call simply
+    /// takes the low word as its only argument, so it is
+    /// census-only until calibrated.
+    pub retval_pair_forward: Option<String>,
+    /// The caller compares the return pair as one 64-bit
+    /// value: cmp on r1 followed by a predicated cmp/cmn
+    /// on r0 (the int64 compare idiom), or the reverse
+    /// order.  Census for int64-shaped consumption.
+    pub retval_pair_cmp: bool,
+    /// Argument-pair setup census per starting position
+    /// (0, 1 or 2): how the caller materialized the
+    /// register pair (pos, pos+1) as one 8-byte value --
+    /// "adjacent-load" (ldr rP,[rX,#k] with
+    /// ldr rP+1,[rX,#k+4], or an ldm of the pair),
+    /// "sign-extend" (mov rP+1, rP, asr #31), or
+    /// "zero-extend" (mov rP+1, #0 while rP is computed).
+    /// Position 1 is recorded as well as 0/2 so the pair
+    /// alignment convention is measured from the image
+    /// rather than assumed.
+    pub arg_pair_setup: BTreeMap<i64, BTreeMap<String, i64>>,
     /// Constants the return value is compared against
     /// (cmp/cmn immediate, cmn negated): the census that
     /// distinguishes BOOL (only 0), HRESULT-style (0 and
@@ -87,6 +140,28 @@ pub struct CallSite {
     /// destroyer, a BOOL/HRESULT return is not.
     pub retval_flow: Vec<(String, String, i64)>,
     pub strings: i64,
+    /// Argument position -> string literal containing '%'
+    /// materialized directly at the setup writer (literal pool
+    /// load, adr, or add/sub pc).  Record for the format-string
+    /// census / layer (proof catalog P09): the literal's own
+    /// text is the evidence, never the callee name.  Literals
+    /// without '%' are not recorded (the strong LPSTR/LPWSTR
+    /// hint already covers them); a format string reached by
+    /// forwarding, a table load, or dynamic construction is
+    /// absent here, which is itself the census denominator.
+    pub arg_format_literals: BTreeMap<i64, FormatLiteral>,
+}
+
+/// One '%'-containing string literal at a call argument.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FormatLiteral {
+    pub utf16: bool,
+    pub text: String,
+    /// "literal-pool" | "adr" | "add-pc" | "sub-pc"
+    pub route: String,
+    /// The string did not terminate within the read cap; its
+    /// specifier count is a lower bound only.
+    pub truncated: bool,
 }
 
 impl CallSite {
@@ -125,6 +200,9 @@ impl CallSite {
                 .collect(),
             arg_consts: counts(&self.arg_consts),
             arg_types: counts(&self.arg_types),
+            arg_format_literals: self.arg_format_literals.clone(),
+            caller_rva: self.caller_rva,
+            target_key_resolved: self.target_key.clone(),
         }
     }
 }
@@ -211,8 +289,24 @@ fn literal_target_rva(
     op_str: &str,
     is_thumb: bool,
 ) -> (Option<i64>, Option<i64>) {
+    // Post-index [pc], #imm reads the literal at offset 0;
+    // register-offset [pc, rm] is not a literal (cycle 98).
+    if op_str.contains("[pc],") {
+        let lit_rva = insn_rva + if is_thumb { 4 } else { 8 };
+        return match read_u32(pe, data, lit_rva) {
+            Some(v) => (Some(lit_rva), Some(v as i64 - pe.image_base as i64)),
+            None => (Some(lit_rva), None),
+        };
+    }
+    if op_str.contains("[pc,") && !op_str.contains("[pc, #") {
+        return (None, None);
+    }
+    // "[pc]" with no #imm is offset 0 (opstr omits a zero immediate);
+    // without this, import stubs whose literal follows immediately
+    // are invisible to stub/callsite resolution (cycle 91).
     let imm = match parse_imm(op_str) {
         Some(v) => v,
+        None if op_str.contains("[pc]") => 0,
         None => return (None, None),
     };
     let lit_rva = insn_rva + if is_thumb { 4 } else { 8 } + imm;
@@ -229,7 +323,17 @@ fn literal_word(
     op_str: &str,
     is_thumb: bool,
 ) -> Option<u32> {
-    let imm = parse_imm(op_str)?;
+    // Post-index reads offset 0; register-offset is not a
+    // literal (cycle 98).
+    if op_str.contains("[pc,") && !op_str.contains("[pc, #") {
+        return None;
+    }
+    let imm = if op_str.contains("[pc],") {
+        0
+    } else {
+        parse_imm(op_str)
+            .or_else(|| op_str.contains("[pc]").then_some(0))?
+    };
     let lit_rva = insn_rva + if is_thumb { 4 } else { 8 } + imm;
     read_u32(pe, data, lit_rva)
 }
@@ -290,6 +394,126 @@ fn string_at_rva(pe: &PEFile, data: &[u8], rva: i64) -> Option<bool> {
     None
 }
 
+/// Decode the string literal at `rva` when it contains '%'
+/// (format-string census, P09).  Wider than `string_at_rva`:
+/// UTF-16 with non-ASCII units and byte strings with high bytes
+/// (e.g. Shift-JIS) are accepted, because a format string in
+/// either encoding still carries ASCII conversion specifiers.
+/// Control bytes other than tab/CR/LF reject the candidate, so
+/// a '%' byte inside binary data does not become a literal.
+fn format_literal_at_rva(
+    pe: &PEFile,
+    data: &[u8],
+    rva: i64,
+    route: &str,
+) -> Option<FormatLiteral> {
+    if rva < 0 {
+        return None;
+    }
+    let off = pe.rva_to_offset(rva as u32)?;
+    if off >= data.len() {
+        return None;
+    }
+    const CAP: usize = 512;
+    let raw = &data[off..(off + CAP * 2).min(data.len())];
+    // UTF-16 when the second and fourth bytes are zero (the
+    // first two units are ASCII-range) -- the same gate
+    // string_at_rva uses, but the tail may be non-ASCII.
+    if raw.len() >= 4 && raw[1] == 0 && raw[3] == 0 && raw[0] != 0 {
+        let mut units: Vec<u16> = Vec::new();
+        let mut truncated = true;
+        let mut i = 0usize;
+        while i + 1 < raw.len() && units.len() < CAP {
+            let u = u16::from_le_bytes([raw[i], raw[i + 1]]);
+            if u == 0 {
+                truncated = false;
+                break;
+            }
+            if u < 0x20 && !matches!(u, 0x09 | 0x0A | 0x0D) {
+                return None;
+            }
+            units.push(u);
+            i += 2;
+        }
+        if units.len() >= 2 && units.contains(&0x25) {
+            return Some(FormatLiteral {
+                utf16: true,
+                text: String::from_utf16_lossy(&units),
+                route: route.to_string(),
+                truncated,
+            });
+        }
+        return None;
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut truncated = true;
+    for &b in raw.iter().take(CAP) {
+        if b == 0 {
+            truncated = false;
+            break;
+        }
+        if b < 0x20 && !matches!(b, 0x09 | 0x0A | 0x0D) {
+            return None;
+        }
+        bytes.push(b);
+    }
+    if bytes.len() >= 2 && bytes.contains(&b'%') {
+        return Some(FormatLiteral {
+            utf16: false,
+            // Latin-1 widening: specifiers are ASCII, the rest
+            // is census context only.
+            text: bytes.iter().map(|&b| b as char).collect(),
+            route: route.to_string(),
+            truncated,
+        });
+    }
+    None
+}
+
+/// The format literal materialized by one setup-writer
+/// instruction, if any: literal-pool load, adr, add/sub pc.
+fn writer_format_literal(
+    pe: &PEFile,
+    data: &[u8],
+    insns: &[TextInsn],
+    j: usize,
+    is_thumb: bool,
+    base_rva: i64,
+) -> Option<FormatLiteral> {
+    let (off, raw_mne, op_str, _sz) = &insns[j];
+    let mne = base_mnemonic(raw_mne);
+    let insn_rva = base_rva + *off as i64;
+    if mne == "ldr" && op_str.contains("[pc") {
+        let (_lit, val_rva) =
+            literal_target_rva(pe, data, insn_rva, op_str, is_thumb);
+        return format_literal_at_rva(pe, data, val_rva?, "literal-pool");
+    }
+    if mne == "adr" {
+        let imm = parse_imm(op_str)?;
+        // Thumb adr: Align(PC,4) + imm, PC = insn + 4.  ARM
+        // adr (add/sub pc in this decoder's output is handled
+        // below) would be insn + 8 + imm.
+        let pc = if is_thumb {
+            (insn_rva + 4) & !3
+        } else {
+            insn_rva + 8
+        };
+        return format_literal_at_rva(pe, data, pc + imm, "adr");
+    }
+    if (mne == "add" || mne == "sub") && op_str.contains(", pc") {
+        let imm = parse_imm(op_str)?;
+        let pc = insn_rva + if is_thumb { 4 } else { 8 };
+        let target = if mne == "add" { pc + imm } else { pc - imm };
+        return format_literal_at_rva(
+            pe,
+            data,
+            target,
+            if mne == "add" { "add-pc" } else { "sub-pc" },
+        );
+    }
+    None
+}
+
 enum Hint {
     Literal,
     Named(&'static str),
@@ -300,7 +524,9 @@ fn classify_arg_setup(insns: &[TextInsn], idx: usize) -> Hint {
     let (_off, mnemonic, op_str, _sz) = &insns[idx];
     let mnemonic = base_mnemonic(mnemonic);
     if mnemonic == "ldr" && op_str.contains("[pc") {
-        if parse_imm(op_str).is_none() {
+        // [pc] with no #imm is a literal at offset 0 (cycle 98);
+        // register-offset [pc, rm] is not a literal setup.
+        if parse_imm(op_str).is_none() && !op_str.contains("[pc]") {
             return Hint::None;
         }
         return Hint::Literal;
@@ -554,6 +780,58 @@ const CALLSITE_BARRIER: &[&str] = &[
     "b", "bl", "blx", "bx", "pop", "ldm", "ldmia", "ldmfd", "ldmib", "ldmda", "ldmdb",
 ];
 
+
+/// Parse a simple load/store operand "rD, [rB, #off]" (or
+/// "[rB]") into (register, base register, offset).  Register-
+/// offset and writeback forms return None: pair adjacency is
+/// only claimed for the plain immediate form.
+fn mem_pair_operand(op_str: &str) -> Option<(i64, String, i64)> {
+    let (reg_part, mem_part) = op_str.split_once(',')?;
+    let reg = reg_num(reg_part.trim())? as i64;
+    let mem = mem_part.trim();
+    let inner = mem.strip_prefix('[')?.strip_suffix(']')?;
+    let mut parts = inner.split(',');
+    let base = parts.next()?.trim().to_string();
+    if reg_num(&base).is_none() {
+        return None;
+    }
+    let off = match parts.next() {
+        None => 0,
+        Some(t) => {
+            let t = t.trim();
+            if !t.starts_with('#') {
+                return None;
+            }
+            parse_imm(t)?
+        }
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((reg, base, off))
+}
+
+/// Register list of an ldm/stm operand, in written order.
+fn block_reg_list(op_str: &str) -> Vec<i64> {
+    let (Some(a), Some(b)) = (op_str.find('{'), op_str.find('}')) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for part in op_str[a + 1..b].split(',') {
+        let part = part.trim();
+        if let Some((x, y)) = part.split_once('-') {
+            if let (Some(nx), Some(ny)) = (reg_num(x.trim()), reg_num(y.trim())) {
+                out.extend((nx as i64)..=(ny as i64));
+                continue;
+            }
+        }
+        if let Some(n) = reg_num(part) {
+            out.push(n as i64);
+        }
+    }
+    out
+}
+
 fn is_setup_window_barrier(
     raw_mnemonic: &str,
     mnemonic: &str,
@@ -753,6 +1031,11 @@ fn callsite_evidence(
                 cs.arg_out_slots.insert(pos, slot);
             }
         }
+        if let Some(lit) =
+            writer_format_literal(pe, data, insns, j, is_thumb, base_rva)
+        {
+            cs.arg_format_literals.insert(pos, lit);
+        }
     };
     if !dead_written.is_empty() {
         let mut argc = dead_written.keys().max().unwrap() + 1;
@@ -815,9 +1098,82 @@ fn callsite_evidence(
             }
         }
     }
+    // Argument-pair setup census (see CallSite::arg_pair_setup):
+    // scan the setup window for pair materialization shapes at
+    // starting positions 0, 1 and 2.
+    {
+        let mut loads: Vec<(i64, String, i64)> = Vec::new();
+        for j in window_lo..idx {
+            let m = base_mnemonic(&insns[j].1);
+            let op = insns[j].2.as_str();
+            if m == "ldr" {
+                if let Some(v) = mem_pair_operand(op) {
+                    loads.push(v);
+                }
+            } else if matches!(m, "ldm" | "ldmia" | "ldmfd" | "ldmdb" | "ldmib" | "ldmda") {
+                let regs = block_reg_list(op);
+                for w in regs.windows(2) {
+                    if w[1] == w[0] + 1 && w[0] <= 2 {
+                        *cs.arg_pair_setup
+                            .entry(w[0])
+                            .or_default()
+                            .entry("adjacent-load".to_string())
+                            .or_insert(0) += 1;
+                    }
+                }
+            } else if m == "mov" {
+                // mov rP+1, rP, asr #31 (sign extension into a pair)
+                // and mov rP+1, #0 (zero extension, only counted
+                // when rP itself is written in the window).
+                let parts: Vec<&str> = op.split(',').map(|t| t.trim()).collect();
+                if parts.len() >= 2 {
+                    if let Some(dst) = reg_num(parts[0]).map(|n| n as i64) {
+                        if (1..=3).contains(&dst) {
+                            let pos = dst - 1;
+                            if parts.len() == 3
+                                && reg_num(parts[1]).map(|n| n as i64) == Some(pos)
+                                && parts[2] == "asr #0x1f"
+                            {
+                                *cs.arg_pair_setup
+                                    .entry(pos)
+                                    .or_default()
+                                    .entry("sign-extend".to_string())
+                                    .or_insert(0) += 1;
+                            } else if parts.len() == 2
+                                && parse_imm(parts[1]) == Some(0)
+                                && written.contains_key(&pos)
+                            {
+                                *cs.arg_pair_setup
+                                    .entry(pos)
+                                    .or_default()
+                                    .entry("zero-extend".to_string())
+                                    .or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (r0, b0, o0) in &loads {
+            if *r0 > 2 {
+                continue;
+            }
+            if loads
+                .iter()
+                .any(|(r1, b1, o1)| *r1 == r0 + 1 && b1 == b0 && *o1 == o0 + 4)
+            {
+                *cs.arg_pair_setup
+                    .entry(*r0)
+                    .or_default()
+                    .entry("adjacent-load".to_string())
+                    .or_insert(0) += 1;
+            }
+        }
+    }
     if is_tail {
         return cs;
     }
+    let mut pair_window_open = true;
     for j in (idx + 1)..(idx + 11).min(insns.len()) {
         let (_off, raw_mnemonic, op_str, _sz) = &insns[j];
         if raw_mnemonic == "b" || raw_mnemonic == "b.w" {
@@ -835,8 +1191,26 @@ fn callsite_evidence(
             if mnemonic == "cmp" {
                 if let Some(v) = parse_imm(op_str) {
                     cs.retval_cmp_consts.push(v);
+                    if v == 0 {
+                        cs.retval_zero_test = true;
+                    }
                 }
+            } else if op_str.trim() == "r0, r0" {
+                cs.retval_zero_test = true;
             }
+        }
+        // High-half consumption before r1 is overwritten or
+        // a call clobbers it (the loop breaks on bl/blx and
+        // on an r0 write; an r1 write ends the pair window
+        // via the dest check below).
+        if pair_window_open
+            && !cs.retval_pair_used
+            && ((mnemonic == "str" && op_str.starts_with("r1,"))
+                || (mnemonic == "mov"
+                    && op_str.split(',').nth(1).map(|t| t.trim()) == Some("r1"))
+                || (mnemonic == "cmp" && op_str.starts_with("r1")))
+        {
+            cs.retval_pair_used = true;
         } else if matches!(mnemonic, "beq" | "bne" | "bhi" | "blo" | "bcs" | "bcc")
             && j <= idx + 3
         {
@@ -866,6 +1240,109 @@ fn callsite_evidence(
         }
         if dest_reg(mnemonic, op_str) == Some("r0") {
             break;
+        }
+        if dest_reg(mnemonic, op_str) == Some("r1") {
+            // r1 overwritten: later r1 reads read the new
+            // value, so pair evidence ends here.  The rest
+            // of the window still runs for the other tags.
+            pair_window_open = false;
+        }
+    }
+    // Return-pair shape census (see CallSite fields): a
+    // separate pass over the post-call window so the shapes
+    // below do not disturb the established retval tags.
+    {
+        let mut stores: Vec<(i64, String, i64)> = Vec::new();
+        let mut mov_lo_to_r2 = false;
+        let mut mov_hi_to_r3 = false;
+        let mut wrote_r0 = false;
+        let mut wrote_r1 = false;
+        let mut cmp_hi = false;
+        let mut cmp_lo_pred = false;
+        for j in (idx + 1)..(idx + 13).min(insns.len()) {
+            let (_off, raw_mnemonic, op_str, _sz) = &insns[j];
+            if raw_mnemonic == "b" || raw_mnemonic == "b.w" {
+                break;
+            }
+            if raw_mnemonic == "mov" && op_str.trim_start().starts_with("pc,") {
+                break;
+            }
+            if raw_mnemonic == "ldr" && op_str.starts_with("pc,") {
+                break;
+            }
+            let mnemonic = base_mnemonic(raw_mnemonic);
+            if mnemonic == "bl" || mnemonic == "blx" {
+                if mov_lo_to_r2 && mov_hi_to_r3 {
+                    cs.retval_pair_forward = Some("explicit".to_string());
+                } else if !wrote_r0 && !wrote_r1 {
+                    cs.retval_pair_forward = Some("implicit".to_string());
+                }
+                break;
+            }
+            if (mnemonic == "bx" || mnemonic == "pop")
+                && (op_str.contains("lr") || op_str.contains("pc"))
+            {
+                break;
+            }
+            if mnemonic == "str" {
+                if let Some(v) = mem_pair_operand(op_str) {
+                    if v.0 == 0 || v.0 == 1 {
+                        stores.push(v);
+                    }
+                }
+            } else if matches!(
+                mnemonic,
+                "stm" | "stmia" | "stmfd" | "stmdb" | "stmib" | "stmda" | "push"
+            ) {
+                let regs = block_reg_list(op_str);
+                if regs.windows(2).any(|w| w == [0, 1]) && !wrote_r0 && !wrote_r1 {
+                    cs.retval_pair_store_adjacent = true;
+                }
+            } else if mnemonic == "mov" {
+                let parts: Vec<&str> =
+                    op_str.split(',').map(|t| t.trim()).collect();
+                if parts.len() == 2 && !wrote_r0 && !wrote_r1 {
+                    if parts == ["r2", "r0"] {
+                        mov_lo_to_r2 = true;
+                    }
+                    if parts == ["r3", "r1"] {
+                        mov_hi_to_r3 = true;
+                    }
+                }
+            } else if matches!(mnemonic, "cmp" | "cmn") {
+                // 64-bit compare consumption in either order:
+                // unconditional compare on one half followed by
+                // a predicated compare on the other half.
+                if op_str.starts_with("r1") && !wrote_r1 {
+                    cmp_hi = true;
+                }
+                if op_str.starts_with("r0") && !wrote_r0 {
+                    cmp_lo_pred = true;
+                }
+                if raw_mnemonic.as_str() != mnemonic
+                    && ((op_str.starts_with("r0") && cmp_hi)
+                        || (op_str.starts_with("r1") && cmp_lo_pred))
+                {
+                    cs.retval_pair_cmp = true;
+                }
+            }
+            if dest_reg(mnemonic, op_str) == Some("r0") {
+                wrote_r0 = true;
+            }
+            if dest_reg(mnemonic, op_str) == Some("r1") {
+                wrote_r1 = true;
+            }
+            if wrote_r0 && wrote_r1 {
+                break;
+            }
+        }
+        if stores.iter().any(|(r0, b0, o0)| {
+            *r0 == 0
+                && stores
+                    .iter()
+                    .any(|(r1, b1, o1)| *r1 == 1 && b1 == b0 && *o1 == o0 + 4)
+        }) {
+            cs.retval_pair_store_adjacent = true;
         }
     }
     cs
@@ -1158,7 +1635,7 @@ pub fn scan_callsites(
             if !seen.insert(key) {
                 continue;
             }
-            let cs = callsite_evidence(
+            let mut cs = callsite_evidence(
                 pe,
                 data,
                 &insns,
@@ -1170,6 +1647,7 @@ pub fn scan_callsites(
                 mnemonic == "b",
                 func_starts,
             );
+            cs.caller_rva = Some(rva);
             if mnemonic == "b" && cs.argc.is_none() {
                 continue;
             }
@@ -1269,11 +1747,27 @@ fn track_retval_flow(
                 }
                 continue;
             }
+            if matches!(mnemonic, "tst" | "teq") {
+                let mut parts = op_str.split(',').map(|t| t.trim());
+                if let (Some(a), Some(b)) = (parts.next(), parts.next()) {
+                    if a == b {
+                        if let Some(r) = reg_num(a) {
+                            if alias.contains(&r) {
+                                sites[*site_idx].retval_zero_test = true;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             if matches!(mnemonic, "cmp" | "cmn") {
                 let first = op_str.split(',').next().unwrap_or("").trim();
                 if let Some(r) = reg_num(first) {
                     if alias.contains(&r) {
                         let imm = parse_imm(op_str);
+                        if imm == Some(0) {
+                            sites[*site_idx].retval_zero_test = true;
+                        }
                         if let Some(v) = imm {
                             sites[*site_idx]
                                 .retval_cmp_consts

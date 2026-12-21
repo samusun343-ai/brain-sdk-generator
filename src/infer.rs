@@ -153,6 +153,7 @@ pub fn owncode_json(oc: &OwnCode) -> Json {
         ("returns_value".into(), Json::Bool(oc.returns_value)),
         ("returns_boolish".into(), Json::Bool(oc.returns_boolish)),
         ("returns_ptr".into(), Json::Bool(oc.returns_ptr)),
+        ("returns_arg0".into(), Json::Bool(oc.returns_arg0)),
         ("saw_return".into(), Json::Bool(oc.saw_return)),
         ("frame_bytes".into(), Json::int(oc.frame_bytes)),
         ("n_insns".into(), Json::int(oc.n_insns as i64)),
@@ -221,6 +222,10 @@ pub fn owncode_json(oc: &OwnCode) -> Json {
         (
             "alias_returns_ptr".into(),
             oc.alias_returns_ptr.map(Json::Bool).unwrap_or(Json::Null),
+        ),
+        (
+            "alias_returns_arg0".into(),
+            oc.alias_returns_arg0.map(Json::Bool).unwrap_or(Json::Null),
         ),
         (
             "alias_saw_return".into(),
@@ -327,6 +332,8 @@ pub fn owncode_json(oc: &OwnCode) -> Json {
             "return_kinds_detail".into(),
             jarr_str(&oc.return_kinds_detail),
         ),
+        ("width_shape".into(), jarr_str(&oc.width_shape)),
+        ("cfg_width".into(), jarr_str(&oc.cfg_width)),
         ("arg_atomic".into(), jarr_str(&oc.arg_atomic)),
         ("arg_branch_cond".into(), jarr_str(&oc.arg_branch_cond)),
         ("arg_deref_subidx".into(), jarr_u8(&oc.arg_deref_subidx)),
@@ -509,6 +516,7 @@ pub fn analysis_json(a: &ModuleAnalysis) -> Json {
                         obj(vec![
                             ("target_dll", Json::str(&cs.target_dll)),
                             ("target_key", Json::str(&cs.target_key)),
+                            ("caller_rva", opt_int(cs.caller_rva)),
                             ("argc", opt_int(cs.argc)),
                             ("arg_types", counts(&cs.arg_types)),
                             (
@@ -532,7 +540,27 @@ pub fn analysis_json(a: &ModuleAnalysis) -> Json {
                             ("arg_consts", counts(&cs.arg_consts)),
                             ("arg_boolgen", counts(&cs.arg_boolgen)),
                             ("arg_setup", counts(&cs.arg_setup)),
+                            ("arg_pair_setup", counts(&cs.arg_pair_setup)),
                             ("arg_out_use", counts(&cs.arg_out_use)),
+                            (
+                                "arg_format_literals",
+                                Json::Obj(
+                                    cs.arg_format_literals
+                                        .iter()
+                                        .map(|(k, lit)| {
+                                            (
+                                                k.to_string(),
+                                                Json::Arr(vec![
+                                                    Json::Bool(lit.utf16),
+                                                    Json::str(&lit.text),
+                                                    Json::str(&lit.route),
+                                                    Json::Bool(lit.truncated),
+                                                ]),
+                                            )
+                                        })
+                                        .collect(),
+                                ),
+                            ),
                             (
                                 "arg_out_flow",
                                 Json::Arr(
@@ -578,6 +606,26 @@ pub fn analysis_json(a: &ModuleAnalysis) -> Json {
                             (
                                 "retval_checked_minus1",
                                 Json::Bool(cs.retval_checked_minus1),
+                            ),
+                            (
+                                "retval_zero_test",
+                                Json::Bool(cs.retval_zero_test),
+                            ),
+                            (
+                                "retval_pair_used",
+                                Json::Bool(cs.retval_pair_used),
+                            ),
+                            (
+                                "retval_pair_store_adjacent",
+                                Json::Bool(cs.retval_pair_store_adjacent),
+                            ),
+                            (
+                                "retval_pair_forward",
+                                opt_str(&cs.retval_pair_forward),
+                            ),
+                            (
+                                "retval_pair_cmp",
+                                Json::Bool(cs.retval_pair_cmp),
                             ),
                             (
                                 "retval_called",
@@ -1301,6 +1349,265 @@ pub fn apply_stream_driver_family_rule(
     ce_version: Option<(i64, i64)>,
 ) -> Vec<Json> {
     stream_rewrite(results, ce_version, true)
+}
+
+/// Contract argc for one stream-interface verb.  `Init` depends on
+/// the image-derived CE version; every other verb is fixed by the
+/// family contract table.
+pub fn stream_contract_argc(
+    verb: &str,
+    ce_version: Option<(i64, i64)>,
+) -> Option<i64> {
+    if verb == "Init" {
+        driver_init_argc(ce_version)
+    } else {
+        stream_driver_argc(verb)
+    }
+}
+
+/// Contract parameter (type, name) list for one verb.  Only the
+/// positions a gate appends take these types; filed positions keep
+/// their own inferred types.  The IOControl pointer/scalar pattern
+/// is the modal position type among conforming family members in
+/// the image (pointer positions 0/2/4/6, scalar 1/3/5); no
+/// semantic role is claimed for any position.
+fn stream_contract_params(
+    verb: &str,
+    ce_version: Option<(i64, i64)>,
+) -> Option<Vec<(String, String)>> {
+    if verb == "Init" {
+        let argc = driver_init_argc(ce_version)?;
+        if argc == 1 {
+            return Some(vec![("DWORD".into(), "dwContext".into())]);
+        }
+        let major = ce_version.unwrap().0;
+        let second = if major == 5 {
+            ("DWORD".into(), "dwBusContext".into())
+        } else {
+            ("LPCVOID".into(), "lpvBusContext".into())
+        };
+        return Some(vec![("LPCTSTR".into(), "pContext".into()), second]);
+    }
+    if verb == "IOControl" {
+        let types = [
+            "LPVOID", "DWORD", "LPVOID", "DWORD", "LPVOID", "DWORD",
+            "LPVOID",
+        ];
+        return Some(
+            types
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (t.to_string(), format!("a{i}")))
+                .collect(),
+        );
+    }
+    let argc = stream_driver_argc(verb)?;
+    Some(
+        (0..argc)
+            .map(|i| ("DWORD".to_string(), format!("a{i}")))
+            .collect(),
+    )
+}
+
+/// Stream-family members of `results`: `(module, export) -> verb`
+/// for every export whose (module, prefix) family exports at
+/// least four distinct stream-interface verbs.  The verb-set
+/// co-occurrence is the image evidence that the family shares one
+/// calling contract; a lone verb-shaped name is not a family.
+pub fn stream_family_members(
+    results: &Json,
+) -> BTreeMap<(String, String), &'static str> {
+    let mut fams: BTreeMap<(String, String), BTreeSet<&'static str>> =
+        BTreeMap::new();
+    for (mod_name, mod_out) in results.fields() {
+        for (key, _) in mod_out.fields() {
+            if let Some(verb) = stream_entry_verb(key) {
+                fams.entry((
+                    mod_name.clone(),
+                    stream_driver_family_prefix(key, verb),
+                ))
+                .or_default()
+                .insert(verb);
+            }
+        }
+    }
+    let mut members = BTreeMap::new();
+    for (mod_name, mod_out) in results.fields() {
+        for (key, _) in mod_out.fields() {
+            if let Some(verb) = stream_entry_verb(key) {
+                let fam = (
+                    mod_name.clone(),
+                    stream_driver_family_prefix(key, verb),
+                );
+                if fams.get(&fam).map(|s| s.len()).unwrap_or(0) >= 4 {
+                    members.insert((mod_name.clone(), key.clone()), verb);
+                }
+            }
+        }
+    }
+    members
+}
+
+/// Strong counter-evidence against raising a filed argc to the
+/// family contract: direct caller setup agreeing with the filed
+/// argc, a mangled-name prototype, a forwarder, or an unresolved
+/// dispute marker.  Body-side under-use (prologue length, register
+/// contact) is deliberately not counter-evidence: an unused
+/// trailing parameter is invisible in the callee body.
+fn family_contract_veto(evidence: &[String]) -> Option<&'static str> {
+    for t in evidence {
+        if let Some(rest) = t.strip_prefix("callsites:") {
+            if let Some(n) = rest.strip_suffix("-agree") {
+                if n.parse::<i64>().map(|v| v >= 1).unwrap_or(false) {
+                    return Some("callsite-agree");
+                }
+            }
+        }
+        if t.contains("demangle") || t.contains("mangled") {
+            return Some("mangled-prototype");
+        }
+        if t.starts_with("forwarder:") {
+            return Some("forwarder");
+        }
+        for block in [
+            "split", "dispute", "conflict", "withdrawn",
+            "ghidra:disagree",
+        ] {
+            if t.contains(block) {
+                return Some("dispute-marker");
+            }
+        }
+    }
+    None
+}
+
+/// Family-contract gate (final inference layer): a stream-family
+/// member filed below its contract argc is raised to the contract
+/// argc, keeping filed position types and appending contract
+/// position types.  Owncode under-estimation (unused trailing
+/// parameters) does not outrank the family contract; strong
+/// counter-evidence (see `family_contract_veto`) holds the row,
+/// and a filed argc above the contract is never truncated.
+/// Returns (changes, held).
+pub fn apply_stream_family_contract_gate(
+    results: &mut Json,
+    ce_version: Option<(i64, i64)>,
+) -> (Vec<Json>, Vec<Json>) {
+    let members = stream_family_members(results);
+    let mut changes = Vec::new();
+    let mut held = Vec::new();
+    for ((mod_name, key), verb) in &members {
+        let verb = *verb;
+        let Some(contract) = stream_contract_argc(verb, ce_version)
+        else {
+            continue;
+        };
+        let (proto, conf, kind, source, evidence) = {
+            let e = entry(results, mod_name, key).unwrap();
+            (
+                fs(e, "prototype").map(|s| s.to_string()),
+                fs(e, "sig_confidence").map(|s| s.to_string()),
+                fs(e, "export_kind").map(|s| s.to_string()),
+                fs(e, "sig_source").map(|s| s.to_string()),
+                evidence_of(e),
+            )
+        };
+        let Some(proto) = proto else { continue };
+        if kind.as_deref() == Some("data") || proto.contains("...") {
+            continue;
+        }
+        let (_, _, filed) =
+            parse_prototype(proto.trim_end_matches(';'));
+        let Some(filed) = filed.map(|v| v as i64) else {
+            continue;
+        };
+        if filed == contract {
+            continue;
+        }
+        let hold = |held: &mut Vec<Json>, reason: &str| {
+            held.push(obj(vec![
+                ("module", Json::str(mod_name)),
+                ("export", Json::str(key)),
+                ("verb", Json::str(verb)),
+                ("filed_argc", Json::int(filed)),
+                ("contract_argc", Json::int(contract)),
+                ("reason", Json::str(reason)),
+            ]));
+        };
+        if filed > contract {
+            hold(&mut held, "filed-above-contract");
+            continue;
+        }
+        if source.as_deref() == Some("unknown") {
+            hold(&mut held, "unknown-source");
+            continue;
+        }
+        if let Some(reason) = family_contract_veto(&evidence) {
+            hold(&mut held, reason);
+            continue;
+        }
+        let Some(params) = stream_contract_params(verb, ce_version)
+        else {
+            continue;
+        };
+        // Keep filed parameters verbatim; append contract
+        // parameters for the missing trailing positions.
+        let inner = proto
+            .trim_end_matches(';')
+            .rsplit_once('(')
+            .map(|(_, rest)| rest.trim_end_matches(')').trim())
+            .unwrap_or("");
+        let mut parts: Vec<String> = if inner.is_empty()
+            || inner == "void"
+        {
+            Vec::new()
+        } else {
+            inner.split(',').map(|p| p.trim().to_string()).collect()
+        };
+        if parts.len() as i64 != filed {
+            hold(&mut held, "unparseable-filed-params");
+            continue;
+        }
+        for i in filed..contract {
+            let (ty, name) = &params[i as usize];
+            parts.push(format!("{ty} {name}"));
+        }
+        let ret = parse_prototype(proto.trim_end_matches(';'))
+            .0
+            .unwrap_or_else(|| "DWORD".to_string());
+        let new_proto =
+            format!("{ret} {key}({});", parts.join(", "));
+        let tags = vec![
+            "v5:source:stream-contract".to_string(),
+            format!("ce:stream-driver-{verb}"),
+            format!(
+                "family-contract-gate:argc-{filed}-to-{contract}"
+            ),
+        ];
+        let e = entry_mut(results, mod_name, key).unwrap();
+        let mut ev = evidence_of(e);
+        for tag in &tags {
+            if !ev.contains(tag) {
+                ev.push(tag.clone());
+            }
+        }
+        e.set("prototype", Json::str(&new_proto));
+        set_evidence(e, ev);
+        changes.push(obj(vec![
+            ("module", Json::str(mod_name)),
+            ("export", Json::str(key)),
+            ("verb", Json::str(verb)),
+            ("old_prototype", Json::str(&proto)),
+            ("new_prototype", Json::str(&new_proto)),
+            ("old_tier", opt_str(&conf)),
+            ("new_tier", opt_str(&conf)),
+            (
+                "tags_added",
+                Json::Arr(tags.iter().map(|t| Json::str(t)).collect()),
+            ),
+        ]));
+    }
+    (changes, held)
 }
 
 pub const TWIN_TRANSFER_TAG: &str = "v5:source:round6:twin-transfer";
@@ -2349,6 +2656,203 @@ pub fn apply_forwarder_rename(
     apply_forwarder_rename_owned(analyses.to_vec(), rename_map)
 }
 
+
+/// Positional patch form of the forwarder rename: every location
+/// `apply_forwarder_rename_owned` would rewrite, recorded against
+/// the unrenamed analyses.  Applying the patch forward yields
+/// exactly the renamed analyses; applying it in reverse restores
+/// the unrenamed analyses.  This lets the pipeline hold ONE copy
+/// of the analyses (each copy is ~0.74GB of Json at production
+/// scale; cycle 78) and toggle between the renamed state the
+/// layer rules consume and the unrenamed state the evidence /
+/// data rules consume, instead of retaining both copies.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RenamePatchKind {
+    ExportKey,
+    OwncodeKey,
+    AliasTargetKey,
+    ThunkTargetKey,
+    CallsiteTargetKey,
+}
+
+#[derive(Clone, Debug)]
+struct RenamePatchEntry {
+    module_idx: usize,
+    kind: RenamePatchKind,
+    idx: usize,
+    old: String,
+    new: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RenamePatch {
+    entries: Vec<RenamePatchEntry>,
+}
+
+impl RenamePatch {
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Drop entries whose container a LOSO strip emptied
+    /// (`strip_analyses` clears callsites / owncode wholesale),
+    /// so toggling never indexes into a cleared container.
+    /// Export and thunk entries survive any strip.
+    pub fn retain_after_strip(&mut self, strip_callsites: bool, strip_owncode: bool) {
+        self.entries.retain(|e| match e.kind {
+            RenamePatchKind::CallsiteTargetKey => !strip_callsites,
+            RenamePatchKind::OwncodeKey | RenamePatchKind::AliasTargetKey => !strip_owncode,
+            RenamePatchKind::ExportKey | RenamePatchKind::ThunkTargetKey => true,
+        });
+    }
+}
+
+/// Build the rename patch from the UNRENAMED analyses.  The
+/// renamed set is the same one `apply_forwarder_rename_owned`
+/// returns.
+pub fn build_rename_patch(
+    analyses: &[Json],
+    rename_map: &BTreeMap<(String, i64), String>,
+) -> (RenamePatch, BTreeSet<(String, String)>) {
+    let (per_module, renamed) = forwarder_rename_per_module(analyses, rename_map);
+    let mut entries: Vec<RenamePatchEntry> = Vec::new();
+    for (module_idx, a) in analyses.iter().enumerate() {
+        let mod_name = fs(a, "module").unwrap_or("");
+        let empty: HashMap<String, String> = HashMap::new();
+        let new_key = per_module.get(mod_name).unwrap_or(&empty);
+        for (idx, e) in farr(a, "exports").iter().enumerate() {
+            let k = fs(e, "key").unwrap_or("");
+            if let Some(nk) = new_key.get(k) {
+                entries.push(RenamePatchEntry {
+                    module_idx,
+                    kind: RenamePatchKind::ExportKey,
+                    idx,
+                    old: k.to_string(),
+                    new: nk.clone(),
+                });
+            }
+        }
+        if let Some(oc) = a.get("owncode") {
+            for (idx, (k, v)) in oc.fields().iter().enumerate() {
+                if let Some(alias) = fs(v, "alias_target_key") {
+                    if let Some(nk) = new_key.get(alias) {
+                        entries.push(RenamePatchEntry {
+                            module_idx,
+                            kind: RenamePatchKind::AliasTargetKey,
+                            idx,
+                            old: alias.to_string(),
+                            new: nk.clone(),
+                        });
+                    }
+                }
+                if let Some(nk) = new_key.get(k.as_str()) {
+                    entries.push(RenamePatchEntry {
+                        module_idx,
+                        kind: RenamePatchKind::OwncodeKey,
+                        idx,
+                        old: k.clone(),
+                        new: nk.clone(),
+                    });
+                }
+            }
+        }
+        if let Some(tm) = a.get("thunk_map") {
+            for (idx, (_, hit)) in tm.fields().iter().enumerate() {
+                let dll = hit
+                    .as_arr()
+                    .and_then(|x| x.first())
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                let tkey = hit
+                    .as_arr()
+                    .and_then(|x| x.get(1))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                if let Some(tkey2) = per_module.get(dll).and_then(|m| m.get(tkey)) {
+                    entries.push(RenamePatchEntry {
+                        module_idx,
+                        kind: RenamePatchKind::ThunkTargetKey,
+                        idx,
+                        old: tkey.to_string(),
+                        new: tkey2.clone(),
+                    });
+                }
+            }
+        }
+        for (idx, cs) in farr(a, "callsites").iter().enumerate() {
+            let dll = fs(cs, "target_dll").unwrap_or("");
+            let tkey = fs(cs, "target_key").unwrap_or("");
+            if let Some(tkey2) = per_module.get(dll).and_then(|m| m.get(tkey)) {
+                entries.push(RenamePatchEntry {
+                    module_idx,
+                    kind: RenamePatchKind::CallsiteTargetKey,
+                    idx,
+                    old: tkey.to_string(),
+                    new: tkey2.clone(),
+                });
+            }
+        }
+    }
+    (RenamePatch { entries }, renamed)
+}
+
+/// Toggle the analyses between renamed (`forward = true`) and
+/// unrenamed (`forward = false`) states in place.  Only the
+/// recorded positions are rewritten; every other value is
+/// untouched, so the two states are exactly the two copies the
+/// pipeline previously retained side by side.
+pub fn apply_rename_patch(analyses: &mut [Json], patch: &RenamePatch, forward: bool) {
+    for e in &patch.entries {
+        let value = if forward { &e.new } else { &e.old };
+        let Some(a) = analyses.get_mut(e.module_idx) else {
+            continue;
+        };
+        match e.kind {
+            RenamePatchKind::ExportKey => {
+                if let Some(exports) = a.get_mut("exports") {
+                    if let Some(exp) = exports.arr_mut().get_mut(e.idx) {
+                        exp.set("key", Json::str(value));
+                    }
+                }
+            }
+            RenamePatchKind::OwncodeKey => {
+                if let Some(oc) = a.get_mut("owncode") {
+                    if let Some((k, _)) = oc.fields_mut().get_mut(e.idx) {
+                        *k = value.clone();
+                    }
+                }
+            }
+            RenamePatchKind::AliasTargetKey => {
+                if let Some(oc) = a.get_mut("owncode") {
+                    if let Some((_, v)) = oc.fields_mut().get_mut(e.idx) {
+                        v.set("alias_target_key", Json::str(value));
+                    }
+                }
+            }
+            RenamePatchKind::ThunkTargetKey => {
+                if let Some(tm) = a.get_mut("thunk_map") {
+                    if let Some((_, hit)) = tm.fields_mut().get_mut(e.idx) {
+                        if let Some(slot) = hit.arr_mut().get_mut(1) {
+                            *slot = Json::str(value);
+                        }
+                    }
+                }
+            }
+            RenamePatchKind::CallsiteTargetKey => {
+                if let Some(callsites) = a.get_mut("callsites") {
+                    if let Some(cs) = callsites.arr_mut().get_mut(e.idx) {
+                        cs.set("target_key", Json::str(value));
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn apply_single_site_strong_promotion(results: &mut Json) -> Vec<Json> {
     let mut changes = Vec::new();
     for mod_name in sorted_keys(results) {
@@ -3020,6 +3524,7 @@ pub fn infer_one(
     if n_strings != 0 {
         evidence.push(format!("strings:{n_strings}"));
     }
+    let mut pair_adjacent: BTreeMap<i64, i64> = BTreeMap::new();
     if !sites.is_empty() {
         // Return-use census: how many callsites exist and how
         // many ignore the return value.  Recorded for every
@@ -3048,6 +3553,96 @@ pub fn infer_one(
     }
     if sites.iter().any(|s| fb(s.site, "retval_checked_minus1")) {
         evidence.push("retval:checked-minus1".to_string());
+    }
+    {
+        // Precise consumer zero tests and 64-bit pair
+        // consumption, counted per export (see callsites).
+        let zero_tests = sites
+            .iter()
+            .filter(|s| fb(s.site, "retval_zero_test"))
+            .count();
+        if zero_tests > 0 {
+            evidence.push(format!("retval:zero-test-{zero_tests}"));
+        }
+        let pair_used = sites
+            .iter()
+            .filter(|s| fb(s.site, "retval_pair_used"))
+            .count();
+        if pair_used > 0 {
+            evidence.push(format!("retval:pair-used-{pair_used}"));
+        }
+        // Return-pair shape census (cycle 10): adjacent store,
+        // pair forwarding into the next call, and 64-bit
+        // compare consumption, counted per export like
+        // pair-used so the width gate can be calibrated
+        // against the full population.
+        let pair_store = sites
+            .iter()
+            .filter(|s| fb(s.site, "retval_pair_store_adjacent"))
+            .count();
+        if pair_store > 0 {
+            evidence.push(format!("retval:pair-store-adjacent-{pair_store}"));
+        }
+        for kind in ["explicit", "implicit"] {
+            let n = sites
+                .iter()
+                .filter(|s| fs(s.site, "retval_pair_forward") == Some(kind))
+                .count();
+            if n > 0 {
+                evidence.push(format!("retval:pair-forward-{kind}-{n}"));
+            }
+        }
+        let pair_cmp = sites
+            .iter()
+            .filter(|s| fb(s.site, "retval_pair_cmp"))
+            .count();
+        if pair_cmp > 0 {
+            evidence.push(format!("retval:pair-cmp-{pair_cmp}"));
+        }
+        // Argument-pair setup census per starting position.
+        let mut pair_setup: BTreeMap<(i64, String), i64> = BTreeMap::new();
+        for s in sites {
+            if let Some(m) = s.site.get("arg_pair_setup") {
+                for (pos, kinds) in m.fields() {
+                    if let Ok(pos) = pos.parse::<i64>() {
+                        for (kind, n) in kinds.fields() {
+                            *pair_setup.entry((pos, kind.clone())).or_insert(0) +=
+                                n.as_i64().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+        }
+        for ((pos, kind), n) in &pair_setup {
+            let (pos, n) = (*pos, *n);
+            if kind == "adjacent-load" {
+                pair_adjacent.insert(pos, n);
+            }
+            // Only positions inside the filed argc: a pair
+            // setup shape at a position the declaration does
+            // not have is setup-window residue, and tagging it
+            // as argN evidence would manufacture proof-axis
+            // contradictions (cycle 10 measurement: 169 rows).
+            if argc.map(|a| pos + 1 < a as i64).unwrap_or(false) {
+                evidence.push(format!("arg{pos}:pair-setup-{kind}-{n}"));
+            }
+        }
+    }
+    // Body width-shape census (cycle 10): fp64/fp32/int64/pair
+    // idiom classes present in the callee body.  Census only;
+    // the width gate pairs this with caller-side evidence.
+    for d in farr(own, "width_shape") {
+        if let Some(d) = d.as_str() {
+            evidence.push(format!("owncode:width-{}", d.replace(':', "-")));
+        }
+    }
+    // CFG width facts (cycle 23): provenance-tracked pair
+    // production / idiom attribution. Census only here; the
+    // width gate pairs them with a second witness.
+    for d in farr(own, "cfg_width") {
+        if let Some(d) = d.as_str() {
+            evidence.push(format!("owncode:cfg-{d}"));
+        }
     }
     if fb(own, "returns_boolish") {
         evidence.push("owncode:returns-boolish".to_string());
@@ -3268,6 +3863,10 @@ pub fn infer_one(
     // even when callers pass it loaded from memory, which votes
     // LPVOID.  Dereferenced positions are exempt (a pointer can
     // be masked for alignment and still be a pointer).
+    let arg_deref_set: BTreeSet<i64> = ints(farr(own, "arg_deref"))
+        .into_iter()
+        .chain(ints(farr(own, "stack_ptr")).into_iter().map(|s| 4 + s))
+        .collect();
     let body_scalar: BTreeSet<i64> = if alias_used {
         BTreeSet::new()
     } else {
@@ -3344,7 +3943,26 @@ pub fn infer_one(
                     .filter(|(t, _)| t.as_str() != "fwd")
                     .map(|(_, c)| *c)
                     .sum();
+                // Pair-dominance gate (cycle 98): when most
+                // callers materialize pos/pos+1 as one adjacent
+                // 8-byte load and the body never dereferences
+                // the slot, the loaded LPVOID votes are the
+                // scalar-pair pattern (double/int64 halves),
+                // not two pointers.
+                // Only the r0/r1 pair: a 64-bit scalar occupies
+                // the even register pair; adjacent loads at
+                // other positions are struct-field materialization.
+                let pair_n = if pos <= 1 {
+                    pair_adjacent.get(&0).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                let pair_dominant = strong_lpvoid == 0
+                    && !arg_deref_set.contains(&pos)
+                    && pair_n >= 3
+                    && pair_n * 2 >= sites.len() as i64;
                 if body_scalar.contains(&pos)
+                    || pair_dominant
                     || (const_zero > 2 * lpvoid && strong_lpvoid == 0)
                     || (toc_lpvoid < 2
                         && strong_lpvoid == 0
@@ -3662,6 +4280,7 @@ pub fn infer_one(
                 let mut size_lb: i64 = 0;
                 let mut widths: BTreeSet<i64> = BTreeSet::new();
                 let mut dirs: BTreeSet<&str> = BTreeSet::new();
+                let mut offsets: BTreeSet<i64> = BTreeSet::new();
                 for d in farr(own, "arg_deref_detail_transfer") {
                     let Some(d) = d.as_str() else { continue };
                     let parts: Vec<&str> = d.split(':').collect();
@@ -3674,6 +4293,7 @@ pub fn infer_one(
                     let w = parts[2].parse::<i64>().unwrap_or(0);
                     if off >= 0 {
                         size_lb = size_lb.max(off + w);
+                        offsets.insert(off);
                     }
                     widths.insert(w);
                     dirs.insert(parts[3]);
@@ -3685,6 +4305,21 @@ pub fn infer_one(
                         "arg{pos}:deref-transfer-size>={size_lb}-widths-{}-{}",
                         wlist.join(","),
                         dirs.iter().copied().collect::<Vec<_>>().join("")
+                    ));
+                    // Offset-set shape, mirroring the direct
+                    // deref-offsets census: without it a single
+                    // access at a nonzero offset (a struct
+                    // field) is indistinguishable from a
+                    // stride walk starting at the base.
+                    let offs: Vec<i64> = offsets.iter().copied().collect();
+                    let max_gap = offs
+                        .windows(2)
+                        .map(|w| w[1] - w[0])
+                        .max()
+                        .unwrap_or(0);
+                    evidence.push(format!(
+                        "arg{pos}:deref-transfer-offsets-{}-maxgap-{max_gap}",
+                        offs.len()
                     ));
                 }
             }
@@ -3896,6 +4531,58 @@ pub fn infer_one(
             agreeing.len()
         ));
     }
+    // Body-use census beyond the filed argc (cycle 10): the
+    // per-position argN tags above are generated only for
+    // pos < argc, so meaningful body use of a position at or
+    // beyond the filed argc (deref / scalar arith / zero test
+    // / branch / call-through / atomic) was previously
+    // invisible in the evidence record -- exactly the
+    // position whose existence is in question for
+    // contract-raised declarations such as stream-driver
+    // Init (argc interval [1,2], contract value 2 adopted).
+    // Recorded as owncode:body-use-{pos}-{class}, not as an
+    // argN tag: it is a lower-bound witness for the position,
+    // and whether it contradicts the filed argc is the proof
+    // axis's decision, not the census's.  Mere register
+    // contact is not recorded (not argc evidence).
+    if let Some(a) = argc {
+        let mut classes: BTreeMap<i64, BTreeSet<&str>> = BTreeMap::new();
+        for (field, class) in [
+            ("arg_deref", "deref"),
+            ("arg_arith", "arith"),
+            ("arg_test0", "test0"),
+            ("arg_call", "call"),
+        ] {
+            for pos in ints(farr(own, field)) {
+                if pos >= a && pos <= 7 {
+                    classes.entry(pos).or_default().insert(class);
+                }
+            }
+        }
+        for d in farr(own, "arg_branch_cond") {
+            if let Some((p, _)) = d.as_str().and_then(|d| d.split_once(':')) {
+                if let Ok(pos) = p.parse::<i64>() {
+                    if pos >= a && pos <= 7 {
+                        classes.entry(pos).or_default().insert("branch");
+                    }
+                }
+            }
+        }
+        for d in farr(own, "arg_atomic") {
+            if let Some((p, _)) = d.as_str().and_then(|d| d.split_once(':')) {
+                if let Ok(pos) = p.parse::<i64>() {
+                    if pos >= a && pos <= 7 {
+                        classes.entry(pos).or_default().insert("atomic");
+                    }
+                }
+            }
+        }
+        for (pos, set) in classes {
+            for class in set {
+                evidence.push(format!("owncode:body-use-{pos}-{class}"));
+            }
+        }
+    }
     if strong_adopted {
         evidence.push("callsites:addr-literal".to_string());
     }
@@ -3919,6 +4606,10 @@ pub fn infer_one(
             Json::Bool(fb(own, "alias_returns_boolish")),
         );
         eff_own.set("returns_ptr", Json::Bool(fb(own, "alias_returns_ptr")));
+        eff_own.set(
+            "returns_arg0",
+            Json::Bool(fb(own, "alias_returns_arg0")),
+        );
         eff_own.set("saw_return", Json::Bool(fb(own, "alias_saw_return")));
     }
     let ret_known = if argc.is_some() || !sites.is_empty() || own.truthy() {
@@ -3996,6 +4687,36 @@ pub fn infer_one(
     {
         ret = "LPVOID";
         evidence.push("retval:consumer-deref-ptr".to_string());
+    }
+    // Return-is-arg0 identity (cycle 98): every return point
+    // leaves r0 holding incoming arg0, so when arg0 is typed
+    // as a pointer the return type is arg0's type, regardless
+    // of the consumer-deref ratio (which flips on a single
+    // additional non-deref flow at the 80% boundary).
+    if matches!(ret, "DWORD" | "BOOL" | "void")
+        && consumer_deref >= 3
+        && flow_args > 0
+        && consumer_deref * 2 >= flow_args
+        && fb(&eff_own, "returns_arg0")
+        && argc.map(|a| a >= 1).unwrap_or(false)
+        && arg_types
+            .get(&0)
+            .map(|t| {
+                matches!(
+                    t.as_str(),
+                    "LPVOID" | "LPSTR" | "LPWSTR" | "LPDWORD" | "FARPROC"
+                )
+            })
+            .unwrap_or(false)
+    {
+        ret = match arg_types[&0].as_str() {
+            "LPSTR" => "LPSTR",
+            "LPWSTR" => "LPWSTR",
+            "LPDWORD" => "LPDWORD",
+            "FARPROC" => "FARPROC",
+            _ => "LPVOID",
+        };
+        evidence.push("owncode:returns-arg0-ptr".to_string());
     }
     let has_code_evidence = argc.is_some() || !sites.is_empty();
     let mut confidence: &'static str = if !has_code_evidence {
@@ -4211,7 +4932,13 @@ pub fn infer_signatures_with_stats(
     } else {
         (analyses_in.to_vec(), BTreeSet::new())
     };
-    infer_signatures_renamed(&analyses, &renamed, resolutions, ce_version)
+    infer_signatures_renamed(
+        &analyses,
+        &renamed,
+        resolutions,
+        ce_version,
+        &crate::loso::Mask::new(),
+    )
 }
 
 /// As `infer_signatures_with_stats`, for analyses the caller has
@@ -4223,7 +4950,28 @@ pub fn infer_signatures_with_stats_prerenamed(
     resolutions: &BTreeMap<(String, String), Json>,
     ce_version: Option<(i64, i64)>,
 ) -> (Json, Json) {
-    infer_signatures_renamed(analyses, renamed, resolutions, ce_version)
+    infer_signatures_renamed(
+        analyses,
+        renamed,
+        resolutions,
+        ce_version,
+        &crate::loso::Mask::new(),
+    )
+}
+
+/// As `infer_signatures_with_stats_prerenamed`, with a
+/// leave-one-source-out mask (see crate::loso).  Input-strip
+/// sources must already be removed from `analyses`; this gates
+/// the cross-entry (twin) and contract rules inside initial
+/// inference and the joint fixpoint edges.
+pub fn infer_signatures_with_stats_prerenamed_masked(
+    analyses: &[Json],
+    renamed: &BTreeSet<(String, String)>,
+    resolutions: &BTreeMap<(String, String), Json>,
+    ce_version: Option<(i64, i64)>,
+    loso_mask: &crate::loso::Mask,
+) -> (Json, Json) {
+    infer_signatures_renamed(analyses, renamed, resolutions, ce_version, loso_mask)
 }
 
 fn infer_signatures_renamed(
@@ -4231,7 +4979,10 @@ fn infer_signatures_renamed(
     renamed: &BTreeSet<(String, String)>,
     resolutions: &BTreeMap<(String, String), Json>,
     ce_version: Option<(i64, i64)>,
+    loso_mask: &crate::loso::Mask,
 ) -> (Json, Json) {
+    let loso_twin = crate::loso::masked(loso_mask, "twin");
+    let loso_contract = crate::loso::masked(loso_mask, "contract");
     let mut by_dll_key: HashMap<(String, String), &Json> = HashMap::new();
     let mut by_dll_ord: HashMap<(String, i64), &Json> = HashMap::new();
     for a in analyses {
@@ -4246,6 +4997,7 @@ fn infer_signatures_renamed(
             }
         }
     }
+    crate::infer_run::rss_trace("infer:enter");
     let mut sites_by_target: HashMap<(String, String), Vec<SiteRef>> = HashMap::new();
     for a in analyses {
         for cs in farr(a, "callsites") {
@@ -4315,6 +5067,7 @@ fn infer_signatures_renamed(
             }
         }
     }
+    crate::infer_run::rss_trace("infer:sites+consumer-built");
     let mut results_fields: Vec<(String, Json)> = Vec::new();
     for a in analyses {
         let mod_name = fs(a, "module").unwrap_or("").to_string();
@@ -4357,11 +5110,14 @@ fn infer_signatures_renamed(
         }
     }
     let mut results = Json::Obj(results_fields);
-    apply_forward_wrapper_rule(&mut results, &analyses);
-    apply_twin_anchored_wrapper_rule(&mut results, &analyses);
-    apply_mode_correct_twin_propagation(&mut results, &analyses);
-    // Forwarder pass.
-    for a in analyses {
+    crate::infer_run::rss_trace("infer:infer-one-done");
+    if !loso_twin {
+        apply_forward_wrapper_rule(&mut results, &analyses);
+        apply_twin_anchored_wrapper_rule(&mut results, &analyses);
+        apply_mode_correct_twin_propagation(&mut results, &analyses);
+    }
+    // Forwarder pass (cross-entry identity transfer: twin bundle).
+    for a in if loso_twin { &[][..] } else { analyses } {
         let mod_name = fs(a, "module").unwrap_or("").to_string();
         for e in farr(a, "exports") {
             let fwd = match fs(e, "forwarder") {
@@ -4409,16 +5165,27 @@ fn infer_signatures_renamed(
             }
         }
     }
-    if ce_version.is_some() {
+    if ce_version.is_some() && !loso_contract {
         apply_stream_driver_rule(&mut results, ce_version);
         apply_stream_driver_family_rule(&mut results, ce_version);
     }
-    apply_twin_transfer_rule(&mut results, None, None, None);
+    crate::infer_run::rss_trace("infer:twin-rules-done");
+    if !loso_twin {
+        apply_twin_transfer_rule(&mut results, None, None, None);
+    }
+    crate::infer_run::rss_trace("infer:pre-joint");
     let (_joint_changes, joint_stats) =
-        crate::joint::apply_joint_fixpoint_pass_prerenamed(analyses, &mut results);
+        crate::joint::apply_joint_fixpoint_pass_prerenamed_masked(
+            analyses,
+            &mut results,
+            loso_mask,
+        );
+    crate::infer_run::rss_trace("infer:joint-done");
     apply_single_site_strong_promotion(&mut results);
     apply_dyninv_static_rule(&mut results, &analyses);
-    apply_alias_prefix_rule(&mut results, &analyses);
+    if !loso_twin {
+        apply_alias_prefix_rule(&mut results, &analyses);
+    }
     (results, joint_stats)
 }
 
@@ -5115,4 +5882,1887 @@ pub fn apply_bool_return(results: &mut Json) -> Vec<Json> {
         }
     }
     changes
+}
+
+/// Return-semantics layer: two-witness typing of DWORD
+/// returns.  Each class needs a producer-side witness and a
+/// consumer-side witness, with explicit counter-evidence
+/// vetoes; no name morphology is read here.
+///
+/// - BOOL: the body value domain is {0,1}-literal at every
+///   scanned return point (owncode:returns-boolish, made
+///   path-sensitive at joins in scan.rs) AND a consumer
+///   zero-tests the result (precise retval:zero-test, or a
+///   flow into a test0/branch-zero argument position).
+///   Either alone is weak: {0,1} literals are also
+///   success/failure status DWORDs, and zero tests also fit
+///   pointers and sizes.  Vetoes: comparison against a
+///   nonzero constant, dereference, -1 check, destruction
+///   flow, call-through, consumer deref.
+/// - HANDLE: the result flows into destruction-verb
+///   consumers at least twice, concentrated on one destroyer
+///   kind (lifecycle pairing), is stored by callers, and is
+///   zero-tested; scalar-use counter-evidence (consumer
+///   arithmetic / signed branch, small positive comparison
+///   constants) vetoes, as does a boolish body.  This drops
+///   the generation-verb name requirement of the earlier
+///   handle rule in exchange for the zero-test and vetoes.
+/// - LPVOID: the result flows into argument positions the
+///   consumers dereference at least twice and in at least
+///   80% of its flows, without destruction pairing (that is
+///   the HANDLE shape) and without a boolish body.
+pub fn apply_return_semantics(results: &mut Json) -> Vec<Json> {
+    fn tag_num(ev: &[String], prefix: &str) -> i64 {
+        ev.iter()
+            .filter_map(|t| t.strip_prefix(prefix))
+            .filter_map(|rest| rest.parse::<i64>().ok())
+            .max()
+            .unwrap_or(0)
+    }
+    let mut changes = Vec::new();
+    let modules: Vec<String> = match results {
+        Json::Obj(m) => m.iter().map(|(k, _)| k.clone()).collect(),
+        _ => return changes,
+    };
+    for module in modules {
+        let keys: Vec<String> = match results.get(&module) {
+            Some(Json::Obj(m)) => m.iter().map(|(k, _)| k.clone()).collect(),
+            _ => continue,
+        };
+        for key in keys {
+            let Some(e) = results.get(&module).and_then(|m| m.get(&key)) else {
+                continue;
+            };
+            if fs(e, "export_kind") == Some("data") {
+                continue;
+            }
+            let proto = fs(e, "prototype").unwrap_or("").to_string();
+            let (ret, _types, _argc) =
+                parse_prototype(proto.trim_end_matches(';'));
+            if ret.as_deref() != Some("DWORD") {
+                continue;
+            }
+            let ev = evidence_of(e);
+            let has = |tag: &str| ev.iter().any(|t| t == tag);
+            let has_prefix = |prefix: &str| {
+                ev.iter().any(|t| t.starts_with(prefix))
+            };
+            let boolish = has("owncode:returns-boolish");
+            let zero_test = tag_num(&ev, "retval:zero-test-");
+            let destroyed = tag_num(&ev, "retval:destroyed-");
+            let destroyer_top = ev
+                .iter()
+                .filter_map(|t| t.strip_prefix("retval:destroyer-kinds-"))
+                .filter_map(|rest| rest.split_once("-top-"))
+                .filter_map(|(_, top)| top.parse::<i64>().ok())
+                .max()
+                .unwrap_or(0);
+            let consumer_deref = tag_num(&ev, "retval:consumer-deref-");
+            let flow_args = tag_num(&ev, "retval:flow-arg-");
+            let mut cmp_nonzero = false;
+            let mut cmp_small_positive = false;
+            for t in &ev {
+                if let Some(rest) = t.strip_prefix("retval:cmp-") {
+                    for part in rest.split(',') {
+                        if let Some((v, _n)) = part.split_once('x') {
+                            if let Ok(v) = v.parse::<i64>() {
+                                if v != 0 {
+                                    cmp_nonzero = true;
+                                }
+                                if v > 0 && v <= 65535 {
+                                    cmp_small_positive = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let scalar_use = tag_num(&ev, "retval:consumer-arith-") > 0
+                || tag_num(&ev, "retval:consumer-branch-signed-") > 0;
+            let class = if boolish
+                && (zero_test >= 1
+                    || tag_num(&ev, "retval:consumer-test0-") >= 1
+                    || tag_num(&ev, "retval:consumer-branch-zero-") >= 1)
+                && !cmp_nonzero
+                && !has("retval:used-ptr")
+                && !has("retval:checked-minus1")
+                && destroyed == 0
+                && !has_prefix("retval:called-")
+                && consumer_deref == 0
+            {
+                Some("BOOL")
+            } else if !boolish
+                && destroyed >= 2
+                && destroyer_top >= 2
+                && has("retval:stored")
+                && zero_test >= 1
+                && !cmp_small_positive
+                && !scalar_use
+                && !has_prefix("retval:called-")
+                && !has("retval:used-ptr")
+            {
+                Some("HANDLE")
+            } else if !boolish
+                && consumer_deref >= 2
+                && flow_args > 0
+                && consumer_deref * 5 >= flow_args * 4
+                && destroyed < 2
+            {
+                Some("LPVOID")
+            } else {
+                None
+            };
+            let Some(class) = class else { continue };
+            let new_proto = format!("{class}{}", &proto["DWORD".len()..]);
+            changes.push(obj(vec![
+                ("module", Json::str(&module)),
+                ("export", Json::str(&key)),
+                ("old_prototype", Json::str(&proto)),
+                ("new_prototype", Json::str(&new_proto)),
+                ("zero_test", Json::int(zero_test)),
+                ("destroyed", Json::int(destroyed)),
+                ("consumer_deref", Json::int(consumer_deref)),
+                ("flow_args", Json::int(flow_args)),
+                ("mechanism", Json::str("return-semantics")),
+            ]));
+            if let Some(e) =
+                results.get_mut(&module).and_then(|m| m.get_mut(&key))
+            {
+                e.set("prototype", Json::str(&new_proto));
+                let mut ev = evidence_of(e);
+                ev.push(format!("retval:semantics-{class}"));
+                set_evidence(e, ev);
+            }
+        }
+    }
+    changes
+}
+
+/// String-type layer: two-witness typing of LPVOID argument
+/// positions as LPWSTR/LPSTR.  Width alone does not prove a
+/// string (WORD/BYTE arrays and struct fields share the
+/// width), so each gate pairs the access width with a
+/// stride shape or a pair donor, with explicit vetoes.
+/// Name suffixes are never type evidence: the A/W suffix
+/// only identifies a pair for propagation, and the donor
+/// position must already carry a string type from device
+/// evidence (caller string literals, or this layer's
+/// stride gates).
+///
+/// - Gate A (direct stride): the body's recorded deref
+///   accesses at the position are exactly width w (1 or 2),
+///   at 2-3 offsets forming a stride-w run from the base
+///   (offset count c, max gap w, size lower bound c*w, i.e.
+///   recorded offsets {0, w[, 2w]}).  Indexed accesses are
+///   not in the census and pointer arithmetic shifts the
+///   recorded offsets, so this is a strong shape, not a
+///   proof; offset counts above 3 are excluded because
+///   word-field structs (SYSTEMTIME shape) live there.
+/// - Gate B (transfer stride): the same shape in the
+///   transfer census (the position is forwarded to an
+///   internal callee that accesses it that way), the body
+///   is not a stub (a scalar forwarded as a table index
+///   produces the same transfer shape), and any direct
+///   deref census is width-compatible with at most 3
+///   offsets.
+/// - Gate C (A/W pair): same module, same stem, A/W pair,
+///   equal argc, the counterpart position already has the
+///   opposite-width string type, the target position is
+///   LPVOID/DWORD with no width-contradicting deref census
+///   and no scalar-use evidence.
+///
+/// Vetoes (all gates): scalar-out census, call-through,
+/// a deref/transfer width set containing any width other
+/// than the candidate width, data exports.  Argc and
+/// confidence are unchanged.  Direction (const vs mutable)
+/// is left to the generator, which keeps positions the
+/// body writes through in the mutable form.
+pub fn apply_string_types(results: &mut Json) -> Vec<Json> {
+    apply_string_types_masked(results, true)
+}
+
+/// As `apply_string_types`, with the A/W-pair propagation
+/// phase (cross-entry type transfer, LOSO twin source)
+/// disabled when the twin source is masked (crate::loso).
+/// Phase 1 (direct/transfer stride from own evidence) is
+/// unaffected.
+pub fn apply_string_types_masked(
+    results: &mut Json,
+    allow_aw_pair: bool,
+) -> Vec<Json> {
+    #[derive(Clone, Copy)]
+    struct Census {
+        size: i64,
+        width: Option<i64>, // Some(w) when widths == {w}
+        other_width: bool,
+        offsets: i64,
+        max_gap: i64,
+    }
+    fn census(ev: &[String], pos: usize, transfer: bool) -> Option<Census> {
+        let size_prefix = if transfer {
+            format!("arg{pos}:deref-transfer-size>=")
+        } else {
+            format!("arg{pos}:deref-size>=")
+        };
+        let off_prefix = if transfer {
+            format!("arg{pos}:deref-transfer-offsets-")
+        } else {
+            format!("arg{pos}:deref-offsets-")
+        };
+        let mut out: Option<Census> = None;
+        for t in ev {
+            if let Some(rest) = t.strip_prefix(&size_prefix) {
+                // "{size}-widths-{w[,w...]}-{dirs}"
+                let Some((size, rest)) = rest.split_once("-widths-") else {
+                    continue;
+                };
+                let Some((wlist, _dirs)) = rest.rsplit_once('-') else {
+                    continue;
+                };
+                let widths: Vec<i64> = wlist
+                    .split(',')
+                    .filter_map(|w| w.parse::<i64>().ok())
+                    .collect();
+                out = Some(Census {
+                    size: size.parse::<i64>().unwrap_or(0),
+                    width: if widths.len() == 1 {
+                        Some(widths[0])
+                    } else {
+                        None
+                    },
+                    other_width: widths.len() != 1,
+                    offsets: 0,
+                    max_gap: 0,
+                });
+            } else if let Some(rest) = t.strip_prefix(&off_prefix) {
+                // "{count}-maxgap-{gap}"
+                if let Some((count, gap)) = rest.split_once("-maxgap-") {
+                    if let Some(c) = out.as_mut() {
+                        c.offsets = count.parse::<i64>().unwrap_or(0);
+                        c.max_gap = gap.parse::<i64>().unwrap_or(0);
+                    }
+                }
+            }
+        }
+        out
+    }
+    fn stride_width(c: &Census) -> Option<i64> {
+        let w = c.width?;
+        if (w == 1 || w == 2)
+            && (2..=3).contains(&c.offsets)
+            && c.max_gap == w
+            && c.size == c.offsets * w
+        {
+            Some(w)
+        } else {
+            None
+        }
+    }
+    fn vetoed(ev: &[String], pos: usize, w: i64) -> bool {
+        for t in ev {
+            if t.starts_with(&format!("arg{pos}:scalar-out-"))
+                || t == &format!("arg{pos}:called")
+            {
+                return true;
+            }
+        }
+        for transfer in [false, true] {
+            if let Some(c) = census(ev, pos, transfer) {
+                if c.other_width || c.width != Some(w) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    fn rebuild(proto: &str, repl: &BTreeMap<usize, &'static str>) -> Option<String> {
+        let open = proto.find('(')?;
+        let close = proto.rfind(')')?;
+        if close <= open {
+            return None;
+        }
+        let inner = &proto[open + 1..close];
+        if inner.trim().is_empty() || inner.trim() == "void" {
+            return None;
+        }
+        let mut parts: Vec<String> = Vec::new();
+        let mut depth = 0i32;
+        let mut cur = String::new();
+        for ch in inner.chars() {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                ',' if depth == 0 => {
+                    parts.push(cur.clone());
+                    cur = String::new();
+                    continue;
+                }
+                _ => {}
+            }
+            cur.push(ch);
+        }
+        parts.push(cur);
+        for (pos, new_type) in repl {
+            let part = parts.get_mut(*pos)?;
+            let trimmed = part.trim_start();
+            let lead = part.len() - trimmed.len();
+            // Replace the leading type token, keep the rest
+            // (parameter name / declarator) untouched.
+            let tok_end = trimmed
+                .find(|c: char| c.is_whitespace() || c == '*')
+                .unwrap_or(trimmed.len());
+            *part = format!(
+                "{}{}{}",
+                &part[..lead],
+                new_type,
+                &trimmed[tok_end..]
+            );
+        }
+        Some(format!(
+            "{}({}){}",
+            &proto[..open],
+            parts.join(","),
+            &proto[close + 1..]
+        ))
+    }
+
+    let modules: Vec<String> = match results {
+        Json::Obj(m) => m.iter().map(|(k, _)| k.clone()).collect(),
+        _ => return Vec::new(),
+    };
+    // Snapshot (module, key) -> (prototype, types, evidence).
+    let mut snap: BTreeMap<(String, String), (String, Vec<String>, Vec<String>)> =
+        BTreeMap::new();
+    for module in &modules {
+        let keys: Vec<String> = match results.get(module) {
+            Some(Json::Obj(m)) => m.iter().map(|(k, _)| k.clone()).collect(),
+            _ => continue,
+        };
+        for key in keys {
+            let Some(e) = results.get(module).and_then(|m| m.get(&key)) else {
+                continue;
+            };
+            if fs(e, "export_kind") == Some("data") {
+                continue;
+            }
+            let proto = fs(e, "prototype").unwrap_or("").to_string();
+            let (_ret, types, argc) =
+                parse_prototype(proto.trim_end_matches(';'));
+            if argc.is_none() {
+                continue;
+            }
+            snap.insert(
+                (module.clone(), key),
+                (proto, types, evidence_of(e)),
+            );
+        }
+    }
+
+    // Phase 1: stride gates A/B on LPVOID positions.
+    // (module, key, pos) -> (new type, mechanism)
+    let mut decided: BTreeMap<(String, String, usize), (&'static str, &'static str)> =
+        BTreeMap::new();
+    for ((module, key), (_proto, types, ev)) in &snap {
+        for (pos, t) in types.iter().enumerate() {
+            if t != "LPVOID" {
+                continue;
+            }
+            let direct = census(ev, pos, false);
+            let transfer = census(ev, pos, true);
+            let gate_a = direct.as_ref().and_then(stride_width);
+            let gate_b = if ev.iter().any(|t| t == "owncode:stub") {
+                None
+            } else {
+                transfer.as_ref().and_then(stride_width).filter(|_| {
+                    direct
+                        .map(|c| c.width.is_some() && c.offsets <= 3)
+                        .unwrap_or(true)
+                })
+            };
+            let (w, mech) = match (gate_a, gate_b) {
+                (Some(w), _) => (w, "string-types-direct-stride"),
+                (None, Some(w)) => (w, "string-types-transfer-stride"),
+                (None, None) => continue,
+            };
+            if vetoed(ev, pos, w) {
+                continue;
+            }
+            decided.insert(
+                (module.clone(), key.clone(), pos),
+                (if w == 2 { "LPWSTR" } else { "LPSTR" }, mech),
+            );
+        }
+    }
+
+    // Phase 2: A/W pair propagation.  The donor type is the
+    // snapshot type or a phase-1 decision; the suffix only
+    // identifies the pair.  Cross-entry transfer: gated by
+    // the LOSO twin mask.
+    if !allow_aw_pair {
+        // Skip pair propagation; phase-1 decisions still apply.
+    } else {
+    let type_of = |module: &str, key: &str, pos: usize| -> Option<String> {
+        if let Some((t, _)) =
+            decided.get(&(module.to_string(), key.to_string(), pos))
+        {
+            return Some(t.to_string());
+        }
+        snap.get(&(module.to_string(), key.to_string()))
+            .and_then(|(_, types, _)| types.get(pos).cloned())
+    };
+    let mut pair_decided: Vec<((String, String, usize), &'static str)> = Vec::new();
+    for ((module, key), (_proto, types, ev)) in &snap {
+        let Some(last) = key.chars().last() else { continue };
+        if (last != 'A' && last != 'W') || key.len() < 2 {
+            continue;
+        }
+        let other = format!(
+            "{}{}",
+            &key[..key.len() - 1],
+            if last == 'W' { 'A' } else { 'W' }
+        );
+        let Some((_, other_types, _)) =
+            snap.get(&(module.clone(), other.clone()))
+        else {
+            continue;
+        };
+        if other_types.len() != types.len() {
+            continue;
+        }
+        let (w, want, donor_want) = if last == 'W' {
+            (2, "LPWSTR", "LPSTR")
+        } else {
+            (1, "LPSTR", "LPWSTR")
+        };
+        for (pos, t) in types.iter().enumerate() {
+            if t != "LPVOID" && t != "DWORD" {
+                continue;
+            }
+            if decided.contains_key(&(module.clone(), key.clone(), pos)) {
+                continue;
+            }
+            if type_of(module, &other, pos).as_deref() != Some(donor_want) {
+                continue;
+            }
+            if vetoed(ev, pos, w) {
+                continue;
+            }
+            let scalar = ev.iter().any(|t| {
+                t.starts_with(&format!("arg{pos}:const-shape-"))
+                    || t.starts_with(&format!("arg{pos}:bool-"))
+                    || t == &format!("arg{pos}:arith")
+            });
+            if scalar {
+                continue;
+            }
+            pair_decided.push(((module.clone(), key.clone(), pos), want));
+        }
+    }
+    for (k, want) in pair_decided {
+        decided.entry(k).or_insert((want, "string-types-aw-pair"));
+    }
+
+    }
+    // Apply, one prototype rewrite per declaration.
+    let mut by_decl: BTreeMap<(String, String), BTreeMap<usize, &'static str>> =
+        BTreeMap::new();
+    for ((module, key, pos), (new_type, _)) in &decided {
+        by_decl
+            .entry((module.clone(), key.clone()))
+            .or_default()
+            .insert(*pos, new_type);
+    }
+    let mut changes = Vec::new();
+    for ((module, key), repl) in &by_decl {
+        let Some((proto, _types, _ev)) =
+            snap.get(&(module.clone(), key.clone()))
+        else {
+            continue;
+        };
+        let Some(new_proto) = rebuild(proto, repl) else {
+            continue;
+        };
+        for (pos, new_type) in repl {
+            let mech = decided
+                .get(&(module.clone(), key.clone(), *pos))
+                .map(|(_, m)| *m)
+                .unwrap_or("string-types");
+            changes.push(obj(vec![
+                ("module", Json::str(module)),
+                ("export", Json::str(key)),
+                ("pos", Json::int(*pos as i64)),
+                ("old_prototype", Json::str(proto)),
+                ("new_prototype", Json::str(&new_proto)),
+                ("new_type", Json::str(new_type)),
+                ("mechanism", Json::str(mech)),
+            ]));
+        }
+        if let Some(e) = results.get_mut(module).and_then(|m| m.get_mut(key)) {
+            e.set("prototype", Json::str(&new_proto));
+            let mut ev = evidence_of(e);
+            for (pos, new_type) in repl {
+                let mech = decided
+                    .get(&(module.clone(), key.clone(), *pos))
+                    .map(|(_, m)| *m)
+                    .unwrap_or("string-types");
+                let kind = mech.strip_prefix("string-types-").unwrap_or(mech);
+                ev.push(format!("arg{pos}:string-type-{new_type}-{kind}"));
+            }
+            set_evidence(e, ev);
+        }
+    }
+    changes
+}
+
+/// 64-bit width typing (cycle 10): DOUBLE / LONGLONG /
+/// ULONGLONG for return slots and argument register pairs
+/// that the image shows carrying one 8-byte value.
+///
+/// The pre-cycle engine had no 8-byte type in any declaration:
+/// a double return was filed as DWORD (half the value) with
+/// the second word appearing as an extra DWORD argument on
+/// the input side.  Pair consumption at call sites
+/// (retval:pair-used) proves width but not kind -- the same
+/// census fires for double, int64 and two-value returns --
+/// so kind is decided by independent witnesses:
+///
+/// - Body shape (owncode:width-* census): soft-float
+///   exponent unpack idioms (exp-shift20, exp-mask,
+///   implicit-bit, exp-bias, exp-shiftpair) versus int64
+///   carry chains / 64-bit multiplies / sign extension /
+///   pair compares.  A sign-bit flip/clear on the high word
+///   with pair consumption is the double negate/abs shape.
+/// - Caller shape: adjacent-slot pair store, explicit pair
+///   forwarding into the next call's argument pair,
+///   adjacent-load pair setup, sign/zero-extension pair
+///   setup (the latter also fixes int64 signedness; without
+///   signedness evidence an int64 slot is left untyped
+///   rather than guessed signed or unsigned).
+/// - Flow (constraint propagation): a pair value flowing
+///   from a kind-decided return slot into an argument pair,
+///   or from an undecided pair return into a kind-decided
+///   argument pair, carries the kind across, provided the
+///   receiving slot has its own pair evidence.  Seeds always
+///   require body shape; propagation never creates a seed.
+///
+/// Two witnesses are required throughout: pair-width
+/// evidence AND kind evidence.  A pair return whose kind no
+/// witness decides is tagged retval:width-pair-unresolved
+/// and left DWORD -- width known, kind honestly unknown.
+/// Argument pairs fold two DWORD/LPVOID slots into one
+/// 8-byte slot (positions 0 and 2 only: the measured pair
+/// alignment); evidence tags for folded/shifted positions
+/// are remapped to the new numbering.  Name semantics are
+/// never evidence.
+pub fn apply_width_types(results: &mut Json, analyses: &[Json]) -> Vec<Json> {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Kind {
+        Double,
+        Int64Signed,
+        Int64Unsigned,
+        Int64UnknownSign,
+    }
+    impl Kind {
+        fn family(self) -> &'static str {
+            match self {
+                Kind::Double => "double",
+                _ => "int64",
+            }
+        }
+        fn type_name(self) -> Option<&'static str> {
+            match self {
+                Kind::Double => Some("DOUBLE"),
+                Kind::Int64Signed => Some("LONGLONG"),
+                Kind::Int64Unsigned => Some("ULONGLONG"),
+                Kind::Int64UnknownSign => None,
+            }
+        }
+    }
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+    enum Slot {
+        Ret,
+        Arg(usize),
+    }
+    struct Row {
+        proto: String,
+        ret: Option<String>,
+        types: Vec<String>,
+        ev: Vec<String>,
+        pair_used: i64,
+        sites: i64,
+        pair_store: i64,
+        pair_fwd_explicit: i64,
+        pair_cmp: i64,
+        fp64_strong: usize,
+        int64_idioms: usize,
+        sign_bit: bool,
+        sign_extend_idiom: bool,
+        arith: BTreeSet<usize>,
+        setup: BTreeMap<(usize, String), i64>,
+        cfg: BTreeSet<String>,
+    }
+    impl Row {
+        fn cfg_has(&self, fact: &str) -> bool {
+            self.cfg.contains(fact)
+        }
+        fn setup_n(&self, pos: usize, kind: &str) -> i64 {
+            self.setup
+                .get(&(pos, kind.to_string()))
+                .copied()
+                .unwrap_or(0)
+        }
+        /// Pair-width evidence for the return slot.
+        fn pair_return(&self) -> bool {
+            if self.ret.as_deref() != Some("DWORD") {
+                return false;
+            }
+            if self.ev.iter().any(|t| {
+                t == "owncode:returns-boolish"
+                    || t.starts_with("retval:used-ptr")
+                    || t.starts_with("retval:called")
+                    || t.starts_with("retval:destroyed")
+            }) {
+                return false;
+            }
+            (self.pair_used >= 2 && self.pair_used * 4 >= self.sites.max(1))
+                || (self.pair_store >= 1 && self.pair_used >= 1)
+                || self.pair_fwd_explicit >= 1
+                || (self.fp64_strong >= 1 && self.pair_used >= 1)
+                || (self.int64_idioms >= 1
+                    && self.pair_used >= 1
+                    && self.pair_used * 10 >= self.sites.max(1))
+                // CFG all-paths pair production (cycle 23) is a
+                // width witness; it still needs a second witness:
+                // caller pair consumption, or the body idiom
+                // census for the carry-linked int64 shape.
+                || (self.cfg_has("ret-pair") && self.pair_used >= 1)
+                || (self.cfg_has("ret-pair-int64")
+                    && self.int64_idioms >= 1)
+        }
+        fn signedness(&self, pos: Option<usize>) -> Kind {
+            let sign = self.sign_extend_idiom
+                || pos.map(|p| self.setup_n(p, "sign-extend")).unwrap_or(0) >= 1;
+            let zero = pos.map(|p| self.setup_n(p, "zero-extend")).unwrap_or(0);
+            let adjacent =
+                pos.map(|p| self.setup_n(p, "adjacent-load")).unwrap_or(0);
+            if sign {
+                Kind::Int64Signed
+            } else if zero >= 2 && adjacent >= 1 {
+                Kind::Int64Unsigned
+            } else {
+                Kind::Int64UnknownSign
+            }
+        }
+        /// Kind evidence from body shape alone (seed grade).
+        fn body_kind(&self, pos: Option<usize>) -> Option<Kind> {
+            if self.fp64_strong >= 1 && self.int64_idioms == 0 {
+                return Some(Kind::Double);
+            }
+            // A single int64 idiom is not kind evidence: a
+            // pair compare is also the double-compare shape,
+            // and one carry chain is ordinary 64-bit
+            // intermediate math in a 32-bit function.  Two
+            // idioms, or the sign-extension idiom, seed.
+            if self.fp64_strong == 0
+                && (self.int64_idioms >= 2 || self.sign_extend_idiom)
+            {
+                return Some(self.signedness(pos));
+            }
+            None
+        }
+        fn arg_pair_vetoed(&self, pos: usize) -> bool {
+            self.ev.iter().any(|t| {
+                [pos, pos + 1].iter().any(|p| {
+                    t.starts_with(&format!("arg{p}:deref"))
+                        || t.starts_with(&format!("arg{p}:scalar-out-"))
+                        || t == &format!("arg{p}:called")
+                        || t.starts_with(&format!("arg{p}:setup-string"))
+                        || t.starts_with(&format!("arg{p}:setup-addr"))
+                })
+            })
+        }
+        fn arg_pair_generic(&self, pos: usize) -> bool {
+            pos + 1 < self.types.len()
+                && [pos, pos + 1]
+                    .iter()
+                    .all(|p| matches!(self.types[*p].as_str(), "DWORD" | "LPVOID"))
+                && !self.arg_pair_vetoed(pos)
+        }
+        /// Pair-width evidence for an argument pair slot.
+        fn arg_pair_evidence(&self, pos: usize) -> bool {
+            // Adjacent-load pair materialization is the pair
+            // witness; sign/zero-extension setup alone is not
+            // (mov rN,#0 is ordinary argument setup and fired
+            // on hundreds of rows in the cycle-10 census), it
+            // only fixes signedness once the pair is proven.
+            let adjacent = self.setup_n(pos, "adjacent-load");
+            let arith_both =
+                self.arith.contains(&pos) && self.arith.contains(&(pos + 1));
+            let arith_any =
+                self.arith.contains(&pos) || self.arith.contains(&(pos + 1));
+            (adjacent >= 1 && arith_both)
+                || (adjacent >= 2 && arith_any)
+                || (adjacent >= 1 && arith_any && self.pair_return())
+        }
+    }
+
+    let modules: Vec<String> = match results {
+        Json::Obj(m) => m.iter().map(|(k, _)| k.clone()).collect(),
+        _ => return Vec::new(),
+    };
+    let mut snap: BTreeMap<(String, String), Row> = BTreeMap::new();
+    let mut module_by_lower: BTreeMap<String, String> = BTreeMap::new();
+    for module in &modules {
+        module_by_lower.insert(module.to_lowercase(), module.clone());
+        let keys: Vec<String> = match results.get(module) {
+            Some(Json::Obj(m)) => m.iter().map(|(k, _)| k.clone()).collect(),
+            _ => continue,
+        };
+        for key in keys {
+            let Some(e) = results.get(module).and_then(|m| m.get(&key)) else {
+                continue;
+            };
+            if fs(e, "export_kind") == Some("data") {
+                continue;
+            }
+            let proto = fs(e, "prototype").unwrap_or("").to_string();
+            let (ret, types, argc) =
+                parse_prototype(proto.trim_end_matches(';'));
+            if argc.is_none() {
+                continue;
+            }
+            let ev = evidence_of(e);
+            let num = |pat: &str| -> i64 {
+                ev.iter()
+                    .filter_map(|t| t.strip_prefix(pat))
+                    .filter_map(|r| r.parse::<i64>().ok())
+                    .max()
+                    .unwrap_or(0)
+            };
+            let mut setup: BTreeMap<(usize, String), i64> = BTreeMap::new();
+            let mut arith: BTreeSet<usize> = BTreeSet::new();
+            for t in &ev {
+                if let Some(rest) = t.strip_prefix("arg") {
+                    if let Some((p, tail)) = rest.split_once(':') {
+                        if let Ok(p) = p.parse::<usize>() {
+                            if tail == "arith" {
+                                arith.insert(p);
+                            }
+                            if let Some(s) = tail.strip_prefix("pair-setup-") {
+                                if let Some((kind, n)) = s.rsplit_once('-') {
+                                    if let Ok(n) = n.parse::<i64>() {
+                                        setup.insert((p, kind.to_string()), n);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let fp64_strong = [
+                "owncode:width-fp64-exp-shift20",
+                "owncode:width-fp64-exp-mask",
+                "owncode:width-fp64-implicit-bit",
+                "owncode:width-fp64-exp-bias",
+                "owncode:width-fp64-exp-shiftpair",
+            ]
+            .iter()
+            .filter(|t| ev.iter().any(|x| x == *t))
+            .count();
+            let int64_idioms = ev
+                .iter()
+                .filter(|t| t.starts_with("owncode:width-int64-"))
+                .count();
+            snap.insert(
+                (module.clone(), key),
+                Row {
+                    proto,
+                    ret,
+                    types,
+                    pair_used: num("retval:pair-used-"),
+                    sites: num("retval:sites-"),
+                    pair_store: num("retval:pair-store-adjacent-"),
+                    pair_fwd_explicit: num("retval:pair-forward-explicit-"),
+                    pair_cmp: num("retval:pair-cmp-"),
+                    fp64_strong,
+                    int64_idioms,
+                    sign_bit: ev
+                        .iter()
+                        .any(|t| t == "owncode:width-pair-sign-bit-op"),
+                    sign_extend_idiom: ev
+                        .iter()
+                        .any(|t| t == "owncode:width-int64-sign-extend"),
+                    arith,
+                    setup,
+                    cfg: ev
+                        .iter()
+                        .filter_map(|t| {
+                            t.strip_prefix("owncode:cfg-")
+                                .map(|f| f.to_string())
+                        })
+                        .collect(),
+                    ev,
+                },
+            );
+        }
+    }
+
+    // (module, key, slot) -> (kind, mechanism)
+    let mut decided: BTreeMap<(String, String, Slot), (Kind, &'static str)> =
+        BTreeMap::new();
+    // Seeds: body-shape kind + pair-width evidence.
+    for ((module, key), row) in &snap {
+        if row.pair_return() {
+            let kind = row
+                .cfg_has("ret-pair-int64")
+                .then(|| row.signedness(None))
+                .or_else(|| row.body_kind(None))
+                .or_else(|| {
+                // Double negate/abs shape: sign-bit operation on
+                // the high word of an argument pair, pair
+                // consumption, no int64 shape.
+                let argc = row.types.len();
+                if row.sign_bit
+                    && row.int64_idioms == 0
+                    && (argc == 2 || argc == 4)
+                    && row.arith.contains(&(argc - 1))
+                {
+                    Some(Kind::Double)
+                } else if row.pair_cmp >= 1 && row.fp64_strong == 0 {
+                    Some(row.signedness(None))
+                } else {
+                    None
+                }
+            });
+            if let Some(kind) = kind {
+                decided.insert(
+                    (module.clone(), key.clone(), Slot::Ret),
+                    (kind, "width-body-shape"),
+                );
+            }
+        }
+        for pos in [0usize, 2] {
+            if !row.arg_pair_generic(pos) {
+                continue;
+            }
+            // CFG idiom-provenance fact (cycle 23): the idiom's
+            // source provenance is this pair's high slot. It is
+            // one witness; the second is caller pair evidence,
+            // an already-typed 8-byte return, pair-return width,
+            // or arith use of both slots. Pair-compare provenance
+            // is kind-neutral: kind comes from the other pair
+            // already being typed 8-byte.
+            let cfg_double = row.cfg_has(&format!("arg{pos}-pair-double"));
+            let cfg_int64 = row.cfg_has(&format!("arg{pos}-pair-int64"));
+            let cfg_cmp = row.cfg_has(&format!("arg{pos}-pair-cmp64"));
+            let other_typed = if pos == 0 {
+                row.types.get(2).map(|t| t.as_str())
+            } else {
+                row.types.first().map(|t| t.as_str())
+            };
+            let ret_typed_8 = matches!(
+                row.ret.as_deref(),
+                Some("DOUBLE") | Some("LONGLONG") | Some("ULONGLONG")
+            );
+            let second_witness = row.arg_pair_evidence(pos)
+                || ret_typed_8
+                || row.pair_return()
+                || (row.arith.contains(&pos)
+                    && row.arith.contains(&(pos + 1)));
+            let cfg_kind = if cfg_double && second_witness {
+                Some(Kind::Double)
+            } else if cfg_int64 && second_witness {
+                Some(row.signedness(Some(pos)))
+            } else if cfg_cmp && other_typed == Some("DOUBLE") {
+                Some(Kind::Double)
+            } else if cfg_cmp
+                && matches!(other_typed, Some("LONGLONG") | Some("ULONGLONG"))
+            {
+                Some(row.signedness(Some(pos)))
+            } else {
+                None
+            };
+            if let Some(kind) = cfg_kind {
+                decided.insert(
+                    (module.clone(), key.clone(), Slot::Arg(pos)),
+                    (kind, "width-cfg-provenance"),
+                );
+                continue;
+            }
+            if !row.arg_pair_evidence(pos) {
+                continue;
+            }
+            let kind = row.body_kind(Some(pos)).or_else(|| {
+                if row.sign_bit
+                    && row.int64_idioms == 0
+                    && row.arith.contains(&(pos + 1))
+                    && row.setup_n(pos, "adjacent-load") >= 1
+                {
+                    Some(Kind::Double)
+                } else {
+                    None
+                }
+            });
+            if let Some(kind) = kind {
+                decided.insert(
+                    (module.clone(), key.clone(), Slot::Arg(pos)),
+                    (kind, "width-body-shape"),
+                );
+            }
+        }
+    }
+
+    // Flow propagation over producer-return -> consumer-arg
+    // edges recorded at call sites.  The receiving slot needs
+    // its own pair evidence; the donor must already be decided
+    // (seed or earlier round).
+    // Call sites name ordinal imports Ordinal_N; resolve
+    // through the analyses' export tables like the other
+    // flow layers do.
+    let mut by_dll_ord: BTreeMap<(String, i64), String> = BTreeMap::new();
+    for a in analyses {
+        let module = fs(a, "module").unwrap_or("").to_lowercase();
+        for e in farr(a, "exports") {
+            if let (Some(ord), Some(key)) = (fi(e, "ordinal"), fs(e, "key")) {
+                by_dll_ord.insert((module.clone(), ord), key.to_string());
+            }
+        }
+    }
+    let resolve_key = |dll_lower: &str, key: &str| -> String {
+        if let Some(n) = key
+            .strip_prefix("Ordinal_")
+            .and_then(|n| n.parse::<i64>().ok())
+        {
+            if let Some(k) = by_dll_ord.get(&(dll_lower.to_string(), n)) {
+                return k.clone();
+            }
+        }
+        key.to_string()
+    };
+    let mut edges: Vec<((String, String), (String, String), usize)> =
+        Vec::new();
+    for a in analyses {
+        for cs in farr(a, "callsites") {
+            let (Some(tdll), Some(tkey)) =
+                (fs(cs, "target_dll"), fs(cs, "target_key"))
+            else {
+                continue;
+            };
+            let Some(producer_module) =
+                module_by_lower.get(&tdll.to_lowercase())
+            else {
+                continue;
+            };
+            let producer = (
+                producer_module.clone(),
+                resolve_key(&tdll.to_lowercase(), tkey),
+            );
+            if !snap.contains_key(&producer) {
+                continue;
+            }
+            for flow in farr(cs, "retval_flow") {
+                let Some(parts) = flow.as_arr() else { continue };
+                if parts.len() != 3 {
+                    continue;
+                }
+                let (Some(cdll), Some(ckey), Some(cpos)) = (
+                    parts[0].as_str(),
+                    parts[1].as_str(),
+                    parts[2].as_i64(),
+                ) else {
+                    continue;
+                };
+                if cpos < 0 || cpos % 2 != 0 || cpos > 2 {
+                    continue;
+                }
+                let Some(consumer_module) =
+                    module_by_lower.get(&cdll.to_lowercase())
+                else {
+                    continue;
+                };
+                let consumer = (
+                    consumer_module.clone(),
+                    resolve_key(&cdll.to_lowercase(), ckey),
+                );
+                if snap.contains_key(&consumer) {
+                    edges.push((producer.clone(), consumer, cpos as usize));
+                }
+            }
+        }
+    }
+    for _round in 0..6 {
+        let mut added: Vec<((String, String, Slot), (Kind, &'static str))> =
+            Vec::new();
+        for (producer, consumer, cpos) in &edges {
+            // Donor return -> consumer argument pair.
+            if let Some((kind, _)) = decided.get(&(
+                producer.0.clone(),
+                producer.1.clone(),
+                Slot::Ret,
+            )) {
+                let slot = (consumer.0.clone(), consumer.1.clone(), Slot::Arg(*cpos));
+                if !decided.contains_key(&slot) {
+                    if let Some(row) = snap.get(consumer) {
+                        if row.arg_pair_generic(*cpos)
+                            && (row.arg_pair_evidence(*cpos)
+                                || row.pair_return())
+                            && row.body_kind(Some(*cpos))
+                                .map(|k| k.family() == kind.family())
+                                .unwrap_or(true)
+                        {
+                            let kind = match kind {
+                                Kind::Double => Kind::Double,
+                                _ => row.signedness(Some(*cpos)),
+                            };
+                            added.push((slot, (kind, "width-flow-from-return")));
+                        }
+                    }
+                }
+            }
+            // Donor argument pair -> producer return.
+            if let Some((kind, _)) = decided.get(&(
+                consumer.0.clone(),
+                consumer.1.clone(),
+                Slot::Arg(*cpos),
+            )) {
+                let slot = (producer.0.clone(), producer.1.clone(), Slot::Ret);
+                if !decided.contains_key(&slot) {
+                    if let Some(row) = snap.get(producer) {
+                        if row.pair_return()
+                            && row
+                                .body_kind(None)
+                                .map(|k| k.family() == kind.family())
+                                .unwrap_or(true)
+                        {
+                            let kind = match kind {
+                                Kind::Double => Kind::Double,
+                                _ => row.signedness(None),
+                            };
+                            added.push((slot, (kind, "width-flow-from-arg")));
+                        }
+                    }
+                }
+            }
+        }
+        if added.is_empty() {
+            break;
+        }
+        for (slot, decision) in added {
+            decided.entry(slot).or_insert(decision);
+        }
+    }
+
+    // CFG pair-compare post-flow pass (cycle 23): kind-neutral
+    // cmp64 provenance + the other pair decided by seed/flow.
+    for ((module, key), row) in &snap {
+        for pos in [0usize, 2] {
+            if !row.arg_pair_generic(pos)
+                || !row.cfg_has(&format!("arg{pos}-pair-cmp64"))
+            {
+                continue;
+            }
+            let slot = (module.clone(), key.clone(), Slot::Arg(pos));
+            if decided.contains_key(&slot) {
+                continue;
+            }
+            let other = if pos == 0 { 2 } else { 0 };
+            let other_kind = decided
+                .get(&(module.clone(), key.clone(), Slot::Arg(other)))
+                .map(|(k, _)| *k);
+            let kind = match other_kind {
+                Some(Kind::Double) => Some(Kind::Double),
+                Some(_) => Some(row.signedness(Some(pos))),
+                None => None,
+            };
+            if let Some(kind) = kind {
+                decided.insert(slot, (kind, "width-cfg-provenance"));
+            }
+        }
+    }
+
+    // Apply: one prototype rewrite per declaration.  Only
+    // decisions with a concrete type name rewrite the
+    // prototype; unknown-sign int64 stays a census tag.
+    let mut changes = Vec::new();
+    let mut by_decl: BTreeMap<(String, String), Vec<(Slot, Kind, &'static str)>> =
+        BTreeMap::new();
+    for ((module, key, slot), (kind, mech)) in &decided {
+        by_decl
+            .entry((module.clone(), key.clone()))
+            .or_default()
+            .push((*slot, *kind, *mech));
+    }
+    for ((module, key), row) in &snap {
+        let decl = (module.clone(), key.clone());
+        let decisions = by_decl.get(&decl).cloned().unwrap_or_default();
+        let ret_decision = decisions
+            .iter()
+            .find(|(s, _, _)| *s == Slot::Ret)
+            .copied();
+        let mut arg_decisions: Vec<(usize, Kind, &'static str)> = decisions
+            .iter()
+            .filter_map(|(s, k, m)| match s {
+                Slot::Arg(p) if k.type_name().is_some() => Some((*p, *k, *m)),
+                _ => None,
+            })
+            .collect();
+        arg_decisions.sort_by_key(|(p, _, _)| *p);
+        let ret_type = ret_decision.and_then(|(_, k, _)| k.type_name());
+        let unresolved_ret = row.pair_return() && ret_decision.is_none();
+        let unknown_sign_ret = matches!(
+            ret_decision,
+            Some((_, Kind::Int64UnknownSign, _))
+        );
+        if ret_type.is_none() && arg_decisions.is_empty() {
+            if unresolved_ret || unknown_sign_ret {
+                if let Some(e) =
+                    results.get_mut(module).and_then(|m| m.get_mut(key))
+                {
+                    let mut ev = evidence_of(e);
+                    let tag = if unknown_sign_ret {
+                        "retval:width-int64-unknown-sign"
+                    } else {
+                        "retval:width-pair-unresolved"
+                    };
+                    if !ev.iter().any(|t| t == tag) {
+                        ev.push(tag.to_string());
+                        set_evidence(e, ev);
+                    }
+                }
+            }
+            continue;
+        }
+        // Rebuild the prototype: fold argument pairs from the
+        // highest position down so lower positions stay valid.
+        let proto = &row.proto;
+        let Some(open) = proto.find('(') else { continue };
+        let Some(close) = proto.rfind(')') else { continue };
+        if close <= open {
+            continue;
+        }
+        let inner = &proto[open + 1..close];
+        let mut parts: Vec<String> = Vec::new();
+        if inner.trim() != "void" && !inner.trim().is_empty() {
+            let mut depth = 0i32;
+            let mut cur = String::new();
+            for ch in inner.chars() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    ',' if depth == 0 => {
+                        parts.push(cur.clone());
+                        cur = String::new();
+                        continue;
+                    }
+                    _ => {}
+                }
+                cur.push(ch);
+            }
+            parts.push(cur);
+        }
+        if parts.len() != row.types.len() {
+            continue;
+        }
+        let mut new_parts = parts.clone();
+        for (pos, kind, _) in arg_decisions.iter().rev() {
+            let Some(type_name) = kind.type_name() else {
+                continue;
+            };
+            // Keep the low slot's declarator tail (name).
+            let part = new_parts[*pos].clone();
+            let trimmed = part.trim_start();
+            let lead = part.len() - trimmed.len();
+            let tok_end = trimmed
+                .find(|c: char| c.is_whitespace() || c == '*')
+                .unwrap_or(trimmed.len());
+            new_parts[*pos] = format!(
+                "{}{}{}",
+                &part[..lead],
+                type_name,
+                &trimmed[tok_end..]
+            );
+            new_parts.remove(pos + 1);
+        }
+        let head = &proto[..open];
+        let new_head = match ret_type {
+            Some(type_name) => {
+                // Replace the leading return type token; the
+                // declarator (name) follows it.
+                let trimmed = head.trim_start();
+                let lead = head.len() - trimmed.len();
+                let tok_end = trimmed
+                    .find(|c: char| c.is_whitespace() || c == '*')
+                    .unwrap_or(trimmed.len());
+                format!("{}{}{}", &head[..lead], type_name, &trimmed[tok_end..])
+            }
+            None => head.to_string(),
+        };
+        let new_proto = format!(
+            "{}({}){}",
+            new_head,
+            new_parts.join(","),
+            &proto[close + 1..]
+        );
+        if new_proto == *proto {
+            continue;
+        }
+        // Evidence remap for folded positions: a tag for the
+        // high half merges into the pair slot, later positions
+        // shift down by one per fold below them.
+        let fold_positions: Vec<usize> =
+            arg_decisions.iter().map(|(p, _, _)| *p).collect();
+        let remap = |pos: usize| -> usize {
+            let mut shift = 0usize;
+            for p in &fold_positions {
+                if pos == p + 1 {
+                    return p - shift;
+                }
+                if pos > p + 1 {
+                    shift += 1;
+                }
+            }
+            pos - shift
+        };
+        if let Some(e) = results.get_mut(module).and_then(|m| m.get_mut(key)) {
+            e.set("prototype", Json::str(&new_proto));
+            let mut ev: Vec<String> = Vec::new();
+            for t in evidence_of(e) {
+                let mut mapped = t.clone();
+                if let Some(rest) = t.strip_prefix("arg") {
+                    if let Some((p, tail)) = rest.split_once(':') {
+                        if let Ok(p) = p.parse::<usize>() {
+                            mapped = format!("arg{}:{}", remap(p), tail);
+                        }
+                    }
+                }
+                if !ev.contains(&mapped) {
+                    ev.push(mapped);
+                }
+            }
+            if let (Some((_, kind, mech)), Some(_)) =
+                (ret_decision, ret_type)
+            {
+                ev.push(format!("retval:width-{}-{}", kind.family(), mech));
+            }
+            for (pos, kind, mech) in &arg_decisions {
+                ev.push(format!(
+                    "arg{}:width-{}-{}",
+                    remap(*pos),
+                    kind.family(),
+                    mech
+                ));
+            }
+            if unknown_sign_ret {
+                ev.push("retval:width-int64-unknown-sign".to_string());
+            } else if unresolved_ret {
+                ev.push("retval:width-pair-unresolved".to_string());
+            }
+            set_evidence(e, ev);
+        }
+        for (slot, kind, mech) in &decisions {
+            if kind.type_name().is_none() {
+                continue;
+            }
+            changes.push(obj(vec![
+                ("module", Json::str(module)),
+                ("export", Json::str(key)),
+                (
+                    "slot",
+                    Json::str(&match slot {
+                        Slot::Ret => "retval".to_string(),
+                        Slot::Arg(p) => format!("arg{p}"),
+                    }),
+                ),
+                ("old_prototype", Json::str(proto)),
+                ("new_prototype", Json::str(&new_proto)),
+                ("new_type", Json::str(kind.type_name().unwrap())),
+                ("mechanism", Json::str(mech)),
+            ]));
+        }
+    }
+    changes
+}
+
+/// Pointer-type layer: two-witness typing of generic
+/// (DWORD/LPVOID) argument positions as typed pointers, plus
+/// contract position types for stream-family members.
+///
+/// A single-access deref census alone does not prove a scalar
+/// pointer: struct first fields and buffer first elements
+/// share the shape, and indexed accesses are not in the
+/// census.  Each gate therefore pairs the body-side census
+/// with a second witness (caller setup/consumption, or the
+/// family contract corroborated by the family's own census
+/// aggregate), with explicit vetoes.  Name semantics are
+/// never type evidence.
+///
+/// - Gate S (scalar out / in-out length): every recorded
+///   deref census (direct and/or transfer) at the position is
+///   the single-scalar shape (one width w in {1,2,4}, size
+///   lower bound w, one offset, i.e. a single access at the
+///   base), no census is read-write, and a transfer-only
+///   census does not come from a stub body.  Caller witness:
+///   at least two agreeing callsites pass a stack local's
+///   address and they are the majority of the setup census,
+///   the loaded out value is never dereferenced or called,
+///   and never-loaded sites are not dominant.  In addition
+///   either (A) a write census exists and callers load the
+///   scalar and use it as a scalar at least as often as they
+///   pass it on, or (B) callers pre-initialize the slot at
+///   least half as often as they pass its address (the
+///   in/out capacity pattern) and flow does not dominate
+///   scalar use (the pointer-to-pointer out shape).
+/// - Gate F (contract position type): stream-family members
+///   (verb-set co-occurrence, see `stream_family_members`)
+///   take the existing contract position types
+///   (`stream_contract_params`) at filed generic positions
+///   too, not only at appended trailing positions.  Only
+///   generic-to-specific/pointer upgrades; a filed specific
+///   type is never downgraded to a generic contract type.
+/// - Gate F2 (contract scalar-out refinement): a contract
+///   LPVOID position where at least 20 family members share
+///   the verb, at least 15 carry the single-write width-4
+///   census, and every census-bearing member carries exactly
+///   that shape (no contradictory width/offset/direction)
+///   is LPDWORD for every member.  The verb and position are
+///   not named; the aggregate condition selects them.
+///
+/// Vetoes (all gates): call-through, arithmetic scalar use,
+/// const-shape/bool evidence, data exports.  Argc and
+/// confidence are unchanged.
+pub fn apply_pointer_types(
+    results: &mut Json,
+    ce_version: Option<(i64, i64)>,
+) -> Vec<Json> {
+    apply_pointer_types_inner(results, ce_version, false)
+}
+
+/// As `apply_pointer_types`, with the contract gates F/F2
+/// disabled when the contract source is masked (crate::loso).
+pub fn apply_pointer_types_masked(
+    results: &mut Json,
+    ce_version: Option<(i64, i64)>,
+    loso_mask: &crate::loso::Mask,
+) -> Vec<Json> {
+    apply_pointer_types_inner(
+        results,
+        ce_version,
+        crate::loso::masked(loso_mask, "contract"),
+    )
+}
+
+fn apply_pointer_types_inner(
+    results: &mut Json,
+    ce_version: Option<(i64, i64)>,
+    loso_contract: bool,
+) -> Vec<Json> {
+    #[derive(Clone)]
+    struct Census {
+        size: i64,
+        widths: Vec<i64>,
+        dirs: String,
+        offsets: i64,
+    }
+    impl Census {
+        fn single_width(&self) -> Option<i64> {
+            if self.widths.len() == 1
+                && matches!(self.widths[0], 1 | 2 | 4)
+                && self.size == self.widths[0]
+                && self.offsets == 1
+            {
+                Some(self.widths[0])
+            } else {
+                None
+            }
+        }
+    }
+    fn census(ev: &[String], pos: usize, transfer: bool) -> Option<Census> {
+        let size_prefix = if transfer {
+            format!("arg{pos}:deref-transfer-size>=")
+        } else {
+            format!("arg{pos}:deref-size>=")
+        };
+        let off_prefix = if transfer {
+            format!("arg{pos}:deref-transfer-offsets-")
+        } else {
+            format!("arg{pos}:deref-offsets-")
+        };
+        let mut out: Option<Census> = None;
+        for t in ev {
+            if let Some(rest) = t.strip_prefix(&size_prefix) {
+                let Some((size, rest)) = rest.split_once("-widths-") else {
+                    continue;
+                };
+                let Some((wlist, dirs)) = rest.rsplit_once('-') else {
+                    continue;
+                };
+                out = Some(Census {
+                    size: size.parse::<i64>().unwrap_or(0),
+                    widths: wlist
+                        .split(',')
+                        .filter_map(|w| w.parse::<i64>().ok())
+                        .collect(),
+                    dirs: dirs.to_string(),
+                    offsets: 0,
+                });
+            } else if let Some(rest) = t.strip_prefix(&off_prefix) {
+                if let Some((count, _gap)) = rest.split_once("-maxgap-") {
+                    if let Some(c) = out.as_mut() {
+                        c.offsets = count.parse::<i64>().unwrap_or(0);
+                    }
+                }
+            }
+        }
+        out
+    }
+    fn tag_counts(ev: &[String], pos: usize, kind: &str) -> BTreeMap<String, i64> {
+        let prefix = format!("arg{pos}:{kind}-");
+        let mut out: BTreeMap<String, i64> = BTreeMap::new();
+        for t in ev {
+            if let Some(rest) = t.strip_prefix(&prefix) {
+                if let Some((name, n)) = rest.rsplit_once('-') {
+                    if let Ok(n) = n.parse::<i64>() {
+                        out.insert(name.to_string(), n);
+                    }
+                }
+            }
+        }
+        out
+    }
+    fn vetoed(ev: &[String], pos: usize) -> bool {
+        ev.iter().any(|t| {
+            t == &format!("arg{pos}:called")
+                || t == &format!("arg{pos}:arith")
+                || t.starts_with(&format!("arg{pos}:const-shape-"))
+                || t.starts_with(&format!("arg{pos}:bool-"))
+        })
+    }
+    fn rebuild(proto: &str, repl: &BTreeMap<usize, &str>) -> Option<String> {
+        let open = proto.find('(')?;
+        let close = proto.rfind(')')?;
+        if close <= open {
+            return None;
+        }
+        let inner = &proto[open + 1..close];
+        if inner.trim().is_empty() || inner.trim() == "void" {
+            return None;
+        }
+        let mut parts: Vec<String> = Vec::new();
+        let mut depth = 0i32;
+        let mut cur = String::new();
+        for ch in inner.chars() {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                ',' if depth == 0 => {
+                    parts.push(cur.clone());
+                    cur = String::new();
+                    continue;
+                }
+                _ => {}
+            }
+            cur.push(ch);
+        }
+        parts.push(cur);
+        for (pos, new_type) in repl {
+            let part = parts.get_mut(*pos)?;
+            let trimmed = part.trim_start();
+            let lead = part.len() - trimmed.len();
+            let tok_end = trimmed
+                .find(|c: char| c.is_whitespace() || c == '*')
+                .unwrap_or(trimmed.len());
+            *part = format!(
+                "{}{}{}",
+                &part[..lead],
+                new_type,
+                &trimmed[tok_end..]
+            );
+        }
+        Some(format!(
+            "{}({}){}",
+            &proto[..open],
+            parts.join(","),
+            &proto[close + 1..]
+        ))
+    }
+
+    let modules: Vec<String> = match results {
+        Json::Obj(m) => m.iter().map(|(k, _)| k.clone()).collect(),
+        _ => return Vec::new(),
+    };
+    let mut snap: BTreeMap<(String, String), (String, Vec<String>, Vec<String>)> =
+        BTreeMap::new();
+    for module in &modules {
+        let keys: Vec<String> = match results.get(module) {
+            Some(Json::Obj(m)) => m.iter().map(|(k, _)| k.clone()).collect(),
+            _ => continue,
+        };
+        for key in keys {
+            let Some(e) = results.get(module).and_then(|m| m.get(&key)) else {
+                continue;
+            };
+            if fs(e, "export_kind") == Some("data") {
+                continue;
+            }
+            let proto = fs(e, "prototype").unwrap_or("").to_string();
+            let (_ret, types, argc) =
+                parse_prototype(proto.trim_end_matches(';'));
+            if argc.is_none() {
+                continue;
+            }
+            snap.insert((module.clone(), key), (proto, types, evidence_of(e)));
+        }
+    }
+
+    // (module, key, pos) -> (new type, mechanism, priority)
+    let mut decided: BTreeMap<(String, String, usize), (String, &'static str, i64)> =
+        BTreeMap::new();
+    let mut decide = |decided: &mut BTreeMap<
+        (String, String, usize),
+        (String, &'static str, i64),
+    >,
+                      module: &str,
+                      key: &str,
+                      pos: usize,
+                      new_type: &str,
+                      mech: &'static str,
+                      priority: i64| {
+        let k = (module.to_string(), key.to_string(), pos);
+        let better = decided
+            .get(&k)
+            .map(|(_, _, p)| priority > *p)
+            .unwrap_or(true);
+        if better {
+            decided.insert(k, (new_type.to_string(), mech, priority));
+        }
+    };
+
+    // Gate S: scalar out / in-out length.
+    for ((module, key), (_proto, types, ev)) in &snap {
+        for (pos, t) in types.iter().enumerate() {
+            if t != "LPVOID" && t != "DWORD" {
+                continue;
+            }
+            if vetoed(ev, pos) {
+                continue;
+            }
+            let direct = census(ev, pos, false);
+            let transfer = census(ev, pos, true);
+            let censuses: Vec<&Census> =
+                [direct.as_ref(), transfer.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+            if censuses.is_empty()
+                || censuses.iter().any(|c| c.dirs == "rw")
+            {
+                continue;
+            }
+            let Some(w) = censuses[0].single_width() else {
+                continue;
+            };
+            if censuses.iter().any(|c| c.single_width() != Some(w)) {
+                continue;
+            }
+            if direct.is_none()
+                && ev.iter().any(|t| t == "owncode:stub")
+            {
+                continue;
+            }
+            let setup = tag_counts(ev, pos, "setup");
+            let outuse = tag_counts(ev, pos, "outuse");
+            let stack_addr = setup.get("stack-addr").copied().unwrap_or(0);
+            let setup_total: i64 = setup.values().sum();
+            if stack_addr < 2 || stack_addr * 2 <= setup_total {
+                continue;
+            }
+            if outuse.get("deref").copied().unwrap_or(0) != 0
+                || outuse.get("call").copied().unwrap_or(0) != 0
+                || outuse.get("never-loaded").copied().unwrap_or(0) * 2
+                    > stack_addr
+            {
+                continue;
+            }
+            let loads = outuse
+                .get(&format!("load-w{w}-u-d0"))
+                .copied()
+                .unwrap_or(0)
+                + outuse
+                    .get(&format!("load-w{w}-s-d0"))
+                    .copied()
+                    .unwrap_or(0);
+            let scalar: i64 = ["cmp", "arith", "store", "store-back", "returned"]
+                .iter()
+                .map(|k| outuse.get(*k).copied().unwrap_or(0))
+                .sum();
+            let flow = outuse.get("flow").copied().unwrap_or(0);
+            let preinit = outuse.get("preinit").copied().unwrap_or(0);
+            let has_write = censuses.iter().any(|c| c.dirs.contains('w'));
+            let form_a =
+                has_write && loads >= 1 && scalar >= 1 && scalar >= flow;
+            let form_b = preinit * 2 >= stack_addr && flow <= scalar;
+            if !form_a && !form_b {
+                continue;
+            }
+            let new_type = match w {
+                1 => "LPBYTE",
+                2 => "LPWORD",
+                _ => "LPDWORD",
+            };
+            let mech = if form_a && form_b {
+                "pointer-types-scalar-out-inout"
+            } else if form_a {
+                "pointer-types-scalar-out"
+            } else {
+                "pointer-types-scalar-inout"
+            };
+            decide(&mut decided, module, key, pos, new_type, mech, 2);
+        }
+    }
+
+    // Gates F/F2: contract position types for stream-family
+    // members (skipped when the contract source is masked).
+    let members = if loso_contract {
+        BTreeMap::new()
+    } else {
+        stream_family_members(results)
+    };
+    // F2 aggregate per (verb, pos): member count, single-write
+    // width-4 census count, contradictory census count.
+    let mut aggregate: BTreeMap<(&'static str, usize), (i64, i64, i64)> =
+        BTreeMap::new();
+    for ((module, key), verb) in &members {
+        let Some(params) = stream_contract_params(verb, ce_version) else {
+            continue;
+        };
+        let Some((_proto, types, ev)) =
+            snap.get(&(module.clone(), key.clone()))
+        else {
+            continue;
+        };
+        for (pos, (contract_type, _name)) in params.iter().enumerate() {
+            if contract_type != "LPVOID" || pos >= types.len() {
+                continue;
+            }
+            let entry = aggregate.entry((*verb, pos)).or_insert((0, 0, 0));
+            entry.0 += 1;
+            let censuses: Vec<Census> = [
+                census(ev, pos, false),
+                census(ev, pos, true),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if censuses.is_empty() {
+                continue;
+            }
+            if censuses
+                .iter()
+                .all(|c| c.single_width() == Some(4) && c.dirs == "w")
+            {
+                entry.1 += 1;
+            } else {
+                entry.2 += 1;
+            }
+        }
+    }
+    for ((module, key), verb) in &members {
+        let Some(params) = stream_contract_params(verb, ce_version) else {
+            continue;
+        };
+        let Some((_proto, types, ev)) =
+            snap.get(&(module.clone(), key.clone()))
+        else {
+            continue;
+        };
+        for (pos, (contract_type, _name)) in params.iter().enumerate() {
+            if pos >= types.len() || vetoed(ev, pos) {
+                continue;
+            }
+            let current = types[pos].as_str();
+            if current != "DWORD" && current != "LPVOID" {
+                continue;
+            }
+            // F2 first: aggregate scalar-out refinement.
+            if contract_type == "LPVOID" {
+                if let Some((n, single_write, contradictory)) =
+                    aggregate.get(&(*verb, pos))
+                {
+                    if *n >= 20 && *single_write >= 15 && *contradictory == 0 {
+                        decide(
+                            &mut decided,
+                            module,
+                            key,
+                            pos,
+                            "LPDWORD",
+                            "pointer-types-contract-scalar-out",
+                            3,
+                        );
+                        continue;
+                    }
+                }
+            }
+            // F: generic-to-contract upgrade only.
+            if contract_type != "DWORD" && contract_type != current {
+                decide(
+                    &mut decided,
+                    module,
+                    key,
+                    pos,
+                    contract_type,
+                    "pointer-types-contract-position",
+                    1,
+                );
+            }
+        }
+    }
+
+    // Apply, one prototype rewrite per declaration.
+    let mut by_decl: BTreeMap<(String, String), BTreeMap<usize, String>> =
+        BTreeMap::new();
+    for ((module, key, pos), (new_type, _, _)) in &decided {
+        by_decl
+            .entry((module.clone(), key.clone()))
+            .or_default()
+            .insert(*pos, new_type.clone());
+    }
+    let mut changes = Vec::new();
+    for ((module, key), repl_owned) in &by_decl {
+        let Some((proto, _types, _ev)) =
+            snap.get(&(module.clone(), key.clone()))
+        else {
+            continue;
+        };
+        let repl: BTreeMap<usize, &str> = repl_owned
+            .iter()
+            .map(|(pos, t)| (*pos, t.as_str()))
+            .collect();
+        let Some(new_proto) = rebuild(proto, &repl) else {
+            continue;
+        };
+        for (pos, new_type) in repl_owned {
+            let mech = decided
+                .get(&(module.clone(), key.clone(), *pos))
+                .map(|(_, m, _)| *m)
+                .unwrap_or("pointer-types");
+            changes.push(obj(vec![
+                ("module", Json::str(module)),
+                ("export", Json::str(key)),
+                ("pos", Json::int(*pos as i64)),
+                ("old_prototype", Json::str(proto)),
+                ("new_prototype", Json::str(&new_proto)),
+                ("new_type", Json::str(new_type)),
+                ("mechanism", Json::str(mech)),
+            ]));
+        }
+        if let Some(e) = results.get_mut(module).and_then(|m| m.get_mut(key)) {
+            e.set("prototype", Json::str(&new_proto));
+            let mut ev = evidence_of(e);
+            for (pos, new_type) in repl_owned {
+                let mech = decided
+                    .get(&(module.clone(), key.clone(), *pos))
+                    .map(|(_, m, _)| *m)
+                    .unwrap_or("pointer-types");
+                let kind = mech.strip_prefix("pointer-types-").unwrap_or(mech);
+                ev.push(format!("arg{pos}:pointer-type-{new_type}-{kind}"));
+            }
+            set_evidence(e, ev);
+        }
+    }
+    changes
+}
+
+#[cfg(test)]
+mod rename_patch_tests {
+    use super::*;
+
+    fn sample() -> Vec<Json> {
+        // coredll.dll ordinal 5 is unnamed (key "#5"); a forwarder
+        // in another module names it "Foo", so the rename map
+        // renames coredll #5 -> Foo.  Every patch kind occurs.
+        let coredll = obj(vec![
+            ("module", Json::str("coredll.dll")),
+            (
+                "exports",
+                Json::Arr(vec![
+                    obj(vec![
+                        ("key", Json::str("#5")),
+                        ("ordinal", Json::int(5)),
+                        ("name", Json::Null),
+                        ("forwarder", Json::Null),
+                    ]),
+                    obj(vec![
+                        ("key", Json::str("Bar")),
+                        ("ordinal", Json::int(6)),
+                        ("name", Json::str("Bar")),
+                        ("forwarder", Json::Null),
+                    ]),
+                ]),
+            ),
+            (
+                "owncode",
+                obj(vec![
+                    ("#5", obj(vec![("alias_target_key", Json::str("#5"))])),
+                    ("Bar", obj(vec![])),
+                ]),
+            ),
+            (
+                "thunk_map",
+                obj(vec![(
+                    "thunk1",
+                    Json::Arr(vec![Json::str("coredll.dll"), Json::str("#5")]),
+                )]),
+            ),
+            (
+                "callsites",
+                Json::Arr(vec![obj(vec![
+                    ("target_dll", Json::str("coredll.dll")),
+                    ("target_key", Json::str("#5")),
+                ])]),
+            ),
+        ]);
+        vec![coredll]
+    }
+
+    #[test]
+    fn rename_patch_roundtrip_matches_owned_rename() {
+        let analyses = sample();
+        let mut rename_map: BTreeMap<(String, i64), String> = BTreeMap::new();
+        rename_map.insert(("coredll.dll".to_string(), 5), "Foo".to_string());
+        let (patch, renamed) = build_rename_patch(&analyses, &rename_map);
+        assert_eq!(patch.len(), 5);
+        assert!(renamed.contains(&("coredll.dll".to_string(), "Foo".to_string())));
+
+        let (expected, expected_renamed) =
+            apply_forwarder_rename_owned(analyses.clone(), &rename_map);
+        assert_eq!(renamed, expected_renamed);
+
+        let mut toggled = analyses.clone();
+        apply_rename_patch(&mut toggled, &patch, true);
+        assert_eq!(toggled, expected);
+        apply_rename_patch(&mut toggled, &patch, false);
+        assert_eq!(toggled, analyses);
+        // Idempotent re-toggle to the renamed state.
+        apply_rename_patch(&mut toggled, &patch, true);
+        assert_eq!(toggled, expected);
+    }
+
+    #[test]
+    fn rename_patch_retain_after_strip() {
+        let analyses = sample();
+        let mut rename_map: BTreeMap<(String, i64), String> = BTreeMap::new();
+        rename_map.insert(("coredll.dll".to_string(), 5), "Foo".to_string());
+        let (mut patch, _) = build_rename_patch(&analyses, &rename_map);
+        patch.retain_after_strip(true, true);
+        // Only export-key and thunk entries survive a full strip.
+        assert_eq!(patch.len(), 2);
+        let mut stripped = analyses.clone();
+        stripped[0].set("callsites", Json::Arr(Vec::new()));
+        stripped[0].set("owncode", obj(vec![]));
+        apply_rename_patch(&mut stripped, &patch, true);
+        apply_rename_patch(&mut stripped, &patch, false);
+        assert_eq!(stripped[0].get("exports").unwrap().as_arr().unwrap()[0]
+            .get("key")
+            .and_then(|v| v.as_str()), Some("#5"));
+    }
 }

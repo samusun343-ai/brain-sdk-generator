@@ -14,7 +14,7 @@ use crate::opstr::format_operands;
 use crate::owncode::{
     all_dest_regs, apcs_total_argc, body_fingerprint, body_fingerprint2, dest_reg, dest_regs,
     dispatcher_code, effective_imm, parse_imm, parse_reg_list, read_regs, reg_num, sp_offset,
-    spill_arg_for, TextInsn,
+    spill_arg_for, width_shape_census, TextInsn,
 };
 use crate::model::Json;
 use crate::pe::PEFile;
@@ -31,6 +31,10 @@ pub struct OwnCode {
     pub returns_value: bool,
     pub returns_boolish: bool,
     pub returns_ptr: bool,
+    /// Every return point leaves r0 holding the incoming arg0
+    /// (never written, copied back, or restored from its spill
+    /// slot): the return value is arg0 itself (cycle 98).
+    pub returns_arg0: bool,
     pub saw_return: bool,
     pub frame_bytes: i64,
     pub n_insns: usize,
@@ -89,6 +93,7 @@ pub struct OwnCode {
     pub alias_returns_value: Option<bool>,
     pub alias_returns_boolish: Option<bool>,
     pub alias_returns_ptr: Option<bool>,
+    pub alias_returns_arg0: Option<bool>,
     pub alias_saw_return: Option<bool>,
     pub alias_arg_deref: Option<Vec<u8>>,
     pub alias_stack_ptr: Option<Vec<i64>>,
@@ -149,6 +154,14 @@ pub struct OwnCode {
     pub setup_tailcall: Option<Json>,
     pub returns_field: Option<(i64, i64)>,
     pub returns_count_field: Option<(i64, i64)>,
+    /// 64-bit width-shape census detail strings
+    /// (owncode::width_shape_census): fp64/fp32/int64/pair
+    /// idiom classes present in the body.  Census only; the
+    /// width gate requires a caller-side second witness.
+    pub width_shape: Vec<String>,
+    /// CFG width facts (cfg_width::cfg_width_facts): return-pair
+    /// all-paths production and argument-pair idiom provenance.
+    pub cfg_width: Vec<String>,
 }
 
 fn image_end_va(pe: &PEFile) -> i64 {
@@ -189,8 +202,22 @@ fn literal_target_rva(
     op_str: &str,
     is_thumb: bool,
 ) -> (Option<i64>, Option<i64>) {
+    // Post-index [pc], #imm reads the literal at offset 0;
+    // register-offset [pc, rm] is not a literal (cycle 98).
+    if op_str.contains("[pc],") {
+        let lit_rva = insn_rva + if is_thumb { 4 } else { 8 };
+        return match read_u32(pe, data, lit_rva) {
+            Some(v) => (Some(lit_rva), Some(v as i64 - pe.image_base as i64)),
+            None => (Some(lit_rva), None),
+        };
+    }
+    if op_str.contains("[pc,") && !op_str.contains("[pc, #") {
+        return (None, None);
+    }
+    // "[pc]" with no #imm is offset 0 (cycle 91).
     let imm = match parse_imm(op_str) {
         Some(v) => v,
+        None if op_str.contains("[pc]") => 0,
         None => return (None, None),
     };
     let lit_rva = insn_rva + if is_thumb { 4 } else { 8 } + imm;
@@ -207,7 +234,17 @@ fn literal_word(
     op_str: &str,
     is_thumb: bool,
 ) -> Option<u32> {
-    let imm = parse_imm(op_str)?;
+    // Post-index reads offset 0; register-offset is not a
+    // literal (cycle 98).
+    if op_str.contains("[pc,") && !op_str.contains("[pc, #") {
+        return None;
+    }
+    let imm = if op_str.contains("[pc],") {
+        0
+    } else {
+        parse_imm(op_str)
+            .or_else(|| op_str.contains("[pc]").then_some(0))?
+    };
     let lit_rva = insn_rva + if is_thumb { 4 } else { 8 } + imm;
     read_u32(pe, data, lit_rva)
 }
@@ -426,6 +463,11 @@ fn sp_reg_operand(op_str: &str) -> Option<u8> {
 
 #[derive(Clone, Default)]
 struct Snap {
+    /// Return-value kind of r0 at the branch (see
+    /// r0_last_kind).  Carried so the value-domain claim
+    /// (returns_boolish / returns_ptr) is path-sensitive at
+    /// joins instead of last-write-wins on the linear scan.
+    r0_kind: &'static str,
     sp_delta: i64,
     written: HashSet<u8>,
     known_const: HashMap<u8, i64>,
@@ -438,6 +480,24 @@ struct Snap {
     stores_len: usize,
     synth_ptr_base: HashMap<u8, i64>,
     copy_sub: HashSet<u8>,
+}
+
+/// Join two r0 return kinds at a control-flow merge.  Equal
+/// kinds keep; mixes inside the boolean-valued set
+/// {const01, bool-condmov, bool-and1} keep a boolean-valued
+/// representative; anything else widens to "other".
+fn join_r0_kind(a: &'static str, b: &'static str) -> &'static str {
+    if a == b {
+        return a;
+    }
+    let bool_valued = |k: &str| matches!(k, "const01" | "bool-condmov" | "bool-and1");
+    if bool_valued(a) && bool_valued(b) {
+        if a == "bool-and1" || b == "bool-and1" {
+            return "bool-and1";
+        }
+        return "bool-condmov";
+    }
+    "other"
 }
 
 pub fn scan_function_owncode(
@@ -557,6 +617,15 @@ pub fn scan_function_owncode(
             }
         }
     }
+    oc.width_shape = width_shape_census(&insns);
+    // CFG width facts only where the idiom census already
+    // sees a width shape: bounds cost/memory on the full
+    // population (analyze is near the VM memory limit) and
+    // the gate needs a second witness anyway.
+    if !oc.width_shape.is_empty() {
+        oc.cfg_width =
+            crate::cfg_width::cfg_width_facts(&decoded, is_thumb);
+    }
     scan_body(pe, data, start, end_rva as i64, is_thumb, &insns, &mut oc);
     oc
 }
@@ -606,7 +675,8 @@ fn scan_body(
     let mut r7fp_base: Option<i64> = None;
     let mut frame_base: HashMap<u8, i64> = HashMap::new();
     let mut stack_sources: BTreeSet<String> = BTreeSet::new();
-    let mut r0_last_kind = "other";
+    // r0 starts as incoming arg0 until written (cycle 98).
+    let mut r0_last_kind = "arg0";
     let mut r0_written_any = false;
     let mut return_kinds: Vec<&str> = Vec::new();
     let mut arg_deref: BTreeSet<u8> = BTreeSet::new();
@@ -721,6 +791,24 @@ fn scan_body(
                         stack_stores_raw.truncate(min_stores);
                     }
                 }
+                // Return-kind join: every path reaching this
+                // target contributes its r0 kind.  With a
+                // fallthrough path the current linear kind is
+                // one of them; without it, only branch paths
+                // reach here.  Disagreement widens to "other"
+                // so returns_boolish / returns_ptr never claim
+                // a value domain one path refutes.
+                {
+                    let mut joined = if away {
+                        snaps[0].r0_kind
+                    } else {
+                        r0_last_kind
+                    };
+                    for t in &snaps {
+                        joined = join_r0_kind(joined, t.r0_kind);
+                    }
+                    r0_last_kind = joined;
+                }
             }
         }
         let sp_delta_before = sp_delta;
@@ -732,6 +820,7 @@ fn scan_body(
                 cond_targets.insert(btgt);
             }
             let snap = Snap {
+                r0_kind: r0_last_kind,
                 sp_delta,
                 written: written.clone(),
                 known_const: known_const.clone(),
@@ -771,13 +860,26 @@ fn scan_body(
         }
         // Frame tracking (unconditional only).
         if raw_mnemonic == mnemonic {
-            if matches!(mnemonic, "push" | "stmfd" | "stmdb" | "stmia" | "stmib" | "stmda") {
+            // Only sp-based block transfers move the frame:
+            // stm r0!, {...} in a copy loop is not a push and
+            // must not corrupt sp_delta / spill-slot tracking
+            // (cycle 98, memcpy return-kind witness).
+            let sp_based = matches!(mnemonic, "push" | "pop")
+                || op_str.starts_with("sp,")
+                || op_str.starts_with("sp!")
+                || op_str.starts_with("r13,")
+                || op_str.starts_with("r13!");
+            if sp_based
+                && matches!(mnemonic, "push" | "stmfd" | "stmdb" | "stmia" | "stmib" | "stmda")
+            {
                 let regs = parse_reg_list(op_str);
                 let wb = mnemonic == "push" || op_str.contains('!');
                 if !regs.is_empty() && wb {
                     sp_delta += 4 * regs.len() as i64;
                 }
-            } else if matches!(mnemonic, "pop" | "ldm" | "ldmia" | "ldmfd" | "ldmib" | "ldmda" | "ldmdb") {
+            } else if sp_based
+                && matches!(mnemonic, "pop" | "ldm" | "ldmia" | "ldmfd" | "ldmib" | "ldmda" | "ldmdb")
+            {
                 let regs = parse_reg_list(op_str);
                 let wb = mnemonic == "pop" || op_str.contains('!');
                 if !regs.is_empty() && wb {
@@ -1585,7 +1687,18 @@ fn scan_body(
         // Return-value tracking.
         if dests.contains(&0) {
             r0_written_any = true;
-            if mnemonic == "mov" && op_str.contains('#') {
+            if copy_of.get(&0) == Some(&0)
+                || spill_loaded.get(&0) == Some(&0)
+                || (mnemonic == "mov"
+                    && op_str
+                        .split(',')
+                        .nth(1)
+                        .map(|t| reg_num(t.trim()) == Some(0))
+                        .unwrap_or(false))
+            {
+                // r0 restored/copied back from incoming arg0.
+                r0_last_kind = "arg0";
+            } else if mnemonic == "mov" && op_str.contains('#') {
                 let imm = parse_imm(op_str);
                 r0_last_kind = if matches!(imm, Some(0 | 1)) {
                     if raw_mnemonic == "mov" { "const01" } else { "bool-condmov" }
@@ -1766,6 +1879,7 @@ fn scan_body(
                             && insn_vas.contains(t)
                     });
                     if resume {
+                        r0_last_kind = snap.r0_kind;
                         sp_delta = snap.sp_delta;
                         written = snap.written.clone();
                         known_const = snap.known_const.clone();
@@ -1880,6 +1994,7 @@ fn scan_body(
             .iter()
             .all(|k| matches!(*k, "const01" | "bool-condmov"));
         oc.returns_ptr = return_kinds.iter().all(|k| *k == "ptr");
+        oc.returns_arg0 = return_kinds.iter().all(|k| *k == "arg0");
     }
 }
 

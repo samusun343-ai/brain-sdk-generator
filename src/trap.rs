@@ -154,10 +154,10 @@ pub fn pc_literal(mod_: &Mod, ins: &Insn) -> Option<u32> {
     if !ins.mnemonic.starts_with("ldr") || ins.rn != Some(15) {
         return None;
     }
-    let off = ins.imm?;
-    if off == 0 {
-        return None; // capstone prints [pc] with no #imm
-    }
+    // imm0 prints as [pc] with no #imm but is still a literal
+    // at addr+8 (cycle 98); a post-index form also reads the
+    // literal at addr+8, the immediate only moves pc after.
+    let off = if ins.pre_index { ins.imm? } else { 0 };
     mod_.dw(ins.addr.wrapping_add(8).wrapping_add(off as u32))
 }
 
@@ -1149,6 +1149,311 @@ pub(crate) fn stub_purity(mod_: &Mod, name: &str) -> (bool, String) {
     (true, format!("branch={branch_reg}"))
 }
 
+/// Classify stack-slot writes a stub makes before branching
+/// to the trap: (position, kind, origin). A write forwarding
+/// the incoming stack argument of the same position keeps
+/// declaration argc == PSL method argc; a synthesized write
+/// (local-buffer address, constant, computed value) is an
+/// extra method argument the declaration does not have, so
+/// info_argc must not be adopted as declaration argc
+/// (cycle 13: MessageBoxW-style buffer synthesis).
+pub(crate) fn stub_stack_slots(
+    mod_: &Mod,
+    name: &str,
+) -> Vec<(i64, &'static str, String)> {
+    let e = match mod_.exports.get(&Some(name.to_string())) {
+        Some(e) => e,
+        None => return Vec::new(),
+    };
+    let rva = e.rva & !1;
+    let end = mod_.func_end(rva);
+    let mut delta: i64 = 0;
+    let mut origin: HashMap<u8, String> = HashMap::new();
+    let mut slots = Vec::new();
+    for ins in disasm(mod_, mod_.base.wrapping_add(rva), mod_.base.wrapping_add(end)) {
+        let mn = crate::arm::base_mnemonic(&ins.mnemonic);
+        if mn == "bx" {
+            break;
+        }
+        match mn {
+            "push" | "stmdb" | "stmfd" if ins.rn == Some(13) || mn == "push" => {
+                delta += 4 * ins.reglist.count_ones() as i64;
+            }
+            "sub" if ins.rd == Some(13) && ins.rn == Some(13) => {
+                if let Some(imm) = ins.imm {
+                    delta += imm;
+                }
+            }
+            "add" if ins.rd == Some(13) && ins.rn == Some(13) => {
+                if let Some(imm) = ins.imm {
+                    delta -= imm;
+                }
+            }
+            "str" | "strb" | "strh" | "strd" if ins.rn == Some(13) && ins.writeback => {
+                if let Some(imm) = ins.imm {
+                    delta -= imm;
+                }
+            }
+            "ldr" if ins.rn == Some(13) && !ins.writeback => {
+                if let (Some(dst), Some(imm)) = (ins.rd, ins.imm) {
+                    let incoming = imm - delta;
+                    if incoming >= 0 && incoming % 4 == 0 {
+                        origin.insert(dst, format!("stack-arg-{}", 4 + incoming / 4));
+                    } else {
+                        origin.insert(dst, "other".into());
+                    }
+                }
+            }
+            "add" if ins.rn == Some(13) && ins.rd != Some(13) => {
+                if let Some(dst) = ins.rd {
+                    origin.insert(dst, "local-addr".into());
+                }
+            }
+            "mov" if ins.imm.is_none() => {
+                if let (Some(dst), Some(src)) = (ins.rd, ins.rm) {
+                    let o = origin
+                        .get(&src)
+                        .cloned()
+                        .unwrap_or_else(|| "other".into());
+                    origin.insert(dst, o);
+                }
+            }
+            "str" | "strb" | "strh" | "strd" if ins.rn == Some(13) && !ins.writeback => {
+                if let Some(imm) = ins.imm {
+                    if imm >= 0 && imm % 4 == 0 {
+                        let pos = 4 + imm / 4;
+                        let o = ins
+                            .rd
+                            .and_then(|r| origin.get(&r).cloned())
+                            .unwrap_or_else(|| "other".into());
+                        let kind = if o == format!("stack-arg-{pos}") {
+                            "forwarded"
+                        } else {
+                            "synthesized"
+                        };
+                        slots.push((pos, kind, o));
+                    }
+                }
+            }
+            _ => {
+                if let Some(dst) = ins.rd {
+                    if matches!(
+                        mn,
+                        "mov" | "ldr" | "add" | "sub" | "and" | "orr" | "eor" | "mvn"
+                            | "rsb" | "lsl" | "lsr" | "asr" | "ror" | "mul"
+                    ) {
+                        origin.insert(dst, "other".into());
+                    }
+                }
+            }
+        }
+    }
+    slots
+}
+
+pub(crate) fn stub_synthesizes_stack_args(mod_: &Mod, name: &str) -> bool {
+    stub_stack_slots(mod_, name)
+        .iter()
+        .any(|(_, kind, _)| *kind == "synthesized")
+}
+
+/// Competing API names per trap: only pure short stubs count.
+/// A large implementation that internally branches to the
+/// same trap (helper use) is not a competing API name for
+/// that descriptor entry (cycle 13/14).
+pub(crate) fn competing_pure_short_names(
+    mods: &[Mod],
+    rows: &[CensusRow],
+) -> HashMap<(i64, i64), HashSet<String>> {
+    let mod_by_name: HashMap<&str, &Mod> =
+        mods.iter().map(|m| (m.name.as_str(), m)).collect();
+    let mut out: HashMap<(i64, i64), HashSet<String>> = HashMap::new();
+    for r in rows {
+        let Some(name) = &r.name else { continue };
+        let Some(m) = mod_by_name.get(r.module.as_str()) else {
+            continue;
+        };
+        let Some(e) = m.exports.get(&Some(name.clone())) else {
+            continue;
+        };
+        let rva = e.rva & !1;
+        let n_insns = (m.func_end(rva) - rva) / 4;
+        if n_insns <= 16 && stub_purity(m, name).0 {
+            out.entry((r.bucket, r.u))
+                .or_default()
+                .insert(name.clone());
+        }
+    }
+    out
+}
+
+/// Record an exact PSL descriptor-info argc reading in the
+/// declaration's evidence (cycle 13). The proof axis uses it
+/// to distinguish known caller-residual setup tags from real
+/// stage disagreement; it is device-table evidence, not a
+/// built-in contract.
+/// Record a contract-table site (cycle 36, anchors stage 3)
+/// in a parallel entry field.  `site` is
+/// `(owner_module, entry_rva, kind)` where kind 7 is a static
+/// descriptor info-table entry and kind 8 a dynamic-
+/// registration info-table entry (see anchors.rs).  Record
+/// only: no rule reads this; anchors::attach moves it into
+/// `sig_anchors.contract` and removes the parallel field.
+pub(crate) fn record_contract_site(
+    results: &mut Json,
+    rkey: &str,
+    name: &str,
+    site: &(String, i64, i64),
+) {
+    if let Some(e) = results.get_mut(rkey).and_then(|m| m.get_mut(name)) {
+        let rec = Json::Arr(vec![
+            Json::str(&site.0),
+            Json::int(site.1),
+            Json::int(site.2),
+        ]);
+        let mut sites: Vec<Json> = e
+            .get("sig_contract_sites")
+            .and_then(|t| t.as_arr())
+            .map(|a| a.to_vec())
+            .unwrap_or_default();
+        if !sites.contains(&rec) {
+            sites.push(rec);
+            e.set("sig_contract_sites", Json::Arr(sites));
+        }
+    }
+}
+
+pub(crate) fn tag_psl_info(
+    results: &mut Json,
+    rkey: &str,
+    name: &str,
+    info: i64,
+    site: Option<&(String, i64, i64)>,
+) {
+    if let Some(site) = site {
+        record_contract_site(results, rkey, name, site);
+    }
+    if let Some(e) = results.get_mut(rkey).and_then(|m| m.get_mut(name)) {
+        let tag = format!("psl-info-argc:{info}");
+        let mut ev: Vec<String> = e
+            .get("sig_evidence")
+            .and_then(|t| t.as_arr())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !ev.contains(&tag) {
+            ev.push(tag);
+            e.set(
+                "sig_evidence",
+                Json::Arr(ev.into_iter().map(Json::Str).collect()),
+            );
+        }
+    }
+}
+
+/// PSL marshal-class type refinement (cycle 31, S2).
+///
+/// The descriptor info entry encodes, above the argc nibble,
+/// one marshal class nibble per argument position: the kernel
+/// loader builds the 60-bit stream `(e0 >> 4) | (e1 << 28)`
+/// and the marshal routine switches on the low nibble per
+/// position (consumer code read from the device image,
+/// cycle 25). Classes: 0 scalar-or-unmarshalled, 4 in-buffer,
+/// 5 in-LPCWSTR, 6 in-LPCSTR, 7 in-ptr4, 8 out-buffer,
+/// 9 out-ptr4, 10 out-ptr8, 12 inout-buffer, 13 inout-ptr4,
+/// 14 inout-ptr8; 1/2/3/11/15 are invalid.
+///
+/// Guarded direct consumption, decided by measurement
+/// (cycle 31 preregistration): only generic declared types
+/// are refined, specific declared types are never
+/// overwritten, and class 0 is never used (unmarshalled is
+/// not a non-pointer proof: scalar positions carry LPVOID /
+/// HANDLE / string declarations in the frozen labels).
+/// Returns the refined types and one evidence tag per
+/// non-scalar slot. This is design-consumed device-table
+/// evidence, not independent proof.
+pub(crate) fn psl_marshal_refine(
+    types: &[String],
+    e0: u32,
+    e1: u32,
+) -> (Vec<String>, Vec<String>) {
+    let stream: u64 = ((e0 >> 4) as u64) | ((e1 as u64) << 28);
+    let mut out = Vec::with_capacity(types.len());
+    let mut tags = Vec::new();
+    for (i, t) in types.iter().enumerate() {
+        let code = ((stream >> (4 * i)) & 0xf) as u32;
+        let class = match code {
+            4 => "in-buffer",
+            5 => "in-lpcwstr",
+            6 => "in-lpcstr",
+            7 => "in-ptr4",
+            8 => "out-buffer",
+            9 => "out-ptr4",
+            10 => "out-ptr8",
+            12 => "inout-buffer",
+            13 => "inout-ptr4",
+            14 => "inout-ptr8",
+            _ => {
+                out.push(t.clone());
+                continue;
+            }
+        };
+        tags.push(format!("arg{i}:psl-marshal-{class}"));
+        let refined = match (code, t.as_str()) {
+            (5, "DWORD" | "LPVOID" | "void *" | "void*") => "LPCWSTR",
+            (6, "DWORD" | "LPVOID" | "void *" | "void*") => "LPCSTR",
+            (4 | 7, "DWORD") => "LPCVOID",
+            (8 | 9 | 10 | 12 | 13 | 14, "DWORD") => "LPVOID",
+            _ => t.as_str(),
+        };
+        out.push(refined.to_string());
+    }
+    (out, tags)
+}
+
+/// Record PSL marshal-class evidence tags (cycle 31).
+pub(crate) fn tag_psl_marshal(
+    results: &mut Json,
+    rkey: &str,
+    name: &str,
+    tags: &[String],
+    site: Option<&(String, i64, i64)>,
+) {
+    if tags.is_empty() {
+        return;
+    }
+    if let Some(site) = site {
+        record_contract_site(results, rkey, name, site);
+    }
+    if let Some(e) = results.get_mut(rkey).and_then(|m| m.get_mut(name)) {
+        let mut ev: Vec<String> = e
+            .get("sig_evidence")
+            .and_then(|t| t.as_arr())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut changed = false;
+        for tag in tags {
+            if !ev.contains(tag) {
+                ev.push(tag.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            e.set(
+                "sig_evidence",
+                Json::Arr(ev.into_iter().map(Json::Str).collect()),
+            );
+        }
+    }
+}
+
 pub(crate) fn is_const_stub(
     mod_: &Mod,
     va: u32,
@@ -1370,15 +1675,7 @@ pub fn apply_trap_dispatch_derived(
     let argc_mask = loader.argc_mask;
     let mod_by_name: HashMap<&str, &Mod> =
         mods.iter().map(|m| (m.name.as_str(), m)).collect();
-    let mut names_per_trap: HashMap<(i64, i64), HashSet<String>> = HashMap::new();
-    for r in &drv.rows {
-        if let Some(name) = &r.name {
-            names_per_trap
-                .entry((r.bucket, r.u))
-                .or_default()
-                .insert(name.clone());
-        }
-    }
+    let names_per_trap = competing_pure_short_names(mods, &drv.rows);
     let mut mult: HashMap<(i64, u32), Vec<i64>> = HashMap::new();
     for (b, d) in &drv.registered {
         let om_b = match mod_by_name.get(d.table_b_owner.as_str()) {
@@ -1433,10 +1730,11 @@ pub fn apply_trap_dispatch_derived(
             ]));
             continue;
         }
+        // Tier no longer gates the info reading itself
+        // (cycle 13): an exact descriptor-info argc that
+        // disagrees with the filed argc corrects it at any
+        // tier; agreement only records the evidence tag.
         let tier = fs(&ent, "sig_confidence").unwrap_or("").to_string();
-        if tier != "none" && tier != "low" {
-            continue;
-        }
         let m = match mod_by_name.get(mod_.as_str()) {
             Some(m) => *m,
             None => continue,
@@ -1450,6 +1748,17 @@ pub fn apply_trap_dispatch_derived(
             ]));
             continue;
         }
+        if stub_synthesizes_stack_args(m, name) {
+            held.push(obj(vec![
+                ("module", Json::str(mod_)),
+                ("export", Json::str(name)),
+                (
+                    "reason",
+                    Json::str("stub synthesizes stack method args; info argc is not declaration argc"),
+                ),
+            ]));
+            continue;
+        }
         let tw = twin_of(mod_);
         if let Some(tmod) = mod_by_name.get(tw.as_str()) {
             let (tpure, twhy) = stub_purity(tmod, name);
@@ -1458,6 +1767,17 @@ pub fn apply_trap_dispatch_derived(
                     ("module", Json::str(mod_)),
                     ("export", Json::str(name)),
                     ("reason", Json::str(&format!("impure twin stub: {twhy}"))),
+                ]));
+                continue;
+            }
+            if stub_synthesizes_stack_args(tmod, name) {
+                held.push(obj(vec![
+                    ("module", Json::str(mod_)),
+                    ("export", Json::str(name)),
+                    (
+                        "reason",
+                        Json::str("twin stub synthesizes stack method args"),
+                    ),
                 ]));
                 continue;
             }
@@ -1493,11 +1813,10 @@ pub fn apply_trap_dispatch_derived(
             ]));
             continue;
         }
-        if names_per_trap
+        if !names_per_trap
             .get(&(r.bucket, u))
-            .map(|s| s.len())
-            .unwrap_or(0)
-            != 1
+            .map(|s| s.len() == 1 && s.contains(name))
+            .unwrap_or(false)
         {
             held.push(obj(vec![
                 ("module", Json::str(mod_)),
@@ -1614,11 +1933,75 @@ pub fn apply_trap_dispatch_derived(
             ]));
             continue;
         }
-        if kargc.map(|k| k as i64) == Some(adopted) && tier == "medium" {
+        // Contract-table site (cycle 36): the descriptor
+        // info entry actually read, in its owner module.
+        // Never the body site.
+        let contract_site: Option<(String, i64, i64)> = om_i.map(|m| {
+            (
+                d.info_owner.clone(),
+                d.info
+                    .wrapping_add((u as u32) * esz)
+                    .wrapping_sub(m.base) as i64,
+                crate::anchors::SITE_DESCRIPTOR_INFO,
+            )
+        });
+        if info_sane {
+            tag_psl_info(
+                results,
+                &rkey,
+                name,
+                info.unwrap(),
+                contract_site.as_ref(),
+            );
+        }
+        // Marshal-class type refinement (cycle 31): only on
+        // an exact info reading whose argc is the adopted
+        // argc, so nibble positions correspond to declared
+        // positions. Generic types only; see psl_marshal_refine.
+        let adopted_usize = adopted.max(0) as usize;
+        let (refined_types, marshal_tags) =
+            if info_sane && info == Some(adopted) {
+                let base: Vec<String> = if adopted_usize < types.len() {
+                    types[..adopted_usize].to_vec()
+                } else {
+                    let mut v = types.clone();
+                    v.extend(
+                        std::iter::repeat("DWORD".to_string())
+                            .take(adopted_usize - types.len()),
+                    );
+                    v
+                };
+                psl_marshal_refine(&base, e0.unwrap_or(0), e1.unwrap_or(0))
+            } else {
+                (Vec::new(), Vec::new())
+            };
+        if !marshal_tags.is_empty() {
+            tag_psl_marshal(
+                results,
+                &rkey,
+                name,
+                &marshal_tags,
+                contract_site.as_ref(),
+            );
+        }
+        let types_refined = !refined_types.is_empty()
+            && refined_types
+                != types[..adopted_usize.min(types.len())].to_vec();
+        if kargc.map(|k| k as i64) == Some(adopted)
+            && (tier == "medium" || tier == "high")
+            && !types_refined
+        {
             continue;
         }
-        let adopted_usize = adopted.max(0) as usize;
-        let new_types: Vec<String> = if adopted_usize < types.len() {
+        if tier != "none" && tier != "low" && !info_sane {
+            // Beyond low/none, only an exact info reading
+            // corrects the filed argc; solid-impl alone does
+            // not override a higher-tier filing.
+            continue;
+        }
+        let new_types: Vec<String> = if !refined_types.is_empty() {
+            refined_types
+        } else if adopted_usize < types.len() {
             types[..adopted_usize].to_vec()
         } else {
             let mut v = types.clone();

@@ -39,6 +39,15 @@ pub struct CallSite {
     pub arg_strong: Vec<(String, Json)>,
     pub arg_consts: Vec<(String, Json)>,
     pub arg_types: Vec<(String, Json)>,
+    /// '%'-containing string literals by argument position
+    /// (format-string evidence, P09; see callsites).
+    pub arg_format_literals:
+        std::collections::BTreeMap<i64, crate::callsites::FormatLiteral>,
+    pub caller_rva: Option<i64>,
+    /// target_key with Ordinal_N resolved through the export
+    /// tables (format-variadic layer; other rules keep using
+    /// the unresolved key and their own resolution).
+    pub target_key_resolved: String,
 }
 
 /// Inputs beyond results that the measures declare.
@@ -50,6 +59,11 @@ pub struct FwInputs<'a> {
     pub ghidra_argc: Option<&'a HashMap<String, HashMap<String, Json>>>,
     pub mods: &'a [Mod],
     pub ce_version: Option<(i64, i64)>,
+    /// Leave-one-source-out mask (crate::loso).  Masking
+    /// `owncode` disables body re-scans from module bytes;
+    /// rule-level gating happens in the caller via
+    /// `crate::loso::fw_rule_masked`.
+    pub loso_mask: &'a crate::loso::Mask,
 }
 
 pub type RuleOut = (Vec<Json>, Vec<Json>, Json);
@@ -3878,16 +3892,18 @@ fn resolve_iat_thunk_target(
     {
         return None;
     }
-    let val_rva = match parse_imm(&s0) {
-        Some(imm) => {
-            let val = read_u32_rva(m, trva + 8 + imm)?;
-            val as i64 - m.pe.image_base as i64
-        }
-        None => {
-            let val = read_u32_rva(m, trva + 8)?;
-            val as i64 - m.pe.image_base as i64
-        }
+    // [pc] imm0 and post-index [pc], #imm read at trva+8;
+    // register-offset [pc, rm] is not a literal (cycle 98).
+    if s0.contains("[pc,") && !s0.contains("[pc, #") {
+        return None;
+    }
+    let imm = if s0.contains("[pc],") {
+        0
+    } else {
+        parse_imm(&s0).unwrap_or(0)
     };
+    let val = read_u32_rva(m, trva + 8 + imm)?;
+    let val_rva = val as i64 - m.pe.image_base as i64;
     let (dll, name, ordinal) = iat.get(&val_rva)?;
     let key = match name {
         Some(n) if !n.is_empty() => n.clone(),
@@ -3933,6 +3949,11 @@ fn resolve_branch_target(
 }
 
 fn target_scan(inputs: &FwInputs, module: &str, target_va: i64) -> Option<OwnCode> {
+    // Body re-scan from module bytes: owncode evidence, removed
+    // when that source is masked (crate::loso).
+    if crate::loso::masked(inputs.loso_mask, "owncode") {
+        return None;
+    }
     let m = mod_for_lower(inputs, &module.to_lowercase())?;
     let rva = (target_va - m.pe.image_base as i64) & !1;
     if rva < 0 || rva >= m.data.len() as i64 {
@@ -5415,6 +5436,11 @@ fn match_store_sp(op: &str) -> Option<(String, i64)> {
 }
 
 fn litval(m: &Mod, ins: &TextInsn) -> Option<i64> {
+    // [pc] with no #imm is offset 0 (cycle 98).
+    if ins.op.contains("[pc]") {
+        return read_u32_rva(m, ins.addr - m.pe.image_base as i64 + 8)
+            .map(|v| v as i64);
+    }
     let start = ins.op.find("[pc, #")? + "[pc, #".len();
     let rest = &ins.op[start..];
     let close = rest.find(']')?;
@@ -6415,6 +6441,11 @@ impl<'a> CalleeCtx<'a> {
         module: &str,
         own: &OwnCode,
     ) -> Option<(i64, Json)> {
+        // Re-scans the callee body from module bytes: owncode
+        // evidence, removed when masked (crate::loso).
+        if crate::loso::masked(self.inputs.loso_mask, "owncode") {
+            return None;
+        }
         if own.call_arg_origin.len() != 1 || own.unresolved_calls != 0 {
             return None;
         }

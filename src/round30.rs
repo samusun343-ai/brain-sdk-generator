@@ -292,7 +292,10 @@ fn user_stub_stack_args(mod_: &Mod, name: &str) -> Option<i64> {
         if ins.mn != "ldr" {
             continue;
         }
-        if let Some(off) = match_sp_slot(ins.op.trim()) {
+        // [sp] with no #imm is slot offset 0 (cycle 98).
+        let off = match_sp_slot(ins.op.trim())
+            .or_else(|| match_sp_base(ins.op.trim()).then_some(0));
+        if let Some(off) = off {
             if off >= frame {
                 n += 1;
             }

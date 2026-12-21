@@ -26,7 +26,22 @@ pub struct FlatRow {
 pub fn classify_data_exports(
     rows: &[FlatRow],
     sections_by_module: &HashMap<String, Vec<SectionInfo>>,
+    modules: &[(String, Vec<u8>)],
 ) -> (Vec<Json>, Vec<Json>) {
+    // Module bytes for the zero-dominated-bytes check below:
+    // data constants can live inside an executable section
+    // (cycle53: ws2 in6addr_* at .text head, declared as
+    // functions by section-only classification).  A non-forwarder
+    // export whose first 16 bytes are >=12 zero bytes cannot be
+    // ARM code entry (population check over 7,503 ROM exports:
+    // fires only on data, never on a .pdata exact-start function).
+    let mut pe_by_module: HashMap<String, (crate::pe::PEFile, &[u8])> =
+        HashMap::new();
+    for (name, bytes) in modules {
+        if let Ok(pe) = parse_pe(bytes) {
+            pe_by_module.insert(name.to_lowercase(), (pe, bytes.as_slice()));
+        }
+    }
     let mut classifications = Vec::new();
     let mut held = Vec::new();
     for row in rows {
@@ -50,6 +65,29 @@ pub fn classify_data_exports(
             }
         };
         if section.executable {
+            let zero_dominated = row.rva % 2 == 0
+                && pe_by_module
+                    .get(&module)
+                    .and_then(|(pe, bytes)| {
+                        pe.read_at_rva(bytes, row.rva as u32, 16).ok()
+                    })
+                    .map(|b| {
+                        b.len() == 16
+                            && b.iter().filter(|&&x| x == 0).count() >= 12
+                    })
+                    .unwrap_or(false);
+            if !zero_dominated {
+                continue;
+            }
+            classifications.push(obj(vec![
+                ("module", Json::str(&row.module)),
+                ("name", Json::str(&row.name)),
+                ("ordinal", Json::int(row.ordinal)),
+                ("rva", Json::int(row.rva)),
+                ("section", Json::str(&section.name)),
+                ("kind", Json::str("data")),
+                ("basis", Json::str("zero-dominated-bytes")),
+            ]));
             continue;
         }
         classifications.push(obj(vec![
@@ -59,6 +97,7 @@ pub fn classify_data_exports(
             ("rva", Json::int(row.rva)),
             ("section", Json::str(&section.name)),
             ("kind", Json::str("data")),
+            ("basis", Json::str("section")),
         ]));
     }
     (classifications, held)
@@ -99,8 +138,13 @@ pub fn apply_data_reclassification(
         let declaration = format!("extern unsigned char {name}[];");
         new_record.set("data_declaration", Json::str(&declaration));
         let mut evidence = evidence_of(&record);
-        if !evidence.iter().any(|t| t == "section:data") {
-            evidence.push("section:data".to_string());
+        let tag = if fs(item, "basis") == Some("zero-dominated-bytes") {
+            "bytes:zero-dominated-data"
+        } else {
+            "section:data"
+        };
+        if !evidence.iter().any(|t| t == tag) {
+            evidence.push(tag.to_string());
         }
         set_evidence(&mut new_record, evidence);
         if let Some(e) = inference.get_mut(&module).and_then(|m| m.get_mut(&name)) {

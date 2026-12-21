@@ -644,7 +644,7 @@ fn fold(base: &str, a: u32, b: u32) -> u32 {
     }
 }
 
-fn table_entries(scanner: &Scanner, cand: &Create, va: u32, user_va: u32) -> Vec<u32> {
+pub(crate) fn table_entries(scanner: &Scanner, cand: &Create, va: u32, user_va: u32) -> Vec<u32> {
     let mod_ = scanner.mods.iter().find(|m| m.name == cand.module).unwrap();
     let om = owner(scanner.mods, va, Some(mod_));
     let mut copy_src = None;
@@ -681,7 +681,7 @@ fn table_entries(scanner: &Scanner, cand: &Create, va: u32, user_va: u32) -> Vec
     out
 }
 
-fn info_entries(scanner: &Scanner, cand: &Create) -> Vec<(u32, u32)> {
+pub(crate) fn info_entries(scanner: &Scanner, cand: &Create) -> Vec<(u32, u32)> {
     let mod_ = scanner.mods.iter().find(|m| m.name == cand.module).unwrap();
     let om = owner(scanner.mods, cand.info, Some(mod_));
     let empty = HashMap::new();
@@ -727,6 +727,13 @@ pub struct Slot {
     pub table_user_va: u32,
     pub table_kernel_va: u32,
     pub info_va: u32,
+    /// Owner module of the info table and the info table's
+    /// RVA in it (cycle 36 contract-site plumbing).  `None`
+    /// when no module owns the info VA; then no anchor is
+    /// recorded rather than a guessed one.  The table may
+    /// be BSS-reconstructed from proven stores; the site is
+    /// still the table entry VA in the owner module.
+    pub info_site: Option<(String, u32)>,
     pub entries: Vec<SlotEntry>,
 }
 
@@ -823,6 +830,8 @@ pub fn derive_dynamic_registration(mods: &[Mod], drv: &Derivation) -> DynDoc {
             ));
             continue;
         }
+        let info_site = owner(mods, cand.info, Some(mod_))
+            .map(|om| (om.name.clone(), cand.info.wrapping_sub(om.base)));
         doc.slots.insert(
             bucket,
             Slot {
@@ -832,6 +841,7 @@ pub fn derive_dynamic_registration(mods: &[Mod], drv: &Derivation) -> DynDoc {
                 table_user_va: cand.table,
                 table_kernel_va: cand.kernel_table.unwrap_or(cand.table),
                 info_va: cand.info,
+                info_site,
                 entries: (0..cand.count)
                     .map(|i| SlotEntry {
                         u: i,
@@ -854,7 +864,10 @@ pub fn derive_dynamic_registration(mods: &[Mod], drv: &Derivation) -> DynDoc {
 use crate::infer::{fs, obj};
 use crate::model::{parse_prototype, Json};
 use crate::scan::scan_function_owncode;
-use crate::trap::{is_const_stub, solid_argc, stub_purity, twin_of};
+use crate::trap::{
+    is_const_stub, psl_marshal_refine, solid_argc, stub_purity, stub_synthesizes_stack_args,
+    tag_psl_info, tag_psl_marshal, twin_of,
+};
 
 pub const EVIDENCE_FORMAT: &str = "dynamic-registration-evidence/1";
 pub const DERIVATION_FORMAT: &str = "dynamic-registration-internal/1";
@@ -864,6 +877,11 @@ pub struct DynSlot {
     pub count: i64,
     /// (impl_user, impl_kernel, info_e0, info_e1)
     pub entries: Vec<(Option<i64>, Option<i64>, Option<i64>, Option<i64>)>,
+    /// (info-table owner module, info-table RVA) when known
+    /// from internal derivation (cycle 36).  Evidence-file
+    /// loading leaves this `None`: that format carries no
+    /// site, and none is invented.
+    pub info_site: Option<(String, i64)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -933,7 +951,14 @@ pub fn load_dynamic_registration_evidence(doc: &Json) -> Result<DynApplyDoc, Str
             ));
         }
         if let Ok(bucket) = key.parse::<i64>() {
-            out.slots.insert(bucket, DynSlot { count, entries: conv });
+            out.slots.insert(
+                bucket,
+                DynSlot {
+                    count,
+                    entries: conv,
+                    info_site: None,
+                },
+            );
         }
     }
     Ok(out)
@@ -946,6 +971,10 @@ pub fn dyn_doc_to_apply_doc(doc: &DynDoc) -> DynApplyDoc {
             *bucket as i64,
             DynSlot {
                 count: slot.count as i64,
+                info_site: slot
+                    .info_site
+                    .as_ref()
+                    .map(|(m, rva)| (m.clone(), *rva as i64)),
                 entries: slot
                     .entries
                     .iter()
@@ -1035,15 +1064,7 @@ pub fn apply_dynamic_registration(
     }
     let mod_by_name: HashMap<&str, &Mod> =
         mods.iter().map(|m| (m.name.as_str(), m)).collect();
-    let mut names_per_trap: HashMap<(i64, i64), HashSet<String>> = HashMap::new();
-    for r in &drv.rows {
-        if let Some(name) = &r.name {
-            names_per_trap
-                .entry((r.bucket, r.u))
-                .or_default()
-                .insert(name.clone());
-        }
-    }
+    let names_per_trap = crate::trap::competing_pure_short_names(mods, &drv.rows);
     let mut mult: HashMap<(i64, &'static str, i64), Vec<i64>> = HashMap::new();
     for (bucket, slot) in &doc.slots {
         for (kind_idx, kind) in ["impl_user", "impl_kernel"].iter().enumerate() {
@@ -1062,6 +1083,78 @@ pub fn apply_dynamic_registration(
         .iter()
         .map(|(k, _)| (k.to_lowercase(), k.clone()))
         .collect();
+    // Cycle 90 (Y5): per-bucket info-encoding calibration.
+    // A constant-stub impl carries no argc evidence of its
+    // own, but the registration info entry still encodes the
+    // contract argc.  Adopt it only for buckets where the
+    // info encoding is calibrated on the same table: unique
+    // non-stub impls (user+kernel tables pooled against the
+    // one info table) whose solid body argc equals the info
+    // argc in >=95% of >=10 samples.  Null impls stay held:
+    // their info entries are predominantly zero-filled.
+    let mut calib_pass: HashMap<i64, bool> = HashMap::new();
+    {
+        let mut solid_cache: HashMap<i64, Option<i64>> = HashMap::new();
+        let mut stub_cache: HashMap<i64, bool> = HashMap::new();
+        for (bucket, slot) in &doc.slots {
+            let (mut agree, mut total) = (0i64, 0i64);
+            for (kind_idx, kind) in ["impl_user", "impl_kernel"].iter().enumerate() {
+                for entry in &slot.entries {
+                    let impl_va = if kind_idx == 0 { entry.0 } else { entry.1 };
+                    let impl_va = match impl_va {
+                        Some(v) if v != 0 => v,
+                        _ => continue,
+                    };
+                    if entry.3 != Some(0) || entry.2.is_none() {
+                        continue;
+                    }
+                    if mult.get(&(*bucket, kind, impl_va)).map(|v| v.len()).unwrap_or(0) != 1 {
+                        continue;
+                    }
+                    let is_stub = *stub_cache.entry(impl_va).or_insert_with(|| {
+                        match owner_mod(mods, impl_va as u32) {
+                            Some(om) => {
+                                let rva = (impl_va as u32).wrapping_sub(om.base);
+                                let end = om.func_end(rva);
+                                let oc = scan_function_owncode(&om.pe, &om.data, rva, end, false);
+                                is_const_stub(
+                                    om,
+                                    impl_va as u32,
+                                    oc.is_stub,
+                                    oc.n_insns,
+                                    oc.live_at_call.is_empty(),
+                                )
+                            }
+                            None => false,
+                        }
+                    });
+                    if is_stub {
+                        continue;
+                    }
+                    let solid = *solid_cache.entry(impl_va).or_insert_with(|| {
+                        let om = owner_mod(mods, impl_va as u32)?;
+                        let rva = (impl_va as u32).wrapping_sub(om.base);
+                        let end = om.func_end(rva);
+                        let oc = scan_function_owncode(&om.pe, &om.data, rva, end, false);
+                        solid_argc(
+                            oc.is_thunk,
+                            oc.argc,
+                            &oc.live_at_call,
+                            oc.argc_stack,
+                            oc.returns_value,
+                        )
+                    });
+                    if let Some(solid) = solid {
+                        total += 1;
+                        if solid == (entry.2.unwrap() & 15) {
+                            agree += 1;
+                        }
+                    }
+                }
+            }
+            calib_pass.insert(*bucket, total >= 10 && agree * 20 >= total * 19);
+        }
+    }
     let mut proto_changes = 0i64;
     let mut tier_only = 0i64;
     for r in &drv.rows {
@@ -1103,10 +1196,9 @@ pub fn apply_dynamic_registration(
             ]));
             continue;
         }
+        // Tier no longer gates the info reading (cycle 13):
+        // exact info disagreement corrects at any tier.
         let tier = fs(&ent, "sig_confidence").unwrap_or("").to_string();
-        if tier != "none" && tier != "low" {
-            continue;
-        }
         let m = match mod_by_name.get(mod_.as_str()) {
             Some(m) => *m,
             None => continue,
@@ -1120,6 +1212,17 @@ pub fn apply_dynamic_registration(
             ]));
             continue;
         }
+        if stub_synthesizes_stack_args(m, name) {
+            held.push(obj(vec![
+                ("module", Json::str(mod_)),
+                ("export", Json::str(name)),
+                (
+                    "reason",
+                    Json::str("stub synthesizes stack method args; info argc is not declaration argc"),
+                ),
+            ]));
+            continue;
+        }
         let tw = twin_of(mod_);
         if let Some(tmod) = mod_by_name.get(tw.as_str()) {
             let (tpure, twhy) = stub_purity(tmod, name);
@@ -1128,6 +1231,17 @@ pub fn apply_dynamic_registration(
                     ("module", Json::str(mod_)),
                     ("export", Json::str(name)),
                     ("reason", Json::str(&format!("impure twin stub: {twhy}"))),
+                ]));
+                continue;
+            }
+            if stub_synthesizes_stack_args(tmod, name) {
+                held.push(obj(vec![
+                    ("module", Json::str(mod_)),
+                    ("export", Json::str(name)),
+                    (
+                        "reason",
+                        Json::str("twin stub synthesizes stack method args"),
+                    ),
                 ]));
                 continue;
             }
@@ -1167,7 +1281,20 @@ pub fn apply_dynamic_registration(
             ]));
             continue;
         }
-        if names_per_trap.get(&(bucket, u)).map(|s| s.len()).unwrap_or(0) != 1 {
+        // Cycle 99 (Z4): an empty competing-name set is not
+        // evidence of sharing.  The census only counts pure
+        // stubs of <=16 insns, so a pure but longer stub (own
+        // purity already proven above) leaves the set empty.
+        // Measured on held361: empty-set rows agree info ==
+        // filed argc 42/42.  Relax only under the same
+        // per-bucket info-encoding calibration gate as
+        // const-stub consumption; a non-empty set that is not
+        // exactly {name} still holds.
+        let names_ok = match names_per_trap.get(&(bucket, u)) {
+            Some(s) => s.len() == 1 && s.contains(name),
+            None => calib_pass.get(&bucket).copied().unwrap_or(false),
+        };
+        if !names_ok {
             held.push(obj(vec![
                 ("module", Json::str(mod_)),
                 ("export", Json::str(name)),
@@ -1189,7 +1316,19 @@ pub fn apply_dynamic_registration(
         let rva = (impl_va as u32).wrapping_sub(om.base);
         let end = om.func_end(rva);
         let oc = scan_function_owncode(&om.pe, &om.data, rva, end, false);
-        if oc.is_thunk {
+        // Cycle 99 (Z4): a thunk impl (e.g. an IAT forward)
+        // carries no argc evidence of its own, exactly like a
+        // constant stub: the calibrated registration info
+        // entry is the only contract evidence.  Measured on
+        // held361: all 38 thunk-impl rows sit in a
+        // calibration-passing bucket and agree info == filed
+        // argc 38/38.  Adopt info only under the same
+        // calibration gate; otherwise hold as before.
+        let calib_ok = calib_pass.get(&bucket).copied().unwrap_or(false)
+            && entry.3 == Some(0)
+            && entry.2.is_some();
+        let thunk_info_only = oc.is_thunk && calib_ok;
+        if oc.is_thunk && !thunk_info_only {
             held.push(obj(vec![
                 ("module", Json::str(mod_)),
                 ("export", Json::str(name)),
@@ -1197,8 +1336,14 @@ pub fn apply_dynamic_registration(
             ]));
             continue;
         }
-        if is_const_stub(om, impl_va as u32, oc.is_stub, oc.n_insns, oc.live_at_call.is_empty())
-        {
+        let stub_info_only = is_const_stub(
+            om,
+            impl_va as u32,
+            oc.is_stub,
+            oc.n_insns,
+            oc.live_at_call.is_empty(),
+        );
+        if stub_info_only && !calib_ok {
             held.push(obj(vec![
                 ("module", Json::str(mod_)),
                 ("export", Json::str(name)),
@@ -1206,6 +1351,7 @@ pub fn apply_dynamic_registration(
             ]));
             continue;
         }
+        let info_only = stub_info_only || thunk_info_only;
         let e0 = entry.2;
         let e1 = entry.3;
         let info = e0.map(|v| v & 15);
@@ -1213,7 +1359,18 @@ pub fn apply_dynamic_registration(
         let floor = oc.argc;
         let stack = oc.argc_stack;
         let solid = solid_argc(oc.is_thunk, floor, &oc.live_at_call, stack, oc.returns_value);
-        let (adopted, source): (i64, &'static str) = if let Some(solid) = solid {
+        let (adopted, source): (i64, &'static str) = if info_only {
+            // Calibrated info entry is the only argc evidence;
+            // the stub/thunk body itself proves nothing.
+            (
+                info.unwrap(),
+                if thunk_info_only {
+                    "info-thunk-impl"
+                } else {
+                    "info-const-stub"
+                },
+            )
+        } else if let Some(solid) = solid {
             if info_sane && info != Some(solid) {
                 held.push(obj(vec![
                     ("module", Json::str(mod_)),
@@ -1280,11 +1437,75 @@ pub fn apply_dynamic_registration(
             ]));
             continue;
         }
-        if kargc.map(|k| k as i64) == Some(adopted) && tier == "medium" {
+        // Contract-table site (cycle 36): the dynamic-
+        // registration info entry actually read (8-byte
+        // entries), in its owner module.  Never the body.
+        let contract_site: Option<(String, i64, i64)> =
+            slot.info_site.as_ref().map(|(m, rva)| {
+                (
+                    m.clone(),
+                    rva + u * 8,
+                    crate::anchors::SITE_DYNREG_INFO,
+                )
+            });
+        if info_sane {
+            tag_psl_info(
+                results,
+                &rkey,
+                name,
+                info.unwrap(),
+                contract_site.as_ref(),
+            );
+        }
+        // Marshal-class type refinement (cycle 31): only on
+        // an exact info reading whose argc is the adopted
+        // argc, so nibble positions correspond to declared
+        // positions. Generic types only; see psl_marshal_refine.
+        let adopted_usize = adopted.max(0) as usize;
+        let (refined_types, marshal_tags) =
+            if info_sane && info == Some(adopted) {
+                let base: Vec<String> = if adopted_usize < types.len() {
+                    types[..adopted_usize].to_vec()
+                } else {
+                    let mut v = types.clone();
+                    v.extend(
+                        std::iter::repeat("DWORD".to_string())
+                            .take(adopted_usize - types.len()),
+                    );
+                    v
+                };
+                psl_marshal_refine(
+                    &base,
+                    e0.unwrap_or(0) as u32,
+                    e1.unwrap_or(0) as u32,
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
+        if !marshal_tags.is_empty() {
+            tag_psl_marshal(
+                results,
+                &rkey,
+                name,
+                &marshal_tags,
+                contract_site.as_ref(),
+            );
+        }
+        let types_refined = !refined_types.is_empty()
+            && refined_types
+                != types[..adopted_usize.min(types.len())].to_vec();
+        if kargc.map(|k| k as i64) == Some(adopted)
+            && (tier == "medium" || tier == "high")
+            && !types_refined
+        {
             continue;
         }
-        let adopted_usize = adopted.max(0) as usize;
-        let new_types: Vec<String> = if adopted_usize < types.len() {
+        if tier != "none" && tier != "low" && !info_sane {
+            continue;
+        }
+        let new_types: Vec<String> = if !refined_types.is_empty() {
+            refined_types
+        } else if adopted_usize < types.len() {
             types[..adopted_usize].to_vec()
         } else {
             let mut v = types.clone();
@@ -1313,6 +1534,12 @@ pub fn apply_dynamic_registration(
         if let Some(e) = results.get_mut(&rkey).and_then(|m| m.get_mut(name)) {
             e.set("prototype", Json::str(&new_proto));
             e.set("sig_confidence", Json::str(new_tier));
+            // Adoption is device-derived inference; without
+            // this, entries adopted from an unknown source
+            // stay classified unknown downstream (cycle 90).
+            if matches!(fs(e, "sig_source"), None | Some("unknown")) {
+                e.set("sig_source", Json::str("inferred"));
+            }
             let tags: Vec<String> = e
                 .get("sig_tags")
                 .and_then(|t| t.as_arr())
@@ -1331,7 +1558,7 @@ pub fn apply_dynamic_registration(
                 );
             }
         }
-        if kargc.map(|k| k as i64) == Some(adopted) {
+        if old_proto.as_str() == Some(new_proto.as_str()) {
             tier_only += 1;
         } else {
             proto_changes += 1;

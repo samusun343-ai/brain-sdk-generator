@@ -83,8 +83,22 @@ fn literal_target_rva(
     op_str: &str,
     is_thumb: bool,
 ) -> (Option<i64>, Option<i64>) {
+    // Post-index [pc], #imm reads the literal at offset 0;
+    // register-offset [pc, rm] is not a literal (cycle 98).
+    if op_str.contains("[pc],") {
+        let lit_rva = insn_rva + if is_thumb { 4 } else { 8 };
+        return match read_u32(pe, data, lit_rva) {
+            Some(v) => (Some(lit_rva), Some(v as i64 - pe.image_base as i64)),
+            None => (Some(lit_rva), None),
+        };
+    }
+    if op_str.contains("[pc,") && !op_str.contains("[pc, #") {
+        return (None, None);
+    }
+    // "[pc]" with no #imm is offset 0 (cycle 91).
     let imm = match parse_imm(op_str) {
         Some(v) => v,
+        None if op_str.contains("[pc]") => 0,
         None => return (None, None),
     };
     let lit_rva = insn_rva + if is_thumb { 4 } else { 8 } + imm;
@@ -189,6 +203,7 @@ struct CalleeInfo {
     returns_value: bool,
     returns_boolish: bool,
     returns_ptr: bool,
+    returns_arg0: bool,
     arg_deref: Vec<u8>,
     arg_deref_subidx: Vec<u8>,
     arg_deref_detail: Vec<String>,
@@ -220,6 +235,7 @@ impl CalleeInfo {
             returns_value: oc.returns_value,
             returns_boolish: oc.returns_boolish,
             returns_ptr: oc.returns_ptr,
+            returns_arg0: oc.returns_arg0,
             arg_deref: oc.arg_deref.clone(),
             arg_deref_subidx: oc.arg_deref_subidx.clone(),
             arg_deref_detail: oc.arg_deref_detail.clone(),
@@ -332,9 +348,14 @@ pub fn analyze_module_pe(
     }
 
     // --- P8 consumed-set fixpoint ---
+    // Deterministic scan order (sorted starts): HashMap key order
+    // is randomized per process, and the transfer-deref fixpoint
+    // below has a 128-entry detail cap, so scan order decided
+    // which details survived the cap (evidence jitter, cycle19 Q7).
     for _round in 0..64 {
         let mut changed = false;
-        let starts: Vec<i64> = rbw_by_start.keys().copied().collect();
+        let mut starts: Vec<i64> = rbw_by_start.keys().copied().collect();
+        starts.sort_unstable();
         for start in starts {
             let calls = rbw_by_start[&start].calls.clone();
             let mut cur = rbw_by_start[&start].consume.clone();
@@ -370,7 +391,8 @@ pub fn analyze_module_pe(
     // --- transfer-deref fixpoint ---
     for _round in 0..64 {
         let mut changed = false;
-        let starts: Vec<i64> = callee_info.keys().copied().collect();
+        let mut starts: Vec<i64> = callee_info.keys().copied().collect();
+        starts.sort_unstable();
         for start in starts {
             let (calls, origins, cur0, detail0) = {
                 let info = &callee_info[&start];
@@ -552,6 +574,7 @@ pub fn analyze_module_pe(
                 entry.alias_returns_value = tgt.alias_returns_value;
                 entry.alias_returns_boolish = tgt.alias_returns_boolish;
                 entry.alias_returns_ptr = tgt.alias_returns_ptr;
+                entry.alias_returns_arg0 = tgt.alias_returns_arg0;
                 entry.alias_saw_return = tgt.alias_saw_return;
                 entry.alias_arg_deref = tgt.alias_arg_deref.clone();
                 entry.alias_stack_ptr = tgt.alias_stack_ptr.clone();
@@ -567,6 +590,7 @@ pub fn analyze_module_pe(
                 entry.alias_returns_value = Some(tgt.returns_value);
                 entry.alias_returns_boolish = Some(tgt.returns_boolish);
                 entry.alias_returns_ptr = Some(tgt.returns_ptr);
+                entry.alias_returns_arg0 = Some(tgt.returns_arg0);
                 entry.alias_saw_return = Some(tgt.saw_return);
                 entry.alias_arg_deref = Some(tgt.arg_deref.clone());
                 entry.alias_stack_ptr = Some(tgt.stack_ptr.clone());
@@ -1389,7 +1413,8 @@ fn internal_callee_pass(
     }
     for _round in 0..16 {
         let mut changed = false;
-        let starts: Vec<i64> = callee_info.keys().copied().collect();
+        let mut starts: Vec<i64> = callee_info.keys().copied().collect();
+        starts.sort_unstable();
         for start in starts {
             let calls = callee_info[&start].calls.clone();
             let mut cur = callee_info[&start].consume.clone();

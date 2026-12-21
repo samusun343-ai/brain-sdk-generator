@@ -694,7 +694,13 @@ pub fn apply_demangle_rule(results: &mut Json) -> Vec<Json> {
     changes
 }
 
-fn sites_by_target(analyses: &[Json]) -> HashMap<(String, String), Vec<Json>> {
+/// {(target_dll_lower, resolved target_key): [site]} borrowing the
+/// callsites from the analyses (same deep-clone spike as
+/// layers_internal, cycle 89; key construction and scan order
+/// unchanged).
+fn sites_by_target<'a>(
+    analyses: &'a [Json],
+) -> HashMap<(String, String), Vec<&'a Json>> {
     let mut by_dll_ord: HashMap<(String, i64), Option<String>> = HashMap::new();
     for a in analyses {
         let mod_ = fs(a, "module").unwrap_or("").to_lowercase();
@@ -704,7 +710,7 @@ fn sites_by_target(analyses: &[Json]) -> HashMap<(String, String), Vec<Json>> {
             }
         }
     }
-    let mut sites: HashMap<(String, String), Vec<Json>> = HashMap::new();
+    let mut sites: HashMap<(String, String), Vec<&Json>> = HashMap::new();
     for a in analyses {
         for cs in farr(a, "callsites") {
             let dll = fs(cs, "target_dll").unwrap_or("").to_lowercase();
@@ -725,7 +731,7 @@ fn sites_by_target(analyses: &[Json]) -> HashMap<(String, String), Vec<Json>> {
             } else {
                 key
             };
-            sites.entry((dll, key)).or_default().push(cs.clone());
+            sites.entry((dll, key)).or_default().push(cs);
         }
     }
     sites
@@ -815,11 +821,12 @@ pub fn apply_wrapper_shift_demangle(results: &mut Json, analyses: &[Json]) -> Ve
         {
             continue;
         }
-        let sites = sites_map
+        let sites: &[&Json] = sites_map
             .get(&(mod_.to_lowercase(), key.clone()))
-            .cloned()
-            .unwrap_or_default();
-        let measured: Vec<&Json> = sites.iter().filter(|s| fi(s, "argc").is_some()).collect();
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        let measured: Vec<&Json> =
+            sites.iter().copied().filter(|s| fi(s, "argc").is_some()).collect();
         if measured.is_empty() {
             continue;
         }

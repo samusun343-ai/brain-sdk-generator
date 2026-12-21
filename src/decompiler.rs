@@ -22,7 +22,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const CACHE_VERSION: &str = "v1";
+/// v2: the cache key carries the derivation conditions (see
+/// `cache_path`); v1 entries recorded no conditions and are
+/// never reused, because a value derived under unknown
+/// conditions (tool build, memory cap, selective name set)
+/// cannot be shown to equal a fresh derivation.
+const CACHE_VERSION: &str = "v2";
+/// Bump when the in-process ghidra derivation changes shape
+/// (entries, argc definition, engine crate version).
+const GHIDRA_DERIVATION_VERSION: &str = "ghidra-decompiler-2.1.0/targeted-1";
 const RETDEC_TIMEOUT_SEC: u64 = 900;
 const RETDEC_MAX_MEMORY: u64 = 3 * 1024 * 1024 * 1024;
 
@@ -135,15 +143,41 @@ pub fn candidate_modules(results: &Json, analyses: &[Json], tool: &str) -> BTree
     mods
 }
 
-fn cache_path(cache_dir: Option<&Path>, tool: &str, pe_bytes: &[u8]) -> Option<PathBuf> {
+fn hex_digest(bytes: &[u8]) -> String {
+    sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Cache path keyed by module bytes AND derivation conditions.
+/// Two derivations that could disagree (different tool build,
+/// memory cap, timeout, selective name set, engine version)
+/// must never share an entry; otherwise the result depends on
+/// which condition happened to populate the cache first.
+fn cache_path(
+    cache_dir: Option<&Path>,
+    tool: &str,
+    pe_bytes: &[u8],
+    condition: &str,
+) -> Option<PathBuf> {
     let dir = cache_dir?;
-    let digest: String = sha256(pe_bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let digest = hex_digest(pe_bytes);
+    let cond = &hex_digest(condition.as_bytes())[..16];
     Some(
         dir.join("decompiler-internal")
-            .join(format!("{tool}-{CACHE_VERSION}-{digest}.json")),
+            .join(format!("{tool}-{CACHE_VERSION}-{digest}-{cond}.json")),
+    )
+}
+
+/// Identity of the RetDec binary actually executed: path plus
+/// a content digest, so a same-path replacement (different
+/// build) does not silently reuse older derivations.
+fn retdec_condition(binary: &str) -> String {
+    let digest = std::fs::read(binary)
+        .map(|bytes| hex_digest(&bytes))
+        .unwrap_or_else(|_| "unreadable".to_string());
+    format!(
+        "binary={binary};binary_sha256={digest};max_memory={};timeout={}",
+        retdec_max_memory(),
+        RETDEC_TIMEOUT_SEC
     )
 }
 
@@ -259,6 +293,8 @@ fn run_with_timeout(
 pub fn parse_retdec_ll(text: &str) -> (HashMap<String, i64>, HashMap<u32, i64>) {
     let mut funcs: HashMap<String, i64> = HashMap::new();
     let mut unnamed: HashMap<u32, i64> = HashMap::new();
+    let mut ambiguous_funcs: HashSet<String> = HashSet::new();
+    let mut ambiguous_unnamed: HashSet<u32> = HashSet::new();
     for line in text.lines() {
         let rest = match line.strip_prefix("define ") {
             Some(r) => r,
@@ -305,12 +341,34 @@ pub fn parse_retdec_ll(text: &str) -> (HashMap<String, i64>, HashMap<u32, i64>) 
                 .filter(|a| !a.trim().is_empty() && !a.contains("..."))
                 .count() as i64
         };
+        // A duplicate define with a conflicting argc is
+        // ambiguous: dropping it is order-independent, while
+        // last-wins would make the derived value depend on
+        // the order RetDec happened to emit definitions.
         if let Some(hex) = name.strip_prefix("function_") {
             if let Ok(addr) = u32::from_str_radix(hex, 16) {
-                unnamed.insert(addr, argc);
+                match unnamed.get(&addr) {
+                    Some(&prev) if prev != argc => {
+                        unnamed.remove(&addr);
+                        ambiguous_unnamed.insert(addr);
+                    }
+                    _ if !ambiguous_unnamed.contains(&addr) => {
+                        unnamed.insert(addr, argc);
+                    }
+                    _ => {}
+                }
             }
         } else {
-            funcs.insert(name, argc);
+            match funcs.get(&name) {
+                Some(&prev) if prev != argc => {
+                    funcs.remove(&name);
+                    ambiguous_funcs.insert(name);
+                }
+                _ if !ambiguous_funcs.contains(&name) => {
+                    funcs.insert(name, argc);
+                }
+                _ => {}
+            }
         }
     }
     (funcs, unnamed)
@@ -415,13 +473,17 @@ fn select_ranges(pe_bytes: &[u8], names: &HashSet<String>) -> Vec<(u32, u32)> {
     ranges
 }
 
+/// Returns (argc map, complete). `complete` is false when a
+/// chunk failed and its exports are silently missing from the
+/// map; such a partial result may be used but never cached,
+/// because the missing part depends on transient failure.
 fn retdec_selective(
     binary: &str,
     name: &str,
     pe_bytes: &[u8],
     timeout: u64,
     names: &[String],
-) -> Result<Json, String> {
+) -> Result<(Json, bool), String> {
     let valid: HashSet<String> = names
         .iter()
         .filter(|n| {
@@ -454,7 +516,7 @@ fn retdec_selective(
             errors[0]
         ));
     }
-    Ok(Json::Obj(merged))
+    Ok((Json::Obj(merged), errors.is_empty()))
 }
 
 fn summary_bump(summary: &mut Json, key: &str) {
@@ -471,6 +533,7 @@ fn summary_push(summary: &mut Json, key: &str, item: Json) {
 #[allow(clippy::too_many_arguments)]
 fn selective_cached(
     binary: &str,
+    condition: &str,
     name: &str,
     pe_bytes: &[u8],
     timeout: u64,
@@ -480,23 +543,20 @@ fn selective_cached(
     progress: &mut dyn FnMut(&str),
 ) -> Option<Json> {
     let names = names.filter(|n| !n.is_empty())?;
-    let spath = cache_path(cache_dir, "retdec-selective-ranges", pe_bytes);
+    // The selective result is a function of the requested name
+    // set, so the set is part of the cache condition.
+    let mut sorted_names: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
+    sorted_names.sort_unstable();
+    let condition = format!(
+        "{condition};selective_names_sha256={}",
+        hex_digest(sorted_names.join("\n").as_bytes())
+    );
+    let spath = cache_path(cache_dir, "retdec-selective-ranges", pe_bytes, &condition);
     if let Some(cached) = cache_read(&spath) {
-        let cached_binary = cached.get("binary").and_then(|v| v.as_str());
-        if cached_binary.is_none() || cached_binary == Some(binary) {
-            if let Some(failed) = cached.get("failed").and_then(|v| v.as_str()) {
-                summary_push(
-                    summary,
-                    "failed",
-                    obj(vec![
-                        ("module", Json::str(&name.to_lowercase())),
-                        ("error", Json::str(failed)),
-                        ("cached", Json::Bool(true)),
-                        ("selective", Json::Bool(true)),
-                    ]),
-                );
-                return None;
-            }
+        // A cached failure is never honoured: failure depends
+        // on transient host state (memory pressure, timeout),
+        // so it is retried instead of fixing the fallback.
+        if cached.get("failed").is_none() {
             let argc = cached.get("argc").cloned().unwrap_or(obj(vec![]));
             summary_push(
                 summary,
@@ -515,14 +575,6 @@ fn selective_cached(
     match retdec_selective(binary, name, pe_bytes, timeout, names) {
         Err(e) => {
             let err200: String = e.chars().take(200).collect();
-            cache_write(
-                &spath,
-                &obj(vec![
-                    ("module", Json::str(&name.to_lowercase())),
-                    ("binary", Json::str(binary)),
-                    ("failed", Json::str(&err200)),
-                ]),
-            );
             summary_push(
                 summary,
                 "failed",
@@ -537,15 +589,18 @@ fn selective_cached(
             ));
             None
         }
-        Ok(argc) => {
-            cache_write(
-                &spath,
-                &obj(vec![
-                    ("module", Json::str(&name.to_lowercase())),
-                    ("binary", Json::str(binary)),
-                    ("argc", argc.clone()),
-                ]),
-            );
+        Ok((argc, complete)) => {
+            if complete {
+                cache_write(
+                    &spath,
+                    &obj(vec![
+                        ("module", Json::str(&name.to_lowercase())),
+                        ("binary", Json::str(binary)),
+                        ("condition", Json::str(&condition)),
+                        ("argc", argc.clone()),
+                    ]),
+                );
+            }
             let secs = (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0;
             summary_push(
                 summary,
@@ -592,41 +647,16 @@ pub fn derive_retdec_argc(
         }
     };
     summary.set("binary", Json::str(&binary));
+    let condition = retdec_condition(&binary);
+    summary.set("cache_condition", Json::str(&condition));
     let t0 = Instant::now();
     let mut argc_fields: Vec<(String, Json)> = Vec::new();
     for (name, pe_bytes) in modules {
-        let cpath = cache_path(cache_dir, "retdec", pe_bytes);
+        let cpath = cache_path(cache_dir, "retdec", pe_bytes, &condition);
         if let Some(cached) = cache_read(&cpath) {
-            let cached_binary = cached.get("binary").and_then(|v| v.as_str());
-            if cached_binary.is_none() || cached_binary == Some(binary.as_str()) {
-                if let Some(failed) = cached.get("failed").and_then(|v| v.as_str()) {
-                    let failed = failed.to_string();
-                    let sel = selective_cached(
-                        &binary,
-                        name,
-                        pe_bytes,
-                        RETDEC_TIMEOUT_SEC,
-                        cache_dir,
-                        select_names_by_module.get(&name.to_lowercase()).map(|v| v.as_slice()),
-                        &mut summary,
-                        progress,
-                    );
-                    if let Some(sel) = sel {
-                        argc_fields.push((name.to_lowercase(), sel));
-                        continue;
-                    }
-                    summary_push(
-                        &mut summary,
-                        "failed",
-                        obj(vec![
-                            ("module", Json::str(&name.to_lowercase())),
-                            ("error", Json::str(&failed)),
-                            ("cached", Json::Bool(true)),
-                        ]),
-                    );
-                    summary_bump(&mut summary, "cached");
-                    continue;
-                }
+            // A cached failure is a miss, not a result: it is
+            // retried under current host conditions.
+            if cached.get("failed").is_none() {
                 let argc = cached.get("argc").cloned().unwrap_or(obj(vec![]));
                 argc_fields.push((name.to_lowercase(), argc));
                 summary_bump(&mut summary, "cached");
@@ -636,17 +666,13 @@ pub fn derive_retdec_argc(
         let mt0 = Instant::now();
         match retdec_one(&binary, name, pe_bytes, RETDEC_TIMEOUT_SEC, None) {
             Err(e) => {
+                // Not cached: a transient failure must not fix
+                // this module to the selective fallback (or to
+                // no evidence) for every later run.
                 let err200: String = e.chars().take(200).collect();
-                cache_write(
-                    &cpath,
-                    &obj(vec![
-                        ("module", Json::str(&name.to_lowercase())),
-                        ("binary", Json::str(&binary)),
-                        ("failed", Json::str(&err200)),
-                    ]),
-                );
                 let sel = selective_cached(
                     &binary,
+                    &condition,
                     name,
                     pe_bytes,
                     RETDEC_TIMEOUT_SEC,
@@ -677,6 +703,7 @@ pub fn derive_retdec_argc(
                     &obj(vec![
                         ("module", Json::str(&name.to_lowercase())),
                         ("binary", Json::str(&binary)),
+                        ("condition", Json::str(&condition)),
                         ("argc", argc.clone()),
                     ]),
                 );
@@ -763,13 +790,20 @@ fn derive_ghidra_argc_rust(
     ]);
     let mut argc_fields: Vec<(String, Json)> = Vec::new();
     for module in modules {
-        let cpath = cache_path(cache_dir, "ghidra-rust", &module.1);
+        let cpath = cache_path(
+            cache_dir,
+            "ghidra-rust",
+            &module.1,
+            GHIDRA_DERIVATION_VERSION,
+        );
         if let Some(cached) = cache_read(&cpath) {
             let entries = cached.get("entries").cloned().unwrap_or(obj(vec![]));
+            progress(&format!("ghidra-rust-internal: {} cached", module.0));
             argc_fields.push((module.0.to_lowercase(), entries));
             summary_bump(&mut summary, "cached");
             continue;
         }
+        progress(&format!("ghidra-rust-internal: {} deriving", module.0));
         let entries = (|| -> Option<Json> {
             let pe = parse_pe(&module.1).ok()?;
             let pd = parse_pdata(&pe, &module.1);
@@ -829,6 +863,7 @@ fn derive_ghidra_argc_rust(
                     &cpath,
                     &obj(vec![
                         ("module", Json::str(&module.0.to_lowercase())),
+                        ("condition", Json::str(GHIDRA_DERIVATION_VERSION)),
                         ("entries", entries.clone()),
                     ]),
                 );
@@ -893,5 +928,37 @@ pub fn derive_ghidra_argc(
                 ("reason", Json::str("ghidra-rust-feature-disabled")),
             ]),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_path_depends_on_condition() {
+        let dir = Path::new("/tmp/cache");
+        let a = cache_path(Some(dir), "retdec", b"pe", "max_memory=1").unwrap();
+        let b = cache_path(Some(dir), "retdec", b"pe", "max_memory=2").unwrap();
+        let c = cache_path(Some(dir), "retdec", b"pe", "max_memory=1").unwrap();
+        assert_ne!(a, b);
+        assert_eq!(a, c);
+        assert!(a.to_string_lossy().contains("-v2-"));
+    }
+
+    #[test]
+    fn conflicting_duplicate_defines_are_dropped_order_independently() {
+        let ll1 = "define i32 @Foo(i32 %a) {\n}\ndefine i32 @Foo() {\n}\ndefine i32 @Bar(i32 %a) {\n}\n";
+        let ll2 = "define i32 @Foo() {\n}\ndefine i32 @Foo(i32 %a) {\n}\ndefine i32 @Bar(i32 %a) {\n}\n";
+        let (f1, _) = parse_retdec_ll(ll1);
+        let (f2, _) = parse_retdec_ll(ll2);
+        assert!(!f1.contains_key("Foo"));
+        assert!(!f2.contains_key("Foo"));
+        assert_eq!(f1.get("Bar"), Some(&1));
+        assert_eq!(f2.get("Bar"), Some(&1));
+        // Agreeing duplicates keep the value.
+        let ll3 = "define i32 @Foo(i32 %a) {\n}\ndefine i32 @Foo(i32 %b) {\n}\n";
+        let (f3, _) = parse_retdec_ll(ll3);
+        assert_eq!(f3.get("Foo"), Some(&1));
     }
 }
