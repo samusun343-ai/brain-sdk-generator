@@ -750,6 +750,41 @@ pub fn analysis_json(a: &ModuleAnalysis) -> Json {
                     .collect(),
             ),
         ),
+        (
+            // Record-only (P88, cycle 238): [td_rva, kind,
+            // name_len, col_rva|null, n_bases|null,
+            // [base_td_rva], vt_rva|null, [slot_rva]].  Type
+            // names are not stored.  No consumer in the
+            // inference engine; census denominator only.
+            "rtti_classes",
+            Json::Arr(
+                a.rtti_classes
+                    .iter()
+                    .map(|r| {
+                        Json::Arr(vec![
+                            Json::int(r.td_rva),
+                            Json::str(r.kind),
+                            Json::int(r.name_len),
+                            opt_int(r.col_rva),
+                            opt_int(r.n_bases),
+                            Json::Arr(
+                                r.base_td_rvas
+                                    .iter()
+                                    .map(|v| Json::int(*v))
+                                    .collect(),
+                            ),
+                            opt_int(r.vt_rva),
+                            Json::Arr(
+                                r.slot_rvas
+                                    .iter()
+                                    .map(|v| Json::int(*v))
+                                    .collect(),
+                            ),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
         ("pdb", opt_str(&a.pdb)),
         ("n_funcs", Json::int(a.n_funcs as i64)),
     ])

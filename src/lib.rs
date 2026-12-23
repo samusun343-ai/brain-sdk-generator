@@ -12,6 +12,7 @@
 pub mod anchors;
 pub mod analyze_module;
 pub mod format_string;
+pub mod rtti;
 pub mod loso;
 pub mod infer;
 pub mod joint;

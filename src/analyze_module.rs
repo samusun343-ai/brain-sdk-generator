@@ -48,6 +48,10 @@ pub struct ModuleAnalysis {
     /// (P89, cycle 237, record-only; no type decision reads
     /// this -- it is the unconsumed-format denominator).
     pub format_occurrences: Vec<crate::format_string::FormatOccurrence>,
+    /// RTTI structure chains in the module bytes (P88, cycle
+    /// 238, record-only; no type decision reads this -- it is
+    /// the internal slot-contract denominator).
+    pub rtti_classes: Vec<crate::rtti::RttiClass>,
     pub thunk_map: BTreeMap<i64, (String, String)>,
     pub pdb: Option<String>,
     pub n_funcs: usize,
@@ -1809,6 +1813,7 @@ pub fn analyze_module_pe(
 
     let format_occurrences =
         crate::format_string::scan_format_occurrences(pe, pe_bytes);
+    let rtti_classes = crate::rtti::scan_rtti(pe, pe_bytes);
 
     ModuleAnalysis {
         module: module_lower,
@@ -1825,6 +1830,7 @@ pub fn analyze_module_pe(
         owncode,
         callsites,
         format_occurrences,
+        rtti_classes,
         thunk_map,
         pdb,
         n_funcs: sorted_starts.len(),
