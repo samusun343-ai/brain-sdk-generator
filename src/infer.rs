@@ -363,6 +363,18 @@ pub fn owncode_json(oc: &OwnCode) -> Json {
             "call_edge_resolved".into(),
             jarr_str(&oc.call_edge_resolved),
         ),
+        (
+            "call_arg_origin_reason".into(),
+            jarr_str(&oc.call_arg_origin_reason),
+        ),
+        (
+            "call_arg_origin_ext".into(),
+            jarr_str(&oc.call_arg_origin_ext),
+        ),
+        (
+            "arg_deref_detail_transfer_ext".into(),
+            jarr_str(&oc.arg_deref_detail_transfer_ext),
+        ),
         ("arg_atomic".into(), jarr_str(&oc.arg_atomic)),
         ("arg_branch_cond".into(), jarr_str(&oc.arg_branch_cond)),
         ("arg_deref_subidx".into(), jarr_u8(&oc.arg_deref_subidx)),

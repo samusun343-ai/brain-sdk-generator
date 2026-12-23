@@ -1714,6 +1714,9 @@ fn indirect_census(emmc: &str) {
                  \"call_edge_record\":[{}],\
                  \"call_edge_resolved\":[{}],\
                  \"indirect_transfer\":[{}],\
+                 \"call_arg_origin_reason\":[{}],\
+                 \"call_arg_origin_ext\":[{}],\
+                 \"arg_deref_detail_transfer_ext\":[{}],\
                  \"call_arg_origin\":[{}]}}",
                 esc(&mlow),
                 esc(&e.key),
@@ -1758,6 +1761,12 @@ fn indirect_census(emmc: &str) {
                 oc.map(|o| strs(&o.call_edge_resolved))
                     .unwrap_or_default(),
                 oc.map(|o| strs(&o.indirect_transfer))
+                    .unwrap_or_default(),
+                oc.map(|o| strs(&o.call_arg_origin_reason))
+                    .unwrap_or_default(),
+                oc.map(|o| strs(&o.call_arg_origin_ext))
+                    .unwrap_or_default(),
+                oc.map(|o| strs(&o.arg_deref_detail_transfer_ext))
                     .unwrap_or_default(),
                 origins.join(","),
             ));

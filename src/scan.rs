@@ -236,6 +236,42 @@ pub struct OwnCode {
     /// "indirect|{origin}", "indirect-slotmiss|{origin}".
     /// Filled by analyze_module; no type decision reads this.
     pub call_edge_resolved: Vec<String>,
+    /// Per-call origin-null reason census (cycle 232, P85
+    /// record-only), same order and length as call_arg_origin:
+    /// four comma-joined entries for r0-r3, each either
+    /// "origin:{pos}" (existing origin established) or a
+    /// "+"-joined flag list explaining the null: "stack:{pos}"
+    /// (stack-argument load/copy, pos>=4 unrepresentable in
+    /// call_arg_origin), "derived:{pos}:{delta}" (cycle-219
+    /// derived-origin map entry, delta integer or "var"),
+    /// "x:{pos}" (channel-X writeback-surviving origin),
+    /// "const", "synth" (synthesized address), "frame",
+    /// "regorig:{kind}", or "unknown" when no flag applies.
+    /// Identity flags are suppressed for registers clobbered
+    /// by a previous call and not rewritten since.
+    /// No type decision reads this.
+    pub call_arg_origin_reason: Vec<String>,
+    /// Per-call extended argument identity (cycle 232, P85
+    /// record-only), same order and length as call_arg_origin:
+    /// four comma-joined entries for r0-r3, each "-" or a
+    /// "+"-joined list of "{pos}:{delta}" identity entries
+    /// (delta integer or "var") from the cycle-219
+    /// derived-origin map unified with stack-argument loads
+    /// (pos>=4) and channel-X writeback origins.  Superset of
+    /// call_arg_origin (existing origin appears as delta 0
+    /// unless a derived delta supersedes it); the difference
+    /// is the newly established identity.  Suppressed for
+    /// call-clobbered registers.  No type decision reads this.
+    pub call_arg_origin_ext: Vec<String>,
+    /// Deref detail propagated through internal calls under
+    /// extended identity (cycle 232, P85 record-only):
+    /// "pos:delta:offset:width:rw" with delta the composed
+    /// identity displacement (integer or "var"), filled by
+    /// the analyze_module parallel fixpoint.  Contains the
+    /// existing arg_deref_detail_transfer at delta 0 (modulo
+    /// cap) plus accesses visible only through extended
+    /// identity.  Veto use only; no type decision reads this.
+    pub arg_deref_detail_transfer_ext: Vec<String>,
 }
 
 fn image_end_va(pe: &PEFile) -> i64 {
@@ -1023,6 +1059,11 @@ struct Snap {
     copy_sub: HashSet<u8>,
     derived_origin: DerivedMap,
     derived_slots: DerivedSlots,
+    /// Registers clobbered by a call and not rewritten since
+    /// (cycle 232): stack/spill/x identity maps are not
+    /// cleared by the existing call handling, so extended
+    /// identity must suppress them for these registers.
+    ext_clobbered: HashSet<u8>,
 }
 
 /// Join two r0 return kinds at a control-flow merge.  Equal
@@ -1198,6 +1239,8 @@ fn scan_body(
     let mut call_synth_addr_regs: Vec<(Option<i64>, Vec<u8>)> = Vec::new();
     let mut call_arg_origin: Vec<(Option<i64>, Vec<Option<u8>>)> = Vec::new();
     let mut call_edge_record: Vec<String> = Vec::new();
+    let mut call_arg_origin_reason: Vec<String> = Vec::new();
+    let mut call_arg_origin_ext: Vec<String> = Vec::new();
     let mut call_synth_addr_bases: Vec<(Option<i64>, Vec<(u8, i64)>)> = Vec::new();
     let mut call_stack_stores: Vec<(Option<i64>, Vec<(i64, String, Option<i64>)>)> = Vec::new();
     let mut synth_ptr_base: HashMap<u8, i64> = HashMap::new();
@@ -1240,6 +1283,7 @@ fn scan_body(
     // to the existing origin maps, which are not modified.
     let mut derived_origin: DerivedMap = HashMap::new();
     let mut derived_slots: DerivedSlots = HashMap::new();
+    let mut ext_clobbered: HashSet<u8> = HashSet::new();
     let mut arg_deref_derived_detail: BTreeSet<String> = BTreeSet::new();
     let mut arg_deref_derived_rebase: BTreeSet<String> = BTreeSet::new();
     // Loop-shape detail (cycle 224, P80 record only):
@@ -1388,6 +1432,16 @@ fn scan_body(
                     }
                     derived_origin = join_derived_map(&maps);
                     derived_slots = join_derived_slots(&slot_maps);
+                    // Clobbered on any reaching path stays
+                    // clobbered (cycle 232, veto-safe union).
+                    let mut clob: HashSet<u8> = HashSet::new();
+                    for s in &snaps {
+                        clob.extend(s.ext_clobbered.iter().copied());
+                    }
+                    if !away {
+                        clob.extend(ext_clobbered.iter().copied());
+                    }
+                    ext_clobbered = clob;
                 }
             }
         }
@@ -1415,6 +1469,7 @@ fn scan_body(
                 copy_sub: copy_sub.clone(),
                 derived_origin: derived_origin.clone(),
                 derived_slots: derived_slots.clone(),
+                ext_clobbered: ext_clobbered.clone(),
             };
             if let Some(btgt) = btgt {
                 branch_snaps.entry(btgt).or_default().push(snap.clone());
@@ -3164,6 +3219,116 @@ fn scan_body(
                     origin_here.push(None);
                 }
             }
+            // Origin-null reason census + extended identity
+            // (cycle 232, P85 record-only): classify each
+            // r0-r3 entry against the parallel identity maps
+            // the existing origin does not consult, and record
+            // the unified identity entries.  Reads only; no
+            // existing map or decision is modified.  Identity
+            // is suppressed for call-clobbered registers whose
+            // stack/spill/x maps the existing call handling
+            // leaves stale.
+            {
+                let mut reasons: Vec<String> = Vec::new();
+                let mut exts: Vec<String> = Vec::new();
+                for r in 0..=3u8 {
+                    let ident_live = !ext_clobbered.contains(&r);
+                    if let Some(pos) = origin_here[r as usize] {
+                        reasons.push(format!("origin:{pos}"));
+                    } else {
+                        let mut flags: Vec<String> = Vec::new();
+                        if ident_live {
+                            if let Some(v) = stack_loaded.get(&r) {
+                                flags.push(format!("stack:{}", 4 + *v));
+                            }
+                            if let Some(es) = derived_origin.get(&r) {
+                                for (pos, delta, _derived) in es {
+                                    let d = match delta {
+                                        DerivedDelta::Known(n) => {
+                                            n.to_string()
+                                        }
+                                        DerivedDelta::Var(_) => {
+                                            "var".to_string()
+                                        }
+                                    };
+                                    flags.push(
+                                        format!("derived:{pos}:{d}"),
+                                    );
+                                }
+                            }
+                            if let Some(vs) = x_origin.get(&r) {
+                                for pos in vs {
+                                    flags.push(format!("x:{pos}"));
+                                }
+                            }
+                        }
+                        if known_const.contains_key(&r) {
+                            flags.push("const".into());
+                        }
+                        if synth_ptr_regs.contains(&r) {
+                            flags.push("synth".into());
+                        }
+                        if frame_base.contains_key(&r) {
+                            flags.push("frame".into());
+                        }
+                        if let Some(kind) = reg_origin.get(&r) {
+                            flags.push(format!("regorig:{kind}"));
+                        }
+                        if flags.is_empty() {
+                            flags.push("unknown".into());
+                        }
+                        reasons.push(flags.join("+"));
+                    }
+                    let mut es = if ident_live {
+                        derived_origin_entries(
+                            r,
+                            &written,
+                            &derived_origin,
+                            &stack_loaded,
+                            &spill_loaded,
+                            &copy_of,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    if ident_live {
+                        if let Some(vs) = x_origin.get(&r) {
+                            for pos in vs {
+                                if !es.iter().any(|e| e.0 == *pos) {
+                                    es.push((
+                                        *pos,
+                                        DerivedDelta::Var(None),
+                                        true,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    es.sort_by_key(|e| e.0);
+                    if es.is_empty() {
+                        exts.push("-".into());
+                    } else {
+                        exts.push(
+                            es.iter()
+                                .map(|(pos, delta, _)| {
+                                    let d = match delta {
+                                        DerivedDelta::Known(n) => {
+                                            n.to_string()
+                                        }
+                                        DerivedDelta::Var(_) => {
+                                            "var".to_string()
+                                        }
+                                    };
+                                    format!("{pos}:{d}")
+                                })
+                                .collect::<Vec<_>>()
+                                .join("+"),
+                        );
+                    }
+                }
+                call_arg_origin_reason.push(reasons.join(","));
+                call_arg_origin_ext.push(exts.join(","));
+            }
             call_arg_origin.push((tgt_here, origin_here));
             call_edge_record.push(edge_record.unwrap_or_else(|| {
                 if tgt_here.is_some() {
@@ -3246,6 +3411,7 @@ fn scan_body(
                         copy_sub = snap.copy_sub.clone();
                         derived_origin = snap.derived_origin.clone();
                         derived_slots = snap.derived_slots.clone();
+                        ext_clobbered = snap.ext_clobbered.clone();
                         prev_raw_mnemonic = Some(raw_mnemonic.to_string());
                         prev_op_str = Some(op_str.to_string());
                         continue 'outer;
@@ -3271,6 +3437,16 @@ fn scan_body(
                 tail_b_setup_written =
                     (0..=3u8).filter(|r| written.contains(r)).collect();
                 break 'outer;
+            }
+        }
+        // Extended-identity clobber tracking (cycle 232):
+        // a call clobbers r0-r3; any other write to a
+        // register re-establishes its identity state.
+        if is_call {
+            ext_clobbered.extend(0..=3u8);
+        } else {
+            for r in &all_dests {
+                ext_clobbered.remove(r);
             }
         }
         prev_raw_mnemonic = Some(raw_mnemonic.to_string());
@@ -3317,6 +3493,8 @@ fn scan_body(
     oc.call_synth_addr_regs = call_synth_addr_regs;
     oc.call_arg_origin = call_arg_origin;
     oc.call_edge_record = call_edge_record;
+    oc.call_arg_origin_reason = call_arg_origin_reason;
+    oc.call_arg_origin_ext = call_arg_origin_ext;
     oc.call_synth_addr_bases = call_synth_addr_bases;
     oc.call_stack_stores = call_stack_stores;
     oc.tail_b_target_va = tail_b_target_va;
@@ -3911,6 +4089,106 @@ mod indirect_edge_tests {
             "{:?}",
             oc.arg_deref_loop_detail
         );
+    }
+
+    #[test]
+    fn origin_reason_derived_and_const() {
+        // ldr r1,[r0],#4; mov r2,#0; bl +0; bx lr
+        // r0 is arg0 advanced by writeback: existing origin
+        // keeps Some(0) with the delta lost (same for a plain
+        // add r0,r0,#8 copy-evidence form), ext preserves
+        // delta 4.  r1 is a field load, r2 a constant, r3 an
+        // unwritten origin.
+        let oc = scan(
+            &[0xE4901004, 0xE3A02000, 0xEB000000, 0xE12FFF1E],
+            0x40,
+            0,
+        );
+        assert_eq!(oc.call_arg_origin.len(), 1);
+        assert_eq!(oc.call_arg_origin[0].1[0], Some(0));
+        let reason = &oc.call_arg_origin_reason[0];
+        let entries: Vec<&str> = reason.split(',').collect();
+        assert_eq!(entries[0], "origin:0", "{reason}");
+        let ext: Vec<&str> =
+            oc.call_arg_origin_ext[0].split(',').collect();
+        assert_eq!(ext[0], "0:4", "{ext:?}");
+        assert!(!entries[1].contains("derived"), "{reason}");
+        assert!(entries[2].contains("const"), "{reason}");
+        assert_eq!(entries[3], "origin:3");
+    }
+
+    #[test]
+    fn origin_reason_overwrite_and_field_load_not_attributed() {
+        // add r0,r0,#8; mov r0,#0; bl +0; bx lr: the
+        // constant overwrite must clear derived identity.
+        let oc = scan(
+            &[0xE2800008, 0xE3A00000, 0xEB000000, 0xE12FFF1E],
+            0x40,
+            0,
+        );
+        let entries: Vec<&str> =
+            oc.call_arg_origin_reason[0].split(',').collect();
+        assert!(!entries[0].contains("derived"), "{entries:?}");
+        assert!(entries[0].contains("const"), "{entries:?}");
+        // ldr r0,[r1]; bl +0; bx lr: field load is not
+        // arg identity.
+        let oc = scan(&[0xE5910000, 0xEB000000, 0xE12FFF1E], 0x40, 0);
+        let entries: Vec<&str> =
+            oc.call_arg_origin_reason[0].split(',').collect();
+        assert!(!entries[0].contains("derived"), "{entries:?}");
+        assert!(!entries[0].contains("stack"), "{entries:?}");
+        assert!(!entries[0].contains("x:"), "{entries:?}");
+    }
+
+    #[test]
+    fn origin_ext_derived_delta_and_stack() {
+        // add r0,r0,#8; bl +0; bx lr: existing origin keeps
+        // Some(0) (copy evidence) but ext preserves delta 8.
+        let oc = scan(&[0xE2800008, 0xEB000000, 0xE12FFF1E], 0x40, 0);
+        assert_eq!(oc.call_arg_origin[0].1[0], Some(0));
+        let entries: Vec<&str> =
+            oc.call_arg_origin_ext[0].split(',').collect();
+        assert_eq!(entries[0], "0:8", "{entries:?}");
+        // push {lr}; ldr r0,[sp,#4]; bl +0; bx lr: stack
+        // argument pos4 identity, existing origin null.
+        let oc = scan(
+            &[0xE92D4000, 0xE59D0004, 0xEB000000, 0xE12FFF1E],
+            0x40,
+            0,
+        );
+        assert_eq!(oc.call_arg_origin[0].1[0], None);
+        let entries: Vec<&str> =
+            oc.call_arg_origin_ext[0].split(',').collect();
+        assert_eq!(entries[0], "4:0", "{entries:?}");
+    }
+
+    #[test]
+    fn origin_ext_clobber_and_field_load_not_attributed() {
+        // push {lr}; ldr r0,[sp,#4]; bl +0; bl +0; bx lr:
+        // after the first call r0 is clobbered, so the stale
+        // stack identity must not be claimed at the second.
+        let oc = scan(
+            &[
+                0xE92D4000, 0xE59D0004, 0xEB000000, 0xEB000000,
+                0xE12FFF1E,
+            ],
+            0x40,
+            0,
+        );
+        assert_eq!(oc.call_arg_origin_ext.len(), 2);
+        let second: Vec<&str> =
+            oc.call_arg_origin_ext[1].split(',').collect();
+        assert_eq!(second[0], "-", "{second:?}");
+        // ldr r0,[r1]; bl +0; bx lr: field load, no identity.
+        let oc = scan(&[0xE5910000, 0xEB000000, 0xE12FFF1E], 0x40, 0);
+        let entries: Vec<&str> =
+            oc.call_arg_origin_ext[0].split(',').collect();
+        assert_eq!(entries[0], "-", "{entries:?}");
+        // mov r0,#0; bl +0; bx lr: constant, no identity.
+        let oc = scan(&[0xE3A00000, 0xEB000000, 0xE12FFF1E], 0x40, 0);
+        let entries: Vec<&str> =
+            oc.call_arg_origin_ext[0].split(',').collect();
+        assert_eq!(entries[0], "-", "{entries:?}");
     }
 
     #[test]

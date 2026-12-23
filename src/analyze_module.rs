@@ -235,6 +235,14 @@ struct CalleeInfo {
         BTreeMap<(String, String, i64, i64, i64), (u8, String)>,
     /// Per-call resolved edge classes (cycle 119, record-only).
     call_edge_resolved: Vec<String>,
+    /// Per-call extended identity from the scan (cycle 232,
+    /// P85 record-only), aligned with call_arg_origin.
+    call_arg_origin_ext: Vec<String>,
+    /// Extended-identity deref detail (cycle 232, P85
+    /// record-only): "pos:delta:offset:width:rw", seeded
+    /// with the direct detail at delta 0 and propagated by
+    /// the parallel fixpoint under extended identity.
+    arg_deref_detail_ext: Vec<String>,
 }
 
 impl CalleeInfo {
@@ -274,6 +282,19 @@ impl CalleeInfo {
             call_edge_record: oc.call_edge_record.clone(),
             indirect_transfer: BTreeMap::new(),
             call_edge_resolved: Vec::new(),
+            call_arg_origin_ext: oc.call_arg_origin_ext.clone(),
+            arg_deref_detail_ext: oc
+                .arg_deref_detail
+                .iter()
+                .filter_map(|d| {
+                    let p: Vec<&str> = d.split(':').collect();
+                    if p.len() == 4 {
+                        Some(format!("{}:0:{}:{}:{}", p[0], p[1], p[2], p[3]))
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
         }
     }
 }
@@ -622,6 +643,156 @@ pub fn analyze_module_pe(
         }
         if !changed {
             break;
+        }
+    }
+
+    // --- extended-identity detail fixpoint (cycle 232, P85
+    // record-only) --- Parallel to transfer-deref above with
+    // the same callee gate and tderef gate, but identity comes
+    // from call_arg_origin_ext (derived/stack/x unified, delta
+    // composed by addition, var absorbing) instead of
+    // call_arg_origin.  Veto use only: a misattributed entry
+    // can only drop a predicate candidate.  No type decision
+    // reads this.
+    {
+        // Preparse ext identity per start: per call, per r0-r3,
+        // (pos, delta) entries with delta None = var.
+        let mut ext_by_start: HashMap<
+            i64,
+            Vec<Vec<Vec<(i64, Option<i64>)>>>,
+        > = HashMap::new();
+        for (start, info) in &callee_info {
+            let parsed = info
+                .call_arg_origin_ext
+                .iter()
+                .map(|call| {
+                    call.split(',')
+                        .map(|entry| {
+                            if entry == "-" || entry.is_empty() {
+                                Vec::new()
+                            } else {
+                                entry
+                                    .split('+')
+                                    .filter_map(|item| {
+                                        let (p, d) =
+                                            item.split_once(':')?;
+                                        Some((
+                                            p.parse::<i64>().ok()?,
+                                            if d == "var" {
+                                                None
+                                            } else {
+                                                Some(d.parse::<i64>().ok()?)
+                                            },
+                                        ))
+                                    })
+                                    .collect()
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            ext_by_start.insert(*start, parsed);
+        }
+        for _round in 0..64 {
+            let mut changed = false;
+            let mut starts: Vec<i64> = callee_info.keys().copied().collect();
+            starts.sort_unstable();
+            for start in starts {
+                let (calls, cur0) = {
+                    let info = &callee_info[&start];
+                    (
+                        info.calls.clone(),
+                        info.arg_deref_detail_ext
+                            .iter()
+                            .cloned()
+                            .collect::<BTreeSet<String>>(),
+                    )
+                };
+                let mut detail = cur0.clone();
+                let ext_calls = ext_by_start
+                    .get(&start)
+                    .cloned()
+                    .unwrap_or_default();
+                for (ci, (tgt_va, _live)) in calls.iter().enumerate() {
+                    let tgt_va = match tgt_va {
+                        Some(v) => *v,
+                        None => continue,
+                    };
+                    let trva = (tgt_va - image_base) & !1;
+                    let tgt = match callee_info.get(&trva) {
+                        Some(t)
+                            if t.saw_return
+                                && !t.is_thunk
+                                && !t.is_tailcall_alias =>
+                        {
+                            t
+                        }
+                        _ => continue,
+                    };
+                    let tderef: BTreeSet<u8> = set(&tgt.arg_deref)
+                        .difference(&set(&tgt.arg_deref_subidx))
+                        .copied()
+                        .collect();
+                    if tderef.is_empty() || ci >= ext_calls.len() {
+                        continue;
+                    }
+                    if detail.len() >= 256 {
+                        continue;
+                    }
+                    let org = &ext_calls[ci];
+                    for d in &tgt.arg_deref_detail_ext {
+                        let parts: Vec<&str> = d.split(':').collect();
+                        if parts.len() != 5 {
+                            continue;
+                        }
+                        let Ok(j) = parts[0].parse::<usize>() else {
+                            continue;
+                        };
+                        if j >= org.len()
+                            || j > u8::MAX as usize
+                            || !tderef.contains(&(j as u8))
+                        {
+                            continue;
+                        }
+                        let callee_delta: Option<i64> =
+                            if parts[1] == "var" {
+                                None
+                            } else {
+                                match parts[1].parse::<i64>() {
+                                    Ok(v) => Some(v),
+                                    Err(_) => continue,
+                                }
+                            };
+                        for (pos, odelta) in &org[j] {
+                            let delta = match (odelta, callee_delta) {
+                                (Some(a), Some(b)) => {
+                                    (a + b).to_string()
+                                }
+                                _ => "var".to_string(),
+                            };
+                            if detail.insert(format!(
+                                "{pos}:{delta}:{}:{}:{}",
+                                parts[2], parts[3], parts[4]
+                            )) {
+                                changed = true;
+                            }
+                            if detail.len() >= 256 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if detail.len() != cur0.len() {
+                    callee_info
+                        .get_mut(&start)
+                        .unwrap()
+                        .arg_deref_detail_ext =
+                        detail.into_iter().collect();
+                }
+            }
+            if !changed {
+                break;
+            }
         }
     }
 
@@ -1011,6 +1182,26 @@ pub fn analyze_module_pe(
                 .arg_deref_detail
                 .iter()
                 .filter(|d| !direct_detail.contains(d))
+                .cloned()
+                .collect();
+            // Extended-identity transfer detail (cycle 232):
+            // ext detail minus the direct detail at delta 0.
+            let direct_ext: std::collections::BTreeSet<String> = oc
+                .arg_deref_detail
+                .iter()
+                .filter_map(|d| {
+                    let p: Vec<&str> = d.split(':').collect();
+                    if p.len() == 4 {
+                        Some(format!("{}:0:{}:{}:{}", p[0], p[1], p[2], p[3]))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            oc.arg_deref_detail_transfer_ext = info
+                .arg_deref_detail_ext
+                .iter()
+                .filter(|d| !direct_ext.contains(*d))
                 .cloned()
                 .collect();
             oc.transfer_width = info

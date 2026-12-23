@@ -480,6 +480,12 @@ pub fn owncode_from_json(v: &Json) -> OwnCode {
         call_edge_record: j_strs(v, "call_edge_record"),
         indirect_transfer: j_strs(v, "indirect_transfer"),
         call_edge_resolved: j_strs(v, "call_edge_resolved"),
+        call_arg_origin_reason: j_strs(v, "call_arg_origin_reason"),
+        call_arg_origin_ext: j_strs(v, "call_arg_origin_ext"),
+        arg_deref_detail_transfer_ext: j_strs(
+            v,
+            "arg_deref_detail_transfer_ext",
+        ),
         arg_atomic: j_strs(v, "arg_atomic"),
         arg_branch_cond: j_strs(v, "arg_branch_cond"),
         passthrough_argc: j_i64(v, "passthrough_argc"),
