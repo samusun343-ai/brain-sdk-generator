@@ -69,6 +69,18 @@ pub struct OwnCode {
     /// Large-immediate sub derivations excluded as rebasing
     /// suspects, "pos:imm" (cycle 219, record only).
     pub arg_deref_derived_rebase: Vec<String>,
+    /// Loop-shape deref detail "pos:width:rw:shape"
+    /// (cycle 224, P80 record only): every access through an
+    /// argument-origin base (direct/copy/spill/stack/derived,
+    /// the cycle-219 attribution) classified by the innermost
+    /// back-edge loop interval containing it: term
+    /// (terminator-compare loop: a width-1/2 load value is
+    /// zero-tested in the interval), fixed (count loop with
+    /// an immediate-initialized counter/bound), count (other
+    /// count-compare loop), loop (back-edge interval with no
+    /// terminator/count evidence), or single (outside any
+    /// loop interval).  No type decision reads this.
+    pub arg_deref_loop_detail: Vec<String>,
     pub stack_ptr: Vec<i64>,
     /// Parameter positions the body uses as a scalar (shift,
     /// logical op, multiply, or compare against a nonzero
@@ -801,6 +813,195 @@ fn derived_slot_coord(
     }
 }
 
+/// Loop-shape classification per instruction (cycle 224,
+/// P80 record only).  A loop interval is [target, branch]
+/// for a back-edge branch (b/b<cond>, not bl/blx/bx) whose
+/// target lies inside the function at or before the branch.
+/// Each instruction takes the shape of the smallest interval
+/// containing it, or "single" outside every interval.
+/// Interval shapes, in precedence order: "term" when a
+/// width-1/2 load destination is zero-tested later in the
+/// interval, "fixed" when count evidence exists and the
+/// counter or bound register was last assigned an immediate
+/// before the interval, "count" for other count evidence
+/// (nonzero-immediate or register compare, flag-setting
+/// counter step), else "loop".
+fn loop_shape_of_insns(
+    pe: &PEFile,
+    start: i64,
+    insns: &[TextInsn],
+) -> Vec<&'static str> {
+    let mut va_to_idx: HashMap<i64, usize> = HashMap::new();
+    for (i, (off, _m, _s, _z)) in insns.iter().enumerate() {
+        va_to_idx
+            .entry(pe.image_base as i64 + start + *off as i64)
+            .or_insert(i);
+    }
+    let first_reg = |op: &str| -> Option<u8> {
+        reg_token(op).and_then(|(n, _)| reg_num(n))
+    };
+    fn tokens<'a>(op: &'a str) -> Vec<&'a str> {
+        op.split(',').map(|t| t.trim()).collect()
+    }
+    // Last assignment before `lo` writes `reg` with an
+    // immediate move.
+    let imm_init = |reg: u8, lo: usize| -> bool {
+        for (_off, raw, op, _z) in insns[..lo].iter().rev() {
+            let m = base_mnemonic(raw);
+            if dest_regs(m, op).contains(&reg)
+                || all_dest_regs(m, op).contains(&reg)
+            {
+                return matches!(m, "mov" | "movw")
+                    && first_reg(op) == Some(reg)
+                    && op.contains('#');
+            }
+        }
+        false
+    };
+    let classify = |lo: usize, hi: usize| -> &'static str {
+        // Terminator evidence: width-1/2 load dest zero-tested
+        // later in the interval.
+        let mut load_dests: Vec<(usize, u8)> = Vec::new();
+        for i in lo..=hi {
+            let m = base_mnemonic(&insns[i].1);
+            if matches!(m, "ldrb" | "ldrh" | "ldrsb" | "ldrsh") {
+                if let Some(d) = first_reg(&insns[i].2) {
+                    load_dests.push((i, d));
+                }
+            }
+        }
+        for (li, rd) in &load_dests {
+            for i in (*li + 1)..=hi {
+                let raw = insns[i].1.as_str();
+                let m = base_mnemonic(raw);
+                let op = insns[i].2.as_str();
+                let zero_test = match m {
+                    "cmp" | "teq" => {
+                        first_reg(op) == Some(*rd)
+                            && parse_imm(op) == Some(0)
+                    }
+                    "tst" => {
+                        let t = tokens(op);
+                        t.len() == 2
+                            && reg_num(t[0]) == Some(*rd)
+                            && reg_num(t[1]) == Some(*rd)
+                    }
+                    "movs" => reg_reg_exact(op) == Some((*rd, *rd)),
+                    "subs" => {
+                        let t = tokens(op);
+                        t.len() >= 2
+                            && reg_num(t[0]) == Some(*rd)
+                            && reg_num(t[1]) == Some(*rd)
+                            && parse_imm(op) == Some(0)
+                    }
+                    _ => false,
+                };
+                if zero_test {
+                    return "term";
+                }
+            }
+        }
+        // Count evidence: (counter, bound register if any,
+        // immediate bound, flag-setting step).  A loop is
+        // "fixed" only when both the counter start and the
+        // bound are immediate-known: a step-to-zero counter
+        // initialized with an immediate, an immediate-bound
+        // compare with an immediate-initialized counter, or
+        // a register-bound compare with both initialized.
+        // for (i = 0; i < n; i++) is count, not fixed.
+        let mut evidence: Vec<(u8, Option<u8>, bool, bool)> =
+            Vec::new();
+        for i in lo..=hi {
+            let raw = insns[i].1.as_str();
+            let m = base_mnemonic(raw);
+            let op = insns[i].2.as_str();
+            match m {
+                "cmp" => {
+                    if let Some(rn) = first_reg(op) {
+                        if let Some(imm) = parse_imm(op) {
+                            if imm != 0 {
+                                evidence.push((rn, None, true, false));
+                            }
+                        } else {
+                            let t = tokens(op);
+                            if t.len() == 2 {
+                                if let Some(rm) = reg_num(t[1]) {
+                                    if rm != rn {
+                                        evidence
+                                            .push((rn, Some(rm), false, false));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "subs" | "adds" => {
+                    let t = tokens(op);
+                    if t.len() >= 2 {
+                        if let (Some(rd), Some(rn)) =
+                            (reg_num(t[0]), reg_num(t[1]))
+                        {
+                            if rd == rn
+                                && parse_imm(op)
+                                    .map(|v| v != 0)
+                                    .unwrap_or(false)
+                            {
+                                evidence.push((rd, None, false, true));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if evidence.is_empty() {
+            return "loop";
+        }
+        let fixed = evidence.iter().any(
+            |(counter, bound, imm_bound, step)| {
+                imm_init(*counter, lo)
+                    && (*step
+                        || *imm_bound
+                        || bound
+                            .map(|b| imm_init(b, lo))
+                            .unwrap_or(false))
+            },
+        );
+        if fixed {
+            "fixed"
+        } else {
+            "count"
+        }
+    };
+    let mut intervals: Vec<(usize, usize, &'static str)> = Vec::new();
+    for (i, (off, raw, op, _z)) in insns.iter().enumerate() {
+        if base_mnemonic(raw) != "b" {
+            continue;
+        }
+        let tgt = match branch_target(pe, start + *off as i64, op) {
+            Some(t) => t,
+            None => continue,
+        };
+        if let Some(&lo) = va_to_idx.get(&tgt) {
+            if lo <= i {
+                intervals.push((lo, i, classify(lo, i)));
+            }
+        }
+    }
+    // Largest interval first; the innermost (smallest)
+    // containing interval wins.
+    intervals.sort_by(|a, b| {
+        (b.1 - b.0).cmp(&(a.1 - a.0)).then(a.0.cmp(&b.0))
+    });
+    let mut shapes = vec!["single"; insns.len()];
+    for (lo, hi, shape) in intervals {
+        for s in shapes.iter_mut().take(hi + 1).skip(lo) {
+            *s = shape;
+        }
+    }
+    shapes
+}
+
 #[derive(Clone, Default)]
 struct Snap {
     /// Return-value kind of r0 at the branch (see
@@ -1041,6 +1242,10 @@ fn scan_body(
     let mut derived_slots: DerivedSlots = HashMap::new();
     let mut arg_deref_derived_detail: BTreeSet<String> = BTreeSet::new();
     let mut arg_deref_derived_rebase: BTreeSet<String> = BTreeSet::new();
+    // Loop-shape detail (cycle 224, P80 record only):
+    // innermost back-edge interval shape per instruction.
+    let loop_shapes = loop_shape_of_insns(pe, start, insns);
+    let mut arg_deref_loop_detail: BTreeSet<String> = BTreeSet::new();
     let mut return_kinds_detail: Vec<String> = Vec::new();
     let mut arg_atomic: BTreeSet<String> = BTreeSet::new();
     let mut arg_branch_cond: BTreeSet<String> = BTreeSet::new();
@@ -1952,6 +2157,37 @@ fn scan_body(
                         }
                     }
                 }
+                // Loop-shape detail (cycle 224, P80 record
+                // only): same attribution as derived detail,
+                // every access, classified by innermost
+                // back-edge interval.
+                {
+                    let entries = derived_origin_entries(
+                        base,
+                        &written_before,
+                        &derived_origin,
+                        &stack_loaded,
+                        &spill_loaded,
+                        &copy_of,
+                    );
+                    let width = match mnemonic {
+                        "ldrb" | "strb" | "ldrsb" => 1,
+                        "ldrh" | "strh" | "ldrsh" => 2,
+                        "ldrd" | "strd" => 8,
+                        _ => 4,
+                    };
+                    let rw = if mnemonic.starts_with("str") {
+                        "w"
+                    } else {
+                        "r"
+                    };
+                    for (pos, _delta, _derived) in entries {
+                        arg_deref_loop_detail.insert(format!(
+                            "{pos}:{width}:{rw}:{}",
+                            loop_shapes[idx]
+                        ));
+                    }
+                }
                 if !written_before.contains(&base) && base <= 3 {
                     arg_deref.insert(base);
                 }
@@ -2051,6 +2287,32 @@ fn scan_body(
                                     "{pos}:{}:{}:{rw}:block",
                                     format_derived_delta(&total),
                                     4 * n
+                                ));
+                            }
+                        }
+                    }
+                    // Loop-shape block detail (cycle 224).
+                    {
+                        let entries = derived_origin_entries(
+                            base,
+                            &written_before,
+                            &derived_origin,
+                            &stack_loaded,
+                            &spill_loaded,
+                            &copy_of,
+                        );
+                        let n = parse_reg_list(op_str).len() as i64;
+                        if n > 0 {
+                            let rw = if mnemonic.starts_with("stm") {
+                                "w"
+                            } else {
+                                "r"
+                            };
+                            for (pos, _delta, _derived) in entries {
+                                arg_deref_loop_detail.insert(format!(
+                                    "{pos}:{}:{rw}:{}",
+                                    4 * n,
+                                    loop_shapes[idx]
                                 ));
                             }
                         }
@@ -3024,6 +3286,8 @@ fn scan_body(
         arg_deref_derived_detail.into_iter().collect();
     oc.arg_deref_derived_rebase =
         arg_deref_derived_rebase.into_iter().collect();
+    oc.arg_deref_loop_detail =
+        arg_deref_loop_detail.into_iter().collect();
     oc.return_kinds_detail = return_kinds_detail;
     oc.arg_atomic = arg_atomic.into_iter().collect();
     oc.arg_branch_cond = arg_branch_cond.into_iter().collect();
@@ -3494,6 +3758,158 @@ mod indirect_edge_tests {
             vec!["0:var:4:r:indexed".to_string()],
             "{:?}",
             oc.arg_deref_derived_detail
+        );
+    }
+
+    #[test]
+    fn loop_shape_term_read_and_write() {
+        // loop: ldrb r1,[r0],#1; cmp r1,#0; bne loop; bx lr
+        let oc = scan(
+            &[0xE4D01001, 0xE3510000, 0x1AFFFFFC, 0xE12FFF1E],
+            0x40,
+            0,
+        );
+        assert!(
+            oc.arg_deref_loop_detail
+                .contains(&"0:1:r:term".to_string()),
+            "{:?}",
+            oc.arg_deref_loop_detail
+        );
+        // Copy form: loop: ldrb r2,[r1],#1; strb r2,[r0],#1;
+        // cmp r2,#0; bne loop; bx lr
+        let oc = scan(
+            &[
+                0xE4D12001, 0xE4C02001, 0xE3520000, 0x1AFFFFFB,
+                0xE12FFF1E,
+            ],
+            0x40,
+            0,
+        );
+        assert!(
+            oc.arg_deref_loop_detail
+                .contains(&"0:1:w:term".to_string()),
+            "{:?}",
+            oc.arg_deref_loop_detail
+        );
+        assert!(
+            oc.arg_deref_loop_detail
+                .contains(&"1:1:r:term".to_string()),
+            "{:?}",
+            oc.arg_deref_loop_detail
+        );
+    }
+
+    #[test]
+    fn loop_shape_count_fixed_single_loop() {
+        // Count: mov r2,#0; loop: strb r3,[r0],#1;
+        // add r2,r2,#1; cmp r2,r1; blt loop; bx lr
+        // (immediate start but register bound: count, not fixed)
+        let oc = scan(
+            &[
+                0xE3A02000, 0xE4C03001, 0xE2822001, 0xE1520001,
+                0xBAFFFFFB, 0xE12FFF1E,
+            ],
+            0x40,
+            0,
+        );
+        assert!(
+            oc.arg_deref_loop_detail
+                .contains(&"0:1:w:count".to_string()),
+            "{:?}",
+            oc.arg_deref_loop_detail
+        );
+        assert!(
+            !oc.arg_deref_loop_detail
+                .iter()
+                .any(|d| d.ends_with(":fixed")),
+            "{:?}",
+            oc.arg_deref_loop_detail
+        );
+        // Fixed: mov r2,#16; loop: strb r3,[r0],#1;
+        // subs r2,r2,#1; bne loop; bx lr
+        let oc = scan(
+            &[
+                0xE3A02010, 0xE4C03001, 0xE2522001, 0x1AFFFFFC,
+                0xE12FFF1E,
+            ],
+            0x40,
+            0,
+        );
+        assert!(
+            oc.arg_deref_loop_detail
+                .contains(&"0:1:w:fixed".to_string()),
+            "{:?}",
+            oc.arg_deref_loop_detail
+        );
+        // Single: strb r1,[r0]; bx lr
+        let oc = scan(&[0xE5C01000, 0xE12FFF1E], 0x40, 0);
+        assert_eq!(
+            oc.arg_deref_loop_detail,
+            vec!["0:1:w:single".to_string()],
+            "{:?}",
+            oc.arg_deref_loop_detail
+        );
+        // Unclassified loop: loop: strb r1,[r0],#1; b loop; bx lr
+        let oc = scan(
+            &[0xE4C01001, 0xEAFFFFFD, 0xE12FFF1E],
+            0x40,
+            0,
+        );
+        assert!(
+            oc.arg_deref_loop_detail
+                .contains(&"0:1:w:loop".to_string()),
+            "{:?}",
+            oc.arg_deref_loop_detail
+        );
+    }
+
+    #[test]
+    fn loop_shape_nonattribution_and_nesting() {
+        // Overwrite clears origin: mov r0,#0; strb r1,[r0]; bx lr
+        let oc = scan(&[0xE3A00000, 0xE5C01000, 0xE12FFF1E], 0x40, 0);
+        assert!(
+            oc.arg_deref_loop_detail.is_empty(),
+            "{:?}",
+            oc.arg_deref_loop_detail
+        );
+        // Call clobbers r0-r3: bl +0; strb r1,[r0]; bx lr
+        let oc = scan(&[0xEB000000, 0xE5C01000, 0xE12FFF1E], 0x40, 0);
+        assert!(
+            oc.arg_deref_loop_detail.is_empty(),
+            "{:?}",
+            oc.arg_deref_loop_detail
+        );
+        // Nested: outer term loop over arg1, inner count loop
+        // writing arg0; the write takes the innermost shape.
+        // outer: ldrb r2,[r1],#1; mov r4,#0;
+        // inner: strb r2,[r0],#1; add r4,r4,#1; cmp r4,r3;
+        // blt inner; cmp r2,#0; bne outer; bx lr
+        let oc = scan(
+            &[
+                0xE4D12001, 0xE3A04000, 0xE4C02001, 0xE2844001,
+                0xE1540003, 0xBAFFFFFB, 0xE3520000, 0x1AFFFFF7,
+                0xE12FFF1E,
+            ],
+            0x40,
+            0,
+        );
+        assert!(
+            oc.arg_deref_loop_detail
+                .contains(&"0:1:w:count".to_string()),
+            "{:?}",
+            oc.arg_deref_loop_detail
+        );
+        assert!(
+            oc.arg_deref_loop_detail
+                .contains(&"1:1:r:term".to_string()),
+            "{:?}",
+            oc.arg_deref_loop_detail
+        );
+        assert!(
+            !oc.arg_deref_loop_detail
+                .contains(&"0:1:w:term".to_string()),
+            "{:?}",
+            oc.arg_deref_loop_detail
         );
     }
 
