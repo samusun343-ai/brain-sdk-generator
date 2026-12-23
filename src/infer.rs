@@ -596,6 +596,7 @@ pub fn analysis_json(a: &ModuleAnalysis) -> Json {
                                                     Json::str(&lit.text),
                                                     Json::str(&lit.route),
                                                     Json::Bool(lit.truncated),
+                                                    Json::int(lit.rva),
                                                 ]),
                                             )
                                         })
@@ -712,6 +713,39 @@ pub fn analysis_json(a: &ModuleAnalysis) -> Json {
                             k.to_string(),
                             Json::Arr(vec![Json::str(d), Json::str(key)]),
                         )
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            // Record-only (P89, cycle 237): [offset, rva|null,
+            // utf16, section, run_len, strict, specs, words_a,
+            // words_b, {class: count}].  No consumer in the
+            // inference engine; census denominator only.
+            "format_occurrences",
+            Json::Arr(
+                a.format_occurrences
+                    .iter()
+                    .map(|o| {
+                        Json::Arr(vec![
+                            Json::int(o.offset),
+                            opt_int(o.rva),
+                            Json::Bool(o.utf16),
+                            Json::str(&o.section),
+                            Json::int(o.run_len),
+                            Json::Bool(o.strict),
+                            Json::int(o.specs),
+                            Json::int(o.words_a),
+                            Json::int(o.words_b),
+                            Json::Obj(
+                                o.classes
+                                    .iter()
+                                    .map(|(k, v)| {
+                                        (k.to_string(), Json::int(*v))
+                                    })
+                                    .collect(),
+                            ),
+                        ])
                     })
                     .collect(),
             ),

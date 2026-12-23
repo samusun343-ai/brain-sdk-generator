@@ -2411,12 +2411,13 @@ fn format_census(emmc: &str) {
                 .iter()
                 .map(|(pos, lit)| {
                     format!(
-                        "{}:{{\"utf16\":{},\"text\":{},\"route\":{},\"truncated\":{}}}",
+                        "{}:{{\"utf16\":{},\"text\":{},\"route\":{},\"truncated\":{},\"rva\":{}}}",
                         esc(&pos.to_string()),
                         lit.utf16,
                         esc(&lit.text),
                         esc(&lit.route),
-                        lit.truncated
+                        lit.truncated,
+                        lit.rva
                     )
                 })
                 .collect();

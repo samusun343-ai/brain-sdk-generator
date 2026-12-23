@@ -213,7 +213,7 @@ pub struct CallSite {
 }
 
 /// One '%'-containing string literal at a call argument.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FormatLiteral {
     pub utf16: bool,
     pub text: String,
@@ -222,6 +222,23 @@ pub struct FormatLiteral {
     /// The string did not terminate within the read cap; its
     /// specifier count is a lower bound only.
     pub truncated: bool,
+    /// RVA of the literal in the caller module (cycle 237,
+    /// record-only): the identity that joins a consumed site
+    /// literal to its format occurrence.  -1 when unknown
+    /// (records restored from pre-237 analyses).
+    pub rva: i64,
+}
+
+impl Default for FormatLiteral {
+    fn default() -> Self {
+        FormatLiteral {
+            utf16: false,
+            text: String::new(),
+            route: String::new(),
+            truncated: false,
+            rva: -1,
+        }
+    }
 }
 
 impl CallSite {
@@ -501,6 +518,7 @@ fn format_literal_at_rva(
                 text: String::from_utf16_lossy(&units),
                 route: route.to_string(),
                 truncated,
+                rva,
             });
         }
         return None;
@@ -525,6 +543,7 @@ fn format_literal_at_rva(
             text: bytes.iter().map(|&b| b as char).collect(),
             route: route.to_string(),
             truncated,
+            rva,
         });
     }
     None

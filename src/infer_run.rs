@@ -587,6 +587,9 @@ pub fn fw_callsites_from_analyses(analyses: &[Json]) -> Vec<FwCallSite> {
                                     get(3),
                                     Some(Json::Bool(true))
                                 ),
+                                rva: get(4)
+                                    .and_then(|v| v.as_i64())
+                                    .unwrap_or(-1),
                             },
                         );
                     }
