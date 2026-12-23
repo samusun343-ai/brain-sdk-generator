@@ -177,6 +177,10 @@ pub fn owncode_json(oc: &OwnCode) -> Json {
                     .collect(),
             ),
         ),
+        (
+            "arg_deref_x_detail".into(),
+            jarr_str(&oc.arg_deref_x_detail),
+        ),
         ("stack_ptr".into(), jarr_i64(&oc.stack_ptr)),
         ("arg_arith".into(), jarr_i64(&oc.arg_arith)),
         ("arg_call".into(), jarr_i64(&oc.arg_call)),

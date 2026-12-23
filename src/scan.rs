@@ -49,6 +49,12 @@ pub struct OwnCode {
     /// parameter positions: the field-layout census that
     /// arg_deref alone discards.
     pub arg_deref_detail: Vec<String>,
+    /// Channel-X deref detail "pos:kind:width:rw:aux" for the
+    /// census blind spots arg_deref_detail discards: indexed
+    /// [rn,+-rm{,shift}], post-index [rn],#imm/+-rm, pre-index
+    /// writeback [rn,#imm]!, and block ldm/stm transfers.
+    /// Record only (cycle 217): no type decision reads this.
+    pub arg_deref_x_detail: Vec<String>,
     pub stack_ptr: Vec<i64>,
     /// Parameter positions the body uses as a scalar (shift,
     /// logical op, multiply, or compare against a nonzero
@@ -425,6 +431,96 @@ fn two_reg_bracket(op: &str) -> bool {
     }
 }
 
+
+/// Channel-X classification of one memory access (cycle 217):
+/// (kind, width, rw, aux) for indexed / post-index / pre-index
+/// writeback single transfers and block ldm/stm transfers.
+/// Plain [rn{,#imm}] accesses return None: arg_deref_detail
+/// already records those.  Aux encodes shift/sign/writeback
+/// (indexed, post-index register tail), the immediate (post-
+/// index immediate tail, prewb), or mode+writeback (block).
+fn x_deref_class(mnemonic: &str, op: &str) -> Option<(&'static str, i64, &'static str, String)> {
+    if matches!(
+        mnemonic,
+        "stm" | "stmfd" | "stmia" | "stmdb" | "stmib" | "stmda" | "ldm" | "ldmia" | "ldmfd"
+            | "ldmib" | "ldmda" | "ldmdb"
+    ) {
+        let n = parse_reg_list(op).len() as i64;
+        if n == 0 {
+            return None;
+        }
+        let mode = mnemonic.strip_prefix("ldm").or_else(|| mnemonic.strip_prefix("stm"))?;
+        let mode = if mode.is_empty() { "ia" } else { mode };
+        let wb = op.split('{').next().map(|h| h.contains('!')).unwrap_or(false);
+        let rw = if mnemonic.starts_with("stm") { "w" } else { "r" };
+        return Some(("block", 4 * n, rw, format!("{mode}{}", if wb { "wb" } else { "" })));
+    }
+    if !matches!(
+        mnemonic,
+        "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" | "str" | "strb" | "strh" | "ldrd" | "strd"
+    ) {
+        return None;
+    }
+    let width = match mnemonic {
+        "ldrb" | "strb" | "ldrsb" => 1,
+        "ldrh" | "strh" | "ldrsh" => 2,
+        "ldrd" | "strd" => 8,
+        _ => 4,
+    };
+    let rw = if mnemonic.starts_with("str") { "w" } else { "r" };
+    let i = op.find('[')?;
+    let j = i + op[i..].find(']')?;
+    let inner = &op[i + 1..j];
+    let after = op[j + 1..].trim_start();
+    let parts: Vec<&str> = inner.split(',').map(|t| t.trim()).collect();
+    // Shift phrase of an index register: "lsl #2" -> "lsl2".
+    let shift_of = |parts: &[&str]| -> String {
+        for t in parts {
+            for sh in ["lsl", "lsr", "asr", "ror"] {
+                if let Some(rest) = t.strip_prefix(sh) {
+                    let amt = rest.trim().trim_start_matches('#');
+                    return format!("{sh}{amt}");
+                }
+            }
+            if *t == "rrx" {
+                return "rrx".into();
+            }
+        }
+        String::new()
+    };
+    if let Some(tail) = after.strip_prefix(',') {
+        // Post-index: [rn], #imm | [rn], +-rm{, shift}
+        let tail = tail.trim();
+        if let Some(imm) = tail.strip_prefix('#') {
+            return Some(("postidx", width, rw, imm.trim().to_string()));
+        }
+        let tparts: Vec<&str> = tail.split(',').map(|t| t.trim()).collect();
+        let sign = if tparts[0].starts_with('-') { "-" } else { "+" };
+        return Some(("postidx", width, rw, format!("idx{sign}{}", shift_of(&tparts[1..]))));
+    }
+    let wb = after.starts_with('!');
+    if parts.len() >= 2 {
+        let second = parts[1].trim_start_matches('-');
+        if reg_num(second).is_some() {
+            let sign = if parts[1].starts_with('-') { "-" } else { "+" };
+            return Some((
+                "indexed",
+                width,
+                rw,
+                format!("idx{sign}{}{}", shift_of(&parts[2..]), if wb { "wb" } else { "" }),
+            ));
+        }
+        if wb {
+            if let Some(imm) = parts[1].strip_prefix('#') {
+                return Some(("prewb", width, rw, imm.trim().to_string()));
+            }
+        }
+    } else if wb {
+        return Some(("prewb", width, rw, "0".into()));
+    }
+    None
+}
+
 /// `[sp, #imm]!` / `[sp], #imm` at end of op_str -> imm.
 fn sp_writeback_imm(op: &str) -> Option<i64> {
     let t = op.trim_end();
@@ -728,6 +824,13 @@ fn scan_body(
     let mut arg_deref: BTreeSet<u8> = BTreeSet::new();
     let mut arg_deref_subidx: BTreeSet<u8> = BTreeSet::new();
     let mut arg_deref_detail: BTreeSet<String> = BTreeSet::new();
+    let mut arg_deref_x_detail: BTreeSet<String> = BTreeSet::new();
+    // Channel-X base origin surviving writeback: a post-index /
+    // prewb / block-wb base is still the same argument pointer
+    // (advanced), but the generic origin maps clear it as a
+    // destination.  x_origin keeps reg -> positions for later
+    // accesses and mov/add/sub derivations of that base.
+    let mut x_origin: HashMap<u8, Vec<i64>> = HashMap::new();
     let mut return_kinds_detail: Vec<String> = Vec::new();
     let mut arg_atomic: BTreeSet<String> = BTreeSet::new();
     let mut arg_branch_cond: BTreeSet<String> = BTreeSet::new();
@@ -1496,6 +1599,27 @@ fn scan_body(
                     if let Some(v) = copy_of.get(&base) {
                         positions.push(*v as i64);
                     }
+                    // Existing detail keeps the original
+                    // attribution only (record-only); channel X
+                    // additionally uses writeback-surviving origin.
+                    let detail_positions = positions.clone();
+                    if let Some(vs) = x_origin.get(&base) {
+                        positions.extend(vs.iter().copied());
+                    }
+                    positions.sort_unstable();
+                    positions.dedup();
+                    if !positions.is_empty() {
+                        if let Some((kind, width, rw, aux)) =
+                            x_deref_class(mnemonic, op_str)
+                        {
+                            for pos in &positions {
+                                arg_deref_x_detail
+                                    .insert(format!("{pos}:{kind}:{width}:{rw}:{aux}"));
+                            }
+                            x_origin.insert(base, positions.clone());
+                        }
+                    }
+                    let positions = detail_positions;
                     if !positions.is_empty() && !two_reg_bracket(op_str) {
                         let offset = bracket_offset(op_str).unwrap_or(0);
                         let width = match mnemonic {
@@ -1534,6 +1658,40 @@ fn scan_body(
         ) {
             if let Some((name, _)) = reg_token(op_str) {
                 if let Some(base) = reg_num(name) {
+                    // Channel-X block detail, same attribution
+                    // rules as arg_deref_detail (cycle 217).
+                    {
+                        let mut positions: Vec<i64> = Vec::new();
+                        if !written_before.contains(&base) && base <= 3 {
+                            positions.push(base as i64);
+                        }
+                        if let Some(v) = stack_loaded.get(&base) {
+                            positions.push(4 + *v);
+                        }
+                        if let Some(v) = spill_loaded.get(&base) {
+                            positions.push(*v as i64);
+                        }
+                        if let Some(v) = copy_of.get(&base) {
+                            positions.push(*v as i64);
+                        }
+                        if let Some(vs) = x_origin.get(&base) {
+                            positions.extend(vs.iter().copied());
+                        }
+                        positions.sort_unstable();
+                        positions.dedup();
+                        if !positions.is_empty() {
+                            if let Some((kind, width, rw, aux)) =
+                                x_deref_class(mnemonic, op_str)
+                            {
+                                for pos in &positions {
+                                    arg_deref_x_detail.insert(format!(
+                                        "{pos}:{kind}:{width}:{rw}:{aux}"
+                                    ));
+                                }
+                                x_origin.insert(base, positions.clone());
+                            }
+                        }
+                    }
                     if !written_before.contains(&base) && base <= 3 {
                         arg_deref.insert(base);
                     }
@@ -1740,6 +1898,42 @@ fn scan_body(
                         copy_set.insert(dst_r);
                     }
                 }
+            }
+        }
+        // Channel-X origin maintenance: writeback bases keep
+        // their origin; mov/add/sub derivations inherit it;
+        // any other write clears it.
+        {
+            let wb_base: Option<u8> = match x_deref_class(mnemonic, op_str) {
+                Some(("postidx" | "prewb", _, _, _)) => bracket_base(op_str),
+                Some(("block", _, _, aux)) if aux.ends_with("wb") => {
+                    reg_token(op_str).and_then(|(n, _)| reg_num(n))
+                }
+                _ => None,
+            };
+            let derived: Option<(u8, Vec<i64>)> =
+                if matches!(mnemonic, "mov" | "movs") {
+                    reg_reg_exact(op_str).and_then(|(d, src)| {
+                        x_origin.get(&src).map(|v| (d, v.clone()))
+                    })
+                } else if matches!(mnemonic, "add" | "sub") {
+                    reg_reg_hash(op_str).and_then(|(d, src)| {
+                        x_origin.get(&src).map(|v| (d, v.clone()))
+                    })
+                } else {
+                    None
+                };
+            for r in &all_dests {
+                if Some(*r) == wb_base {
+                    continue;
+                }
+                if let Some((d, v)) = &derived {
+                    if *r == *d {
+                        x_origin.insert(*r, v.clone());
+                        continue;
+                    }
+                }
+                x_origin.remove(r);
             }
         }
         for r in &all_dests {
@@ -2018,6 +2212,7 @@ fn scan_body(
     oc.arg_deref = arg_deref.into_iter().collect();
     oc.arg_deref_subidx = arg_deref_subidx.into_iter().collect();
     oc.arg_deref_detail = arg_deref_detail.into_iter().collect();
+    oc.arg_deref_x_detail = arg_deref_x_detail.into_iter().collect();
     oc.return_kinds_detail = return_kinds_detail;
     oc.arg_atomic = arg_atomic.into_iter().collect();
     oc.arg_branch_cond = arg_branch_cond.into_iter().collect();
@@ -2241,6 +2436,81 @@ mod indirect_edge_tests {
             oc.call_edge_record[0].contains(":-1:3:"),
             "{:?}",
             oc.call_edge_record
+        );
+    }
+
+    #[test]
+    fn x_detail_indexed_postidx_prewb_block() {
+        // ldr r1,[r0,r2,lsl #2]; strb r1,[r0],#1;
+        // ldr r1,[r0,#4]!; ldmia r0!,{r1,r2}; bx lr
+        // r0 is arg0 base throughout (writeback writes r0, so
+        // later accesses attribute via written_before exclusion:
+        // only accesses before the first writeback count).
+        let oc = scan(
+            &[0xE7901102, 0xE4C01001, 0xE5901004, 0xE8B00006, 0xE12FFF1E],
+            0x40,
+            0,
+        );
+        assert!(
+            oc.arg_deref_x_detail.contains(&"0:indexed:4:r:idx+lsl2".to_string()),
+            "{:?}",
+            oc.arg_deref_x_detail
+        );
+        assert!(
+            oc.arg_deref_x_detail.contains(&"0:postidx:1:w:1".to_string()),
+            "{:?}",
+            oc.arg_deref_x_detail
+        );
+    }
+
+    #[test]
+    fn x_detail_block_and_prewb_attribution() {
+        // ldmia r1!,{r2,r3} (arg1 block read, width 8);
+        // str r2,[r0,#8]! (arg0 prewb write); bx lr
+        let oc = scan(&[0xE8B1000C, 0xE5A02008, 0xE12FFF1E], 0x40, 0);
+        assert!(
+            oc.arg_deref_x_detail.contains(&"1:block:8:r:iawb".to_string()),
+            "{:?}",
+            oc.arg_deref_x_detail
+        );
+        assert!(
+            oc.arg_deref_x_detail.contains(&"0:prewb:4:w:8".to_string()),
+            "{:?}",
+            oc.arg_deref_x_detail
+        );
+        // Plain [rn,#imm] is not channel X.
+        let oc2 = scan(&[0xE5901004, 0xE12FFF1E], 0x40, 0);
+        assert!(oc2.arg_deref_x_detail.is_empty(), "{:?}", oc2.arg_deref_x_detail);
+        assert_eq!(oc2.arg_deref_detail, vec!["0:4:4:r".to_string()]);
+    }
+
+    #[test]
+    fn x_detail_writeback_base_origin_survives() {
+        // strb r1,[r0],#1; ldr r1,[r0,r2]; bx lr
+        // The post-index writeback writes r0, but it is still
+        // arg0 advanced: the indexed access must attribute.
+        let oc = scan(&[0xE4C01001, 0xE7901002, 0xE12FFF1E], 0x40, 0);
+        assert!(
+            oc.arg_deref_x_detail.contains(&"0:postidx:1:w:1".to_string()),
+            "{:?}",
+            oc.arg_deref_x_detail
+        );
+        assert!(
+            oc.arg_deref_x_detail.contains(&"0:indexed:4:r:idx+".to_string()),
+            "{:?}",
+            oc.arg_deref_x_detail
+        );
+        // Overwrite clears origin: strb r1,[r0],#1; mov r0,#0;
+        // ldr r1,[r0,r2]; bx lr -> no indexed attribution.
+        let oc2 = scan(
+            &[0xE4C01001, 0xE3A00000, 0xE7901002, 0xE12FFF1E],
+            0x40,
+            0,
+        );
+        assert!(
+            !oc2.arg_deref_x_detail.iter().any(|d| d.contains("indexed")),
+            "{:?}",
+            oc2.arg_deref_x_detail
         );
     }
 
