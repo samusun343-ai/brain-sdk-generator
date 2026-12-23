@@ -25,7 +25,7 @@ use crate::dynreg::{derive_dynamic_registration, DynDoc};
 use crate::model::{parse_prototype, Json, Results};
 use crate::scan::scan_function_owncode;
 use crate::stub_impl::{impl_owncode, solid_argc, text_disasm, twin_of, TextInsn};
-use crate::trap::{derive_from_mods, owner_mod, Derivation, Mod};
+use crate::trap::{derive_from_mods, info_entry_sane, owner_mod, Derivation, Mod};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub const RULE_TAG_WRAPPER: &str = "round30:wrapper-forward-argc";
@@ -342,7 +342,8 @@ fn trap_argc(
         let e0 = mods[om_i].dw(info_va);
         let e1 = mods[om_i].dw(info_va.wrapping_add(4));
         let info = e0.map(|v| (v as i64) & loader.argc_mask);
-        let sane = e1 == Some(0) && info.is_some();
+        let sane = info.is_some()
+            && info_entry_sane(e0.unwrap_or(0), e1.unwrap_or(0));
         let impl_va = mods[om_b].dw(d.table_b.wrapping_add((u as u32).wrapping_mul(4)));
         let solid = match impl_va {
             Some(va) if va != 0 => solid_argc(&impl_owncode(&mods[om_b], va)),
@@ -354,7 +355,7 @@ fn trap_argc(
         if u >= 0 && (u as usize) < slot.entries.len() {
             let ent = &slot.entries[u as usize];
             let info = (ent.info_e0 & 0xF) as i64;
-            let sane = ent.info_e1 == 0;
+            let sane = info_entry_sane(ent.info_e0, ent.info_e1);
             let mut solids = BTreeSet::new();
             for va in [ent.impl_user, ent.impl_kernel] {
                 if va == 0 {

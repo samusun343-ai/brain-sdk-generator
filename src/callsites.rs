@@ -19,6 +19,36 @@ use crate::pe::{ascii_replace, Export, PEFile};
 use crate::thumb::disasm_thumb;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+/// Caller-side allocation size record for one stack-addr
+/// argument (proof catalog P66, cycle 107).  The caller
+/// allocated the object whose address is passed; under correct
+/// usage its size is an *upper* bound on what the callee
+/// requires, never a lower bound by itself (a buffer capacity
+/// is the caller's choice).  `u_frame` is the distance from
+/// the slot to the top of the locals segment containing it --
+/// the object cannot extend into the saved-register segment,
+/// so this is a true upper bound when the frame is static.
+/// `u_nextaddr` is the distance to the next higher stack
+/// offset whose address is taken in the same function: the
+/// exact object size if that is a distinct local, an
+/// underestimate if it is a field address of the same object,
+/// so it is a candidate, not a bound.  `s_candidate` is the
+/// minimum of the two.  Classes other than "static" are
+/// unreadable and carry no sizes: the extraction never
+/// guesses (no name semantics, no built-in table).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AllocInfo {
+    /// "static" | "dynamic" | "body-sp-mod" | "no-frame" |
+    /// "slot-outside-locals" | "unknown-func" |
+    /// "conditional-prologue"
+    pub class: String,
+    pub slot: i64,
+    pub frame_total: Option<i64>,
+    pub u_frame: Option<i64>,
+    pub u_nextaddr: Option<i64>,
+    pub s_candidate: Option<i64>,
+}
+
 /// One call site, mirroring `infer_common.CallSite` field for field.
 /// `arg_types`/`arg_consts` are pos -> hint -> count (Python Counter);
 /// `arg_strong` is pos -> set of strong hints.
@@ -50,6 +80,9 @@ pub struct CallSite {
     /// (the local whose address is passed).  Internal anchor for
     /// the post-call out-param consumption census below.
     pub arg_out_slots: BTreeMap<i64, i64>,
+    /// Caller allocation size per stack-addr position (P66).
+    /// Record only until a consumption gate is established.
+    pub arg_alloc: BTreeMap<i64, AllocInfo>,
     /// Post-call consumption of a stack-addr argument's slot,
     /// per position: load width/sign/offset kinds, then how the
     /// loaded value is used (deref / call / cmp / arith / store
@@ -80,6 +113,33 @@ pub struct CallSite {
     /// cmp/tst/teq on r0, operand unchecked), this only
     /// fires on a comparison against zero.
     pub retval_zero_test: bool,
+    /// Cycle 109 second-evidence shapes the established
+    /// tracker does not read, recorded by a parallel tracker
+    /// that does not disturb the established alias/flow
+    /// state.  `retval_zero_test_flag`: a flag-setting op on
+    /// an alias (movs/subs#0/adds#0/ands-self/orrs-self)
+    /// whose flags are consumed by an eq/ne branch or
+    /// predicated instruction before any other flag setter.
+    /// `retval_cmp1_flag`: subs alias,#1 consumed the same
+    /// way (=1 test).  `retval_bit0_test`: tst alias,#1
+    /// consumed the same way.  `retval_zero_test_mem`: the
+    /// value was stored to [base,#off], reloaded from the
+    /// same slot in the same function with no intervening
+    /// call, and zero-tested.  `retval_store_widths`: store
+    /// widths (1/2/4) of the value to memory.
+    /// `retval_normalize`: "and1"/"eor1" consumer
+    /// normalization shapes.
+    pub retval_zero_test_flag: bool,
+    pub retval_cmp1_flag: bool,
+    pub retval_bit0_test: bool,
+    pub retval_zero_test_mem: bool,
+    pub retval_store_widths: Vec<i64>,
+    pub retval_normalize: Vec<String>,
+    /// The value (through any alias2 copy, including movs)
+    /// is dereferenced as a memory base.  Veto shape the
+    /// established used-ptr window misses when the copy is
+    /// an S-suffix move.
+    pub retval_deref_alias: bool,
     /// The caller reads r1 (the high half of a 64-bit
     /// return) before it is overwritten or a call clobbers
     /// it: str r1,[..], mov rX,r1, or cmp r1,.. in the
@@ -862,6 +922,23 @@ fn is_setup_window_barrier(
     true
 }
 
+/// Stack slot offset of a stack-addr setup writer
+/// (`add/sub rN, sp, #imm`).  A zero immediate is omitted by
+/// the operand formatter (`add rN, sp`), which previously
+/// dropped slot 0 from `arg_out_slots` entirely (cycle 107
+/// census: 1,028 of 37,041 stack-addr positions).  A
+/// register-offset form (`add rN, sp, rX`) has no static slot
+/// and returns None.
+fn stack_addr_slot(base: &str, op: &str) -> Option<i64> {
+    if let Some(imm) = parse_imm(op) {
+        return Some(if base == "sub" { -imm } else { imm });
+    }
+    if op.trim_end().ends_with(", sp") {
+        return Some(0);
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn callsite_evidence(
     pe: &PEFile,
@@ -1026,8 +1103,7 @@ fn callsite_evidence(
             .entry(setup.to_string())
             .or_insert(0) += 1;
         if setup == "stack-addr" {
-            if let Some(imm) = parse_imm(op) {
-                let slot = if base == "sub" { -imm } else { imm };
+            if let Some(slot) = stack_addr_slot(base, op) {
                 cs.arg_out_slots.insert(pos, slot);
             }
         }
@@ -1431,6 +1507,230 @@ fn resolve_literal_target(val_rva: Option<i64>, iat_map: &IatMap) -> Option<(Str
     Some((dll.clone(), key))
 }
 
+// --- P66 caller allocation size (cycle 107) -----------------------
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SpMod {
+    /// push / stmdb sp! / str lr,[sp,#-4]!: saved-register segment.
+    Saved(i64),
+    /// sub sp, #imm: locals segment.
+    Locals(i64),
+    /// Register-amount or mov-to-sp: frame size not static.
+    Dynamic,
+    /// add sp / pop / ldm sp!: teardown or growth.
+    Other,
+    /// Conditional sp modification: path-dependent frame.
+    Conditional,
+}
+
+fn sp_mod(raw_mnemonic: &str, op_str: &str) -> Option<SpMod> {
+    let mne = base_mnemonic(raw_mnemonic);
+    let conditional = raw_mnemonic != mne && raw_mnemonic != format!("{mne}s");
+    let wrap = |m: SpMod| {
+        if conditional {
+            SpMod::Conditional
+        } else {
+            m
+        }
+    };
+    match mne {
+        "push" => {
+            let n = block_reg_list(op_str).len() as i64;
+            if n == 0 {
+                Some(SpMod::Other)
+            } else {
+                Some(wrap(SpMod::Saved(4 * n)))
+            }
+        }
+        "stmdb" | "stmfd" if op_str.contains("sp!") => {
+            let n = block_reg_list(op_str).len() as i64;
+            if n == 0 {
+                Some(SpMod::Other)
+            } else {
+                Some(wrap(SpMod::Saved(4 * n)))
+            }
+        }
+        "str" if op_str.trim() == "lr, [sp, #-4]!" => {
+            Some(wrap(SpMod::Saved(4)))
+        }
+        "sub" if op_str.trim_start().starts_with("sp,") => {
+            match parse_imm(op_str) {
+                Some(imm) if imm > 0 => Some(wrap(SpMod::Locals(imm))),
+                _ => Some(SpMod::Dynamic),
+            }
+        }
+        "add" if op_str.trim_start().starts_with("sp,") => {
+            if parse_imm(op_str).is_some() {
+                Some(SpMod::Other)
+            } else {
+                Some(SpMod::Dynamic)
+            }
+        }
+        "mov" if op_str.trim_start().starts_with("sp,") => {
+            Some(SpMod::Dynamic)
+        }
+        "pop" => Some(SpMod::Other),
+        "ldm" | "ldmia" | "ldmfd" | "ldmdb" | "ldmib" | "ldmda"
+            if op_str.contains("sp!") =>
+        {
+            Some(SpMod::Other)
+        }
+        "stm" | "stmia" | "stmib" | "stmda" if op_str.contains("sp!") => {
+            Some(SpMod::Other)
+        }
+        _ => None,
+    }
+}
+
+/// Analyze the caller frame for one stack-addr argument slot.
+/// `insns` is the whole sweep, `call_idx` the call instruction,
+/// `sorted_starts` the known function starts (RVA).  Only a
+/// static frame -- every sp modification before the call is in
+/// the prologue window (first 10 instructions, before any
+/// branch or call) -- yields sizes.  A sp modification later in
+/// the linear layout may be an epilogue on another path, an
+/// alloca, or an outgoing-args adjustment; linear order cannot
+/// distinguish them, so it is unreadable, not guessed.
+fn analyze_alloc(
+    insns: &[TextInsn],
+    base_rva: i64,
+    call_idx: usize,
+    sorted_starts: &[i64],
+    slot: i64,
+) -> AllocInfo {
+    let mut info = AllocInfo {
+        class: "unknown-func".to_string(),
+        slot,
+        ..Default::default()
+    };
+    let call_rva = base_rva + insns[call_idx].0 as i64;
+    let ci = sorted_starts.partition_point(|s| *s <= call_rva);
+    if ci == 0 {
+        return info;
+    }
+    let func_start = sorted_starts[ci - 1];
+    if call_rva - func_start > 262144 {
+        return info;
+    }
+    let next_start = sorted_starts.get(ci).copied().unwrap_or(i64::MAX);
+    // Instruction index range of the containing function.
+    let rva_of = |j: usize| base_rva + insns[j].0 as i64;
+    let mut lo = call_idx;
+    while lo > 0 && rva_of(lo - 1) >= func_start {
+        lo -= 1;
+    }
+    if rva_of(lo) < func_start || rva_of(lo) > call_rva {
+        return info;
+    }
+    let mut hi = call_idx + 1;
+    while hi < insns.len() && rva_of(hi) < next_start && hi - lo <= 32768 {
+        hi += 1;
+    }
+    // Collect sp modifications before the call.
+    let mut segments: Vec<SpMod> = Vec::new();
+    let mut first_branch: Option<usize> = None;
+    for j in lo..call_idx {
+        let (_off, raw, op, _sz) = &insns[j];
+        let mne = base_mnemonic(raw);
+        if first_branch.is_none()
+            && matches!(mne, "b" | "bl" | "blx" | "bx")
+        {
+            first_branch = Some(j - lo);
+        }
+        if let Some(m) = sp_mod(raw, op) {
+            let offset = j - lo;
+            let in_prologue = offset < 10
+                && first_branch.map(|b| offset < b).unwrap_or(true);
+            match m {
+                SpMod::Dynamic => {
+                    info.class = "dynamic".to_string();
+                    return info;
+                }
+                SpMod::Conditional => {
+                    info.class = "conditional-prologue".to_string();
+                    return info;
+                }
+                SpMod::Saved(_) | SpMod::Locals(_) if in_prologue => {
+                    segments.push(m);
+                }
+                _ => {
+                    info.class = "body-sp-mod".to_string();
+                    return info;
+                }
+            }
+        }
+    }
+    if segments.is_empty() {
+        info.class = "no-frame".to_string();
+        return info;
+    }
+    let total: i64 = segments
+        .iter()
+        .map(|m| match m {
+            SpMod::Saved(n) | SpMod::Locals(n) => *n,
+            _ => 0,
+        })
+        .sum();
+    info.frame_total = Some(total);
+    // Segment ranges as offsets from sp at the call: the first
+    // allocated segment is highest.
+    let mut prefix = 0i64;
+    let mut u_frame = None;
+    for m in &segments {
+        let (kind_locals, size) = match m {
+            SpMod::Saved(n) => (false, *n),
+            SpMod::Locals(n) => (true, *n),
+            _ => (false, 0),
+        };
+        let top = total - prefix;
+        let bottom = top - size;
+        if bottom <= slot && slot < top {
+            if kind_locals {
+                u_frame = Some(top - slot);
+            }
+            break;
+        }
+        prefix += size;
+    }
+    let Some(u_frame) = u_frame else {
+        info.class = "slot-outside-locals".to_string();
+        return info;
+    };
+    // Next higher stack offset whose address is taken anywhere
+    // in the function (same static frame on every path).
+    let mut u_nextaddr: Option<i64> = None;
+    for j in lo..hi {
+        let (_off, raw, op, _sz) = &insns[j];
+        let mne = base_mnemonic(raw);
+        let k = if (mne == "add" || mne == "sub") && op.contains(", sp") {
+            // Dest must not be sp itself (that is an sp mod).
+            if op.trim_start().starts_with("sp,") {
+                None
+            } else {
+                parse_imm(op).map(|imm| if mne == "sub" { -imm } else { imm })
+            }
+        } else if mne == "mov" && op.trim_end().ends_with(", sp") {
+            Some(0)
+        } else {
+            None
+        };
+        if let Some(k) = k {
+            if k > slot {
+                let d = k - slot;
+                u_nextaddr = Some(u_nextaddr.map(|u| u.min(d)).unwrap_or(d));
+            }
+        }
+    }
+    info.class = "static".to_string();
+    info.u_frame = Some(u_frame);
+    info.u_nextaddr = u_nextaddr;
+    info.s_candidate = Some(match u_nextaddr {
+        Some(u) => u_frame.min(u),
+        None => u_frame,
+    });
+    info
+}
+
 /// `_scan_callsites`. `exports_by_rva`/`func_starts` are built the
 /// way `analyze_module` builds them (see `module_inputs`).
 pub fn scan_callsites(
@@ -1648,6 +1948,21 @@ pub fn scan_callsites(
                 func_starts,
             );
             cs.caller_rva = Some(rva);
+            // P66 caller allocation size per stack-addr position.
+            if !cs.arg_out_slots.is_empty() {
+                let slots: Vec<(i64, i64)> =
+                    cs.arg_out_slots.iter().map(|(p, s)| (*p, *s)).collect();
+                for (pos, slot) in slots {
+                    let info = analyze_alloc(
+                        &insns,
+                        base_rva,
+                        idx,
+                        &sorted_starts,
+                        slot,
+                    );
+                    cs.arg_alloc.insert(pos, info);
+                }
+            }
             if mnemonic == "b" && cs.argc.is_none() {
                 continue;
             }
@@ -1660,6 +1975,83 @@ pub fn scan_callsites(
         track_out_slots(&insns, base_rva, &sorted_starts, &sweep_calls, &mut sites);
     }
     sites
+}
+
+/// Split a raw mnemonic into (base op, sets-flags S suffix,
+/// condition suffix).  ARM forms are name+S+cond (`movseq`),
+/// Thumb forms are name+S (`movs`, `subs`) with conditional
+/// branches as `beq`/`bne`.  `base_mnemonic` strips only the
+/// condition, so S forms are invisible to the established
+/// tracker; this is for the cycle-109 parallel tracker.
+fn split_mnemonic(raw: &str) -> (String, bool, Option<String>) {
+    const CONDS: [&str; 18] = [
+        "eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge",
+        "lt", "gt", "le", "al", "cs", "cc", "nv",
+    ];
+    const OPS: [&str; 51] = [
+        "b", "bl", "blx", "bx", "mov", "mvn", "ldr", "str", "ldrb", "strb",
+        "ldrh", "strh", "ldrsb", "ldrsh", "add", "sub", "adc", "sbc",
+        "rsc", "rsb", "and", "orr", "eor", "bic", "cmp", "cmn", "tst",
+        "teq", "mul", "mla", "umull", "smull", "lsl", "lsr", "asr", "ror",
+        "adr", "ldm", "stm", "ldmia", "ldmfd", "ldmdb", "ldmib", "ldmda",
+        "stmia", "stmfd", "stmdb", "stmib", "stmda", "push", "pop",
+    ];
+    let strip_s = |s: &str| -> Option<(String, bool)> {
+        if OPS.contains(&s) {
+            Some((s.to_string(), false))
+        } else if let Some(b) = s.strip_suffix('s') {
+            if OPS.contains(&b)
+                && matches!(
+                    b,
+                    "mov" | "mvn" | "add" | "sub" | "adc" | "sbc" | "rsc"
+                        | "rsb" | "and" | "orr" | "eor" | "bic" | "mul"
+                        | "mla" | "lsl" | "lsr" | "asr" | "ror"
+                )
+            {
+                Some((b.to_string(), true))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(v) = strip_s(raw) {
+        return (v.0, v.1, None);
+    }
+    if raw.len() > 2 {
+        let (head, cond) = raw.split_at(raw.len() - 2);
+        if CONDS.contains(&cond) {
+            if let Some(v) = strip_s(head) {
+                return (v.0, v.1, Some(cond.to_string()));
+            }
+        }
+    }
+    (raw.to_string(), false, None)
+}
+
+/// Parse `rA, [rB]`, `rA, [rB, #off]` (no writeback, no
+/// register offset, no post-index): (reg, base, offset).
+fn mem_operand(op_str: &str) -> Option<(u8, u8, i64)> {
+    let (first, rest) = op_str.split_once(',')?;
+    let reg = reg_num(first.trim())?;
+    let rest = rest.trim();
+    if !rest.starts_with('[') || !rest.ends_with(']') || rest.contains('!') {
+        return None;
+    }
+    let inner = &rest[1..rest.len() - 1];
+    let mut parts = inner.split(',').map(|t| t.trim());
+    let base = reg_num(parts.next()?)?;
+    let off = match parts.next() {
+        None => 0,
+        Some(p) => {
+            if parts.next().is_some() {
+                return None;
+            }
+            parse_imm(p)?
+        }
+    };
+    Some((reg, base, off))
 }
 
 /// Forward-track each call's return value (r0) through register
@@ -1681,6 +2073,16 @@ fn track_retval_flow(
     for (start, _target, site_idx) in calls {
         let mut alias: HashSet<u8> = HashSet::from([0]);
         let mut slots: HashMap<i64, usize> = HashMap::new();
+        // Cycle-109 parallel tracker state (see CallSite
+        // retval_zero_test_flag).  alias2: reg -> origin
+        // ("direct" | "scopy" | "mem"); mem_slots: stored
+        // (base, offset, width) awaiting reload; pending:
+        // (kind, from_mem, age) flag test awaiting eq/ne
+        // consumption.  This state writes only the new
+        // fields; established alias/slots/flow are untouched.
+        let mut alias2: HashMap<u8, &'static str> = HashMap::from([(0, "direct")]);
+        let mut mem_slots: HashSet<(u8, i64, i64)> = HashSet::new();
+        let mut pending: Option<(&'static str, bool, usize)> = None;
         // Do not track across the next known function start:
         // the sweep is a whole section, and a value live at a
         // return is not live in the following function.
@@ -1697,6 +2099,377 @@ fn track_retval_flow(
         for j in (*start + 1)..end {
             let (_off, raw_mnemonic, op_str, _sz) = &insns[j];
             let mnemonic = base_mnemonic(raw_mnemonic);
+            // --- cycle-109 parallel tracker (new fields only) ---
+            {
+                let (op2, s_flag, cond2) = split_mnemonic(raw_mnemonic);
+                let eqne =
+                    matches!(cond2.as_deref(), Some("eq") | Some("ne"));
+                if let Some((kind, from_mem, age)) = pending {
+                    if eqne && age <= 6 {
+                        match kind {
+                            "zero" => {
+                                sites[*site_idx].retval_zero_test_flag = true;
+                                if from_mem {
+                                    sites[*site_idx].retval_zero_test_mem =
+                                        true;
+                                }
+                            }
+                            "cmp1" => {
+                                sites[*site_idx].retval_cmp1_flag = true
+                            }
+                            _ => sites[*site_idx].retval_bit0_test = true,
+                        }
+                        pending = None;
+                    } else if cond2.is_some() || age > 6 {
+                        pending = None;
+                    } else {
+                        pending = Some((kind, from_mem, age + 1));
+                    }
+                }
+                let is_call2 = call_at.contains_key(&j)
+                    || matches!(op2.as_str(), "bl" | "blx");
+                if is_call2 {
+                    pending = None;
+                    mem_slots.clear();
+                    alias2.retain(|r, _| *r >= 4);
+                } else {
+                    let parts: Vec<&str> =
+                        op_str.split(',').map(|t| t.trim()).collect();
+                    let mut sets_pending = false;
+                    let mut handled: Option<u8> = None;
+                    let zero_attr = |sites: &mut [CallSite],
+                                     origin: &str| {
+                        match origin {
+                            "mem" => {
+                                sites[*site_idx].retval_zero_test_mem = true
+                            }
+                            "scopy" => {
+                                sites[*site_idx].retval_zero_test_flag = true
+                            }
+                            _ => {}
+                        }
+                    };
+                    match op2.as_str() {
+                        "cmp" | "cmn" => {
+                            if let Some(r) =
+                                parts.first().and_then(|p| reg_num(p))
+                            {
+                                if let Some(origin) = alias2.get(&r).copied()
+                                {
+                                    let imm = parse_imm(op_str);
+                                    let v = if op2 == "cmn" {
+                                        imm.map(|x| -x)
+                                    } else {
+                                        imm
+                                    };
+                                    if v == Some(0) {
+                                        zero_attr(sites, origin);
+                                    } else if v == Some(1)
+                                        && origin != "direct"
+                                    {
+                                        sites[*site_idx].retval_cmp1_flag =
+                                            true;
+                                    }
+                                }
+                            }
+                        }
+                        "tst" | "teq" => {
+                            if parts.len() == 2 {
+                                if parts[0] == parts[1] {
+                                    if let Some(r) = reg_num(parts[0]) {
+                                        if let Some(origin) =
+                                            alias2.get(&r).copied()
+                                        {
+                                            zero_attr(sites, origin);
+                                        }
+                                    }
+                                } else if op2 == "tst"
+                                    && parse_imm(parts[1]) == Some(1)
+                                {
+                                    if let Some(r) = reg_num(parts[0]) {
+                                        if let Some(origin) =
+                                            alias2.get(&r).copied()
+                                        {
+                                            pending = Some((
+                                                "bit0",
+                                                origin == "mem",
+                                                0,
+                                            ));
+                                            sets_pending = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        "mov" => {
+                            if parts.len() == 2 {
+                                if let (Some(dst), Some(src)) = (
+                                    reg_num(parts[0]),
+                                    reg_num(parts[1]),
+                                ) {
+                                    handled = Some(dst);
+                                    match alias2.get(&src).copied() {
+                                        Some(origin) => {
+                                            if s_flag {
+                                                pending = Some((
+                                                    "zero",
+                                                    origin == "mem",
+                                                    0,
+                                                ));
+                                                sets_pending = true;
+                                                alias2.insert(
+                                                    dst,
+                                                    if origin == "mem" {
+                                                        "mem"
+                                                    } else {
+                                                        "scopy"
+                                                    },
+                                                );
+                                            } else {
+                                                alias2.insert(dst, origin);
+                                            }
+                                        }
+                                        None => {
+                                            alias2.remove(&dst);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        "sub" | "add" => {
+                            if parts.len() == 3 {
+                                if let (Some(dst), Some(src)) = (
+                                    reg_num(parts[0]),
+                                    reg_num(parts[1]),
+                                ) {
+                                    handled = Some(dst);
+                                    let imm = parse_imm(parts[2]);
+                                    match (
+                                        alias2.get(&src).copied(),
+                                        imm,
+                                    ) {
+                                        (Some(origin), Some(0)) => {
+                                            if s_flag {
+                                                pending = Some((
+                                                    "zero",
+                                                    origin == "mem",
+                                                    0,
+                                                ));
+                                                sets_pending = true;
+                                                alias2.insert(
+                                                    dst,
+                                                    if origin == "mem" {
+                                                        "mem"
+                                                    } else {
+                                                        "scopy"
+                                                    },
+                                                );
+                                            } else {
+                                                alias2.insert(dst, origin);
+                                            }
+                                        }
+                                        (Some(origin), Some(1))
+                                            if op2 == "sub" && s_flag =>
+                                        {
+                                            pending = Some((
+                                                "cmp1",
+                                                origin == "mem",
+                                                0,
+                                            ));
+                                            sets_pending = true;
+                                            alias2.remove(&dst);
+                                        }
+                                        _ => {
+                                            alias2.remove(&dst);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        "and" | "orr" | "eor" => {
+                            if parts.len() == 3 {
+                                if let Some(dst) = reg_num(parts[0]) {
+                                    handled = Some(dst);
+                                    let src = reg_num(parts[1]);
+                                    let origin = src
+                                        .and_then(|r| alias2.get(&r).copied());
+                                    if parts[1] == parts[2]
+                                        && op2 != "eor"
+                                        && s_flag
+                                    {
+                                        if let Some(origin) = origin {
+                                            pending = Some((
+                                                "zero",
+                                                origin == "mem",
+                                                0,
+                                            ));
+                                            sets_pending = true;
+                                            alias2.insert(
+                                                dst,
+                                                if origin == "mem" {
+                                                    "mem"
+                                                } else {
+                                                    "scopy"
+                                                },
+                                            );
+                                        } else {
+                                            alias2.remove(&dst);
+                                        }
+                                    } else if parse_imm(parts[2]) == Some(1)
+                                        && origin.is_some()
+                                        && op2 != "orr"
+                                    {
+                                        let kind = if op2 == "and" {
+                                            "and1"
+                                        } else {
+                                            "eor1"
+                                        };
+                                        if !sites[*site_idx]
+                                            .retval_normalize
+                                            .iter()
+                                            .any(|k| k == kind)
+                                        {
+                                            sites[*site_idx]
+                                                .retval_normalize
+                                                .push(kind.to_string());
+                                        }
+                                        if op2 == "and" && s_flag {
+                                            pending = Some((
+                                                "bit0",
+                                                origin == Some("mem"),
+                                                0,
+                                            ));
+                                            sets_pending = true;
+                                        }
+                                        alias2.remove(&dst);
+                                    } else {
+                                        alias2.remove(&dst);
+                                    }
+                                }
+                            }
+                        }
+                        "rsb" => {
+                            if parts.len() == 3 && s_flag {
+                                if let Some(src) = reg_num(parts[1]) {
+                                    if let Some(origin) =
+                                        alias2.get(&src).copied()
+                                    {
+                                        if parse_imm(parts[2]) == Some(0) {
+                                            pending = Some((
+                                                "zero",
+                                                origin == "mem",
+                                                0,
+                                            ));
+                                            sets_pending = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(dst) =
+                                parts.first().and_then(|p| reg_num(p))
+                            {
+                                handled = Some(dst);
+                                alias2.remove(&dst);
+                            }
+                        }
+                        "str" | "strb" | "strh" => {
+                            let width = match op2.as_str() {
+                                "str" => 4,
+                                "strh" => 2,
+                                _ => 1,
+                            };
+                            if let Some((src, base, off)) =
+                                mem_operand(op_str)
+                            {
+                                if alias2.contains_key(&base) {
+                                    sites[*site_idx].retval_deref_alias =
+                                        true;
+                                }
+                                if alias2.contains_key(&src) {
+                                    if !sites[*site_idx]
+                                        .retval_store_widths
+                                        .contains(&width)
+                                    {
+                                        sites[*site_idx]
+                                            .retval_store_widths
+                                            .push(width);
+                                    }
+                                    // sp width-4 reload is already
+                                    // tracked by the established
+                                    // tracker; do not re-attribute.
+                                    if !(base == 13 && width == 4) {
+                                        mem_slots.insert((base, off, width));
+                                    }
+                                } else {
+                                    mem_slots.retain(|(b, o, _)| {
+                                        !(*b == base && *o == off)
+                                    });
+                                }
+                            } else if op_str.contains('!') {
+                                mem_slots.clear();
+                            }
+                        }
+                        "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" => {
+                            let width = match op2.as_str() {
+                                "ldr" => 4,
+                                "ldrh" | "ldrsh" => 2,
+                                _ => 1,
+                            };
+                            if let Some((dst, base, off)) =
+                                mem_operand(op_str)
+                            {
+                                if alias2.contains_key(&base) {
+                                    sites[*site_idx].retval_deref_alias =
+                                        true;
+                                }
+                                handled = Some(dst);
+                                if mem_slots.contains(&(base, off, width))
+                                {
+                                    alias2.insert(dst, "mem");
+                                } else {
+                                    alias2.remove(&dst);
+                                }
+                            }
+                        }
+                        "stm" | "stmia" | "stmfd" | "stmdb" | "stmib"
+                        | "stmda" | "push" => {
+                            let regs = crate::owncode::parse_reg_list(
+                                op_str,
+                            );
+                            if regs.iter().any(|r| alias2.contains_key(r))
+                                && !sites[*site_idx]
+                                    .retval_store_widths
+                                    .contains(&4)
+                            {
+                                sites[*site_idx]
+                                    .retval_store_widths
+                                    .push(4);
+                            }
+                        }
+                        _ => {
+                            for r in all_dest_regs(&op2, op_str) {
+                                alias2.remove(&r);
+                                mem_slots.retain(|(b, _, _)| *b != r);
+                            }
+                        }
+                    }
+                    if let Some(dst) = handled {
+                        mem_slots.retain(|(b, _, _)| *b != dst);
+                    }
+                    if (s_flag
+                        || matches!(
+                            op2.as_str(),
+                            "cmp" | "cmn" | "tst" | "teq"
+                        ))
+                        && !sets_pending
+                    {
+                        pending = None;
+                    }
+                    if op2 == "b" && cond2.is_none() {
+                        pending = None;
+                    }
+                }
+            }
             if (mnemonic == "bx" && op_str.trim() == "lr")
                 || (matches!(mnemonic, "pop" | "ldm" | "ldmia" | "ldmfd")
                     && op_str.contains("pc"))
@@ -1728,7 +2501,7 @@ fn track_retval_flow(
                     }
                 }
                 alias.retain(|r| *r >= 4);
-                if alias.is_empty() && slots.is_empty() {
+                if alias.is_empty() && slots.is_empty() && alias2.is_empty() && mem_slots.is_empty() {
                     break;
                 }
                 continue;
@@ -1742,7 +2515,7 @@ fn track_retval_flow(
             }
             if matches!(mnemonic, "bl" | "blx") {
                 alias.retain(|r| *r >= 4);
-                if alias.is_empty() && slots.is_empty() {
+                if alias.is_empty() && slots.is_empty() && alias2.is_empty() && mem_slots.is_empty() {
                     break;
                 }
                 continue;
@@ -1826,7 +2599,7 @@ fn track_retval_flow(
             for r in all_dest_regs(mnemonic, op_str) {
                 alias.remove(&r);
             }
-            if alias.is_empty() && slots.is_empty() {
+            if alias.is_empty() && slots.is_empty() && alias2.is_empty() && mem_slots.is_empty() {
                 break;
             }
         }
@@ -2087,4 +2860,140 @@ pub fn global_va_map(modules: &[(String, PEFile)]) -> HashMap<i64, (String, Stri
         }
     }
     map
+}
+
+#[cfg(test)]
+mod alloc_tests {
+    use super::*;
+
+    fn insns(rows: &[(&str, &str)]) -> Vec<TextInsn> {
+        rows.iter()
+            .enumerate()
+            .map(|(i, (m, op))| {
+                ((i * 4) as u32, m.to_string(), op.to_string(), 4u8)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn static_frame_top_object() {
+        // push {r4, lr}; sub sp, #0x20; add r0, sp, #0x10; bl
+        // locals segment is [0, 0x20), slot 0x10 -> U_frame 0x10.
+        let code = insns(&[
+            ("push", "{r4, lr}"),
+            ("sub", "sp, sp, #0x20"),
+            ("add", "r0, sp, #0x10"),
+            ("bl", "#0x1000"),
+        ]);
+        let info = analyze_alloc(&code, 0, 3, &[0], 0x10);
+        assert_eq!(info.class, "static");
+        assert_eq!(info.u_frame, Some(0x10));
+        assert_eq!(info.u_nextaddr, None);
+        assert_eq!(info.s_candidate, Some(0x10));
+    }
+
+    #[test]
+    fn nextaddr_bounds_object() {
+        // Two locals whose addresses are taken: slot 0 and slot
+        // 0x10 in a 0x40 locals segment -> candidate 0x10.
+        let code = insns(&[
+            ("stmdb", "sp!, {r4-r7, lr}"),
+            ("sub", "sp, sp, #0x40"),
+            ("add", "r0, sp, #0"),
+            ("add", "r1, sp, #0x10"),
+            ("bl", "#0x1000"),
+        ]);
+        let info = analyze_alloc(&code, 0, 4, &[0], 0);
+        assert_eq!(info.class, "static");
+        assert_eq!(info.u_frame, Some(0x40));
+        assert_eq!(info.u_nextaddr, Some(0x10));
+        assert_eq!(info.s_candidate, Some(0x10));
+    }
+
+    #[test]
+    fn dynamic_and_body_sp_mod_unreadable() {
+        let dyn_code = insns(&[
+            ("push", "{r4, lr}"),
+            ("sub", "sp, sp, r4"),
+            ("add", "r0, sp, #0"),
+            ("bl", "#0x1000"),
+        ]);
+        assert_eq!(
+            analyze_alloc(&dyn_code, 0, 3, &[0], 0).class,
+            "dynamic"
+        );
+        // Epilogue-shaped add sp between prologue and call in
+        // linear order: unreadable, not guessed.
+        let body = insns(&[
+            ("push", "{r4, lr}"),
+            ("sub", "sp, sp, #0x20"),
+            ("cmp", "r0, #0"),
+            ("beq", "#0x40"),
+            ("add", "sp, sp, #0x20"),
+            ("pop", "{r4, pc}"),
+            ("add", "r0, sp, #0x10"),
+            ("bl", "#0x1000"),
+        ]);
+        assert_eq!(
+            analyze_alloc(&body, 0, 7, &[0], 0x10).class,
+            "body-sp-mod"
+        );
+    }
+
+    #[test]
+    fn stack_addr_slot_zero_omitted() {
+        assert_eq!(stack_addr_slot("add", "r0, sp"), Some(0));
+        assert_eq!(stack_addr_slot("add", "r0, sp, #0x10"), Some(0x10));
+        assert_eq!(stack_addr_slot("sub", "r0, sp, #0x10"), Some(-0x10));
+        assert_eq!(stack_addr_slot("add", "r0, sp, r1"), None);
+    }
+
+    #[test]
+    fn slot_in_saved_segment_unreadable() {
+        // sub first, then push: saved segment is [0,8), locals
+        // above it.  A slot at 0 points into saved registers.
+        let code = insns(&[
+            ("sub", "sp, sp, #0x20"),
+            ("push", "{r4, lr}"),
+            ("add", "r0, sp, #0"),
+            ("bl", "#0x1000"),
+        ]);
+        assert_eq!(
+            analyze_alloc(&code, 0, 3, &[0], 0).class,
+            "slot-outside-locals"
+        );
+        let info = analyze_alloc(&code, 0, 3, &[0], 0x18);
+        assert_eq!(info.class, "static");
+        assert_eq!(info.u_frame, Some(0x10));
+    }
+
+    #[test]
+    fn split_mnemonic_s_and_cond() {
+        assert_eq!(split_mnemonic("movs"), ("mov".into(), true, None));
+        assert_eq!(
+            split_mnemonic("movseq"),
+            ("mov".into(), true, Some("eq".into()))
+        );
+        assert_eq!(
+            split_mnemonic("beq"),
+            ("b".into(), false, Some("eq".into()))
+        );
+        assert_eq!(
+            split_mnemonic("ldrne"),
+            ("ldr".into(), false, Some("ne".into()))
+        );
+        assert_eq!(split_mnemonic("strb"), ("strb".into(), false, None));
+        assert_eq!(split_mnemonic("subs"), ("sub".into(), true, None));
+        assert_eq!(split_mnemonic("bl"), ("bl".into(), false, None));
+    }
+
+    #[test]
+    fn mem_operand_shapes() {
+        assert_eq!(mem_operand("r0, [r4, #0x8]"), Some((0, 4, 8)));
+        assert_eq!(mem_operand("r0, [r4]"), Some((0, 4, 0)));
+        assert_eq!(mem_operand("r0, [sp, #-0x10]"), Some((0, 13, -16)));
+        assert_eq!(mem_operand("r0, [r4, #8]!"), None);
+        assert_eq!(mem_operand("r0, [r4], #8"), None);
+        assert_eq!(mem_operand("r0, [r4, r1]"), None);
+    }
 }

@@ -210,10 +210,35 @@ struct CalleeInfo {
     stack_ptr: Vec<i64>,
     is_thumb: bool,
     consume: BTreeSet<u8>,
+    /// Scan end RVA (for lazy return-passthrough decoding).
+    end_rva: i64,
+    /// Direct body width-shape census (owncode::width_shape_census).
+    width_shape: Vec<String>,
+    /// Direct CFG width facts (cfg_width::cfg_width_facts).
+    cfg_width: Vec<String>,
+    /// Transfer width facts (cycle 113, P76 record-only):
+    /// fact string -> minimum hop count.  Fact strings carry
+    /// the immediate callee RVA as provenance
+    /// ("{fact}@x{callee_rva:x}"); the hop count is appended
+    /// when the fact is copied to the export owncode record.
+    transfer_width: BTreeMap<String, u8>,
+    /// Per-call edge record from the scan (cycle 119,
+    /// record-only), aligned with call_arg_origin.
+    call_edge_record: Vec<String>,
+    /// Indirect-transfer facts (cycle 119, record-only;
+    /// cycle 121 adds the terminal ordinal):
+    /// (dll, key, ordinal, terminal_pos, pos) -> (min hops, via).
+    /// ordinal is -1 for name imports (resolved against the
+    /// terminal module's export table downstream).
+    /// pos/terminal_pos -1 means the return value.
+    indirect_transfer:
+        BTreeMap<(String, String, i64, i64, i64), (u8, String)>,
+    /// Per-call resolved edge classes (cycle 119, record-only).
+    call_edge_resolved: Vec<String>,
 }
 
 impl CalleeInfo {
-    fn from_owncode(oc: &OwnCode, is_thumb: bool) -> Self {
+    fn from_owncode(oc: &OwnCode, is_thumb: bool, end_rva: i64) -> Self {
         CalleeInfo {
             argc: oc.argc,
             argc_stack: oc.argc_stack,
@@ -242,6 +267,13 @@ impl CalleeInfo {
             stack_ptr: oc.stack_ptr.clone(),
             is_thumb,
             consume: oc.rbw_regs.iter().copied().collect(),
+            end_rva,
+            width_shape: oc.width_shape.clone(),
+            cfg_width: oc.cfg_width.clone(),
+            transfer_width: BTreeMap::new(),
+            call_edge_record: oc.call_edge_record.clone(),
+            indirect_transfer: BTreeMap::new(),
+            call_edge_resolved: Vec::new(),
         }
     }
 }
@@ -256,6 +288,114 @@ fn sorted(v: &BTreeSet<u8>) -> Vec<u8> {
 
 fn is_prefix(s: &BTreeSet<u8>, k: u8) -> bool {
     s.len() == k as usize && s.iter().enumerate().all(|(i, r)| *r == i as u8)
+}
+
+/// Transfer width facts for one internal call edge (cycle 113,
+/// P76 record-only).  `origin[j]` is the wrapper argument slot
+/// forwarded unchanged into callee slot `j` (call_arg_origin);
+/// `ret_pass` is the CFG return-passthrough verdict for this
+/// edge.  Returns (fact, hops) pairs; fact strings carry the
+/// immediate callee RVA as provenance.  Slot-attributed facts
+/// (argument-pair / return-pair cfg facts, direct or already
+/// transferred into the callee) propagate only under the
+/// matching identity condition; body idioms propagate with an
+/// edge class and stay slot-unattributed.  Nonaligned and
+/// partial argument-pair records do not re-propagate.
+fn edge_transfer_facts(
+    callee_cfg: &[String],
+    callee_body: &[String],
+    callee_transfer: &BTreeMap<String, u8>,
+    origin: &[Option<u8>],
+    ret_pass: bool,
+    trva: i64,
+) -> Vec<(String, u8)> {
+    // (base fact, hops from callee) for slot facts and body
+    // idioms, direct (hops 0) and transferred into the callee.
+    let mut arg_facts: Vec<(usize, String, u8)> = Vec::new(); // (pos, kind, hops)
+    let mut ret_facts: Vec<(String, u8)> = Vec::new();
+    let mut body_facts: Vec<(String, u8)> = Vec::new(); // (idiom, hops)
+    let mut note_cfg = |fact: &str, hops: u8| {
+        for pos in [0usize, 2] {
+            for kind in ["double", "int64", "cmp64"] {
+                if fact == format!("arg{pos}-pair-{kind}") {
+                    arg_facts.push((pos, kind.to_string(), hops));
+                }
+            }
+        }
+        if matches!(fact, "ret-pair" | "ret-pair-int64" | "ret-pair-buffer") {
+            ret_facts.push((fact.to_string(), hops));
+        }
+    };
+    for f in callee_cfg {
+        note_cfg(f, 0);
+    }
+    for d in callee_body {
+        body_facts.push((d.replace(':', "-"), 0));
+    }
+    for (fact, hops) in callee_transfer {
+        let Some((base, _prov)) = fact.rsplit_once("@x") else {
+            continue;
+        };
+        if let Some(idiom) = base
+            .strip_prefix("body-")
+            .and_then(|b| b.rsplit_once(":via-").map(|(i, _)| i))
+        {
+            body_facts.push((idiom.to_string(), *hops));
+        } else {
+            note_cfg(base, *hops);
+        }
+    }
+    let org = |j: usize| origin.get(j).copied().flatten();
+    // Structural pair forwarding on this edge, independent of
+    // whether the callee carries a slot fact for the pair.
+    let mut pair_forwarded = [0usize, 2].iter().any(|&j| {
+        matches!((org(j), org(j + 1)), (Some(o), Some(o2)) if o2 == o + 1 && o % 2 == 0)
+    });
+    let mut out: Vec<(String, u8)> = Vec::new();
+    for (pos, kind, hops) in &arg_facts {
+        let (lo, hi) = (org(*pos), org(pos + 1));
+        match (lo, hi) {
+            (Some(o), Some(o2)) if o2 == o + 1 => {
+                pair_forwarded = true;
+                if o == 0 || o == 2 {
+                    out.push((
+                        format!("arg{o}-pair-{kind}@x{trva:x}"),
+                        hops + 1,
+                    ));
+                } else {
+                    out.push((
+                        format!("arg{o}-pair-{kind}-nonaligned@x{trva:x}"),
+                        hops + 1,
+                    ));
+                }
+            }
+            (Some(o), _) | (_, Some(o)) => {
+                out.push((
+                    format!("partial-arg{pos}-pair-{kind}-o{o}@x{trva:x}"),
+                    hops + 1,
+                ));
+            }
+            _ => {}
+        }
+    }
+    if ret_pass {
+        for (fact, hops) in &ret_facts {
+            out.push((format!("{fact}@x{trva:x}"), hops + 1));
+        }
+    }
+    let via = match (ret_pass, pair_forwarded) {
+        (true, true) => "ret-argpair",
+        (true, false) => "ret",
+        (false, true) => "argpair",
+        (false, false) => "call",
+    };
+    for (idiom, hops) in &body_facts {
+        out.push((
+            format!("body-{idiom}:via-{via}@x{trva:x}"),
+            hops + 1,
+        ));
+    }
+    out
 }
 
 /// `analyze_module(name, pe_bytes, global_va_map)`.
@@ -301,6 +441,11 @@ pub fn analyze_module_pe(
 
     // --- per-start sweep + thunk map ---
     let mut thunk_map: BTreeMap<i64, (String, String)> = BTreeMap::new();
+    // Terminal ordinal per thunk start (cycle 121): the IAT
+    // ordinal for ordinal imports, -1 for name imports.
+    // thunk_map itself keeps its (dll, key) shape for its
+    // existing consumers.
+    let mut thunk_ord_map: BTreeMap<i64, i64> = BTreeMap::new();
     let mut rbw_by_start: HashMap<i64, RbwInfo> = HashMap::new();
     let mut callee_info: HashMap<i64, CalleeInfo> = HashMap::new();
     for start in &sorted_starts {
@@ -321,7 +466,7 @@ pub fn analyze_module_pe(
                 consume: set(&oc0.rbw_regs),
             },
         );
-        callee_info.insert(start, CalleeInfo::from_owncode(&oc0, is_thumb));
+        callee_info.insert(start, CalleeInfo::from_owncode(&oc0, is_thumb, end as i64));
         if oc0.is_thunk && oc0.thunk_kind == "iat" {
             if let Some(off) = pe.rva_to_offset(start as u32) {
                 let code = &pe_bytes[off..(off + 32).min(pe_bytes.len())];
@@ -339,6 +484,10 @@ pub fn analyze_module_pe(
                                 _ => format!("Ordinal_{}", ordinal.unwrap_or(0)),
                             };
                             thunk_map.insert(start, (dll.clone(), key));
+                            thunk_ord_map.insert(
+                                start,
+                                ordinal.map(|o| o as i64).unwrap_or(-1),
+                            );
                         }
                         break;
                     }
@@ -476,6 +625,368 @@ pub fn analyze_module_pe(
         }
     }
 
+    // --- transfer-width fixpoint (cycle 113, P76 record-only) ---
+    // Same edge gate as transfer-deref.  Return passthrough is
+    // decoded lazily, only for wrappers calling a width-shaped
+    // callee, and cached per start.  Facts keep the minimum
+    // hop count per (fact, immediate callee) so the same
+    // original evidence is one vote however many paths reach it.
+    {
+        let mut pass_cache: HashMap<i64, BTreeSet<u32>> = HashMap::new();
+        for _round in 0..64 {
+            let mut changed = false;
+            let mut starts: Vec<i64> = callee_info.keys().copied().collect();
+            starts.sort_unstable();
+            for start in starts {
+                let (calls, origins) = {
+                    let info = &callee_info[&start];
+                    (info.calls.clone(), info.call_arg_origin.clone())
+                };
+                let mut additions: Vec<(String, u8)> = Vec::new();
+                for (ci, (tgt_va, _live)) in calls.iter().enumerate() {
+                    let tgt_va = match tgt_va {
+                        Some(v) => *v,
+                        None => continue,
+                    };
+                    let trva = (tgt_va - image_base) & !1;
+                    if trva == start || ci >= origins.len() {
+                        continue;
+                    }
+                    if origins[ci].0 != Some(tgt_va) {
+                        continue;
+                    }
+                    let (cfg, body, transfer) = match callee_info.get(&trva) {
+                        Some(t)
+                            if t.saw_return
+                                && !t.is_thunk
+                                && !t.is_tailcall_alias
+                                && (!t.cfg_width.is_empty()
+                                    || !t.width_shape.is_empty()
+                                    || !t.transfer_width.is_empty()) =>
+                        {
+                            (
+                                t.cfg_width.clone(),
+                                t.width_shape.clone(),
+                                t.transfer_width.clone(),
+                            )
+                        }
+                        _ => continue,
+                    };
+                    let pass_targets = pass_cache.entry(start).or_insert_with(|| {
+                        let info = &callee_info[&start];
+                        if info.is_thumb {
+                            return BTreeSet::new();
+                        }
+                        let size = (info.end_rva - start).min(8192);
+                        if size <= 0 {
+                            return BTreeSet::new();
+                        }
+                        let off = match pe.rva_to_offset(start as u32) {
+                            Some(o) if o < pe_bytes.len() => o,
+                            _ => return BTreeSet::new(),
+                        };
+                        let code = &pe_bytes
+                            [off..(off + size as usize).min(pe_bytes.len())];
+                        let decoded = disasm_arm(
+                            code,
+                            pe.image_base.wrapping_add(start as u32),
+                        );
+                        crate::cfg_width::ret_passthrough_targets(
+                            &decoded, false,
+                        )
+                    });
+                    let ret_pass =
+                        pass_targets.contains(&(tgt_va as u32 & !1));
+                    additions.extend(edge_transfer_facts(
+                        &cfg,
+                        &body,
+                        &transfer,
+                        &origins[ci].1,
+                        ret_pass,
+                        trva,
+                    ));
+                }
+                if additions.is_empty() {
+                    continue;
+                }
+                let slot = &mut callee_info
+                    .get_mut(&start)
+                    .unwrap()
+                    .transfer_width;
+                for (fact, hops) in additions {
+                    if hops > 16 {
+                        continue;
+                    }
+                    match slot.get(&fact) {
+                        Some(&h) if h <= hops => {}
+                        _ => {
+                            slot.insert(fact, hops);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    // --- indirect-transfer attribution fixpoint (cycle 119,
+    // record-only) ---
+    // Terminal edges are direct calls to an IAT thunk (thunk_map
+    // or inline resolution) and indirect calls whose target
+    // register was loaded from an IAT slot (exact iat_map hit).
+    // Internal edges use the same gate as transfer-deref
+    // (saw_return, non-thunk, non-tailcall-alias).  Facts carry
+    // the terminal identity (dll, key) and the forwarded
+    // argument position under argument-origin identity, plus
+    // return-passthrough facts under the CFG condition.  The
+    // same (dll, key, terminal_pos, pos) keeps the minimum hop
+    // count: one original evidence is one vote however many
+    // paths reach it.  No type decision reads this.
+    {
+        #[derive(Clone)]
+        enum Edge {
+            Internal(i64, i64), // (trva, tgt_va), gate passed
+            Terminal(String, String, i64, &'static str, Option<i64>),
+            Other,
+        }
+        // Resolve every call edge once, deterministically.
+        let mut starts: Vec<i64> = callee_info.keys().copied().collect();
+        starts.sort_unstable();
+        let mut edges_by_start: HashMap<i64, Vec<Edge>> = HashMap::new();
+        for start in &starts {
+            let info = &callee_info[start];
+            let mut edges: Vec<Edge> = Vec::new();
+            let mut resolved: Vec<String> = Vec::new();
+            for (ci, (tgt_va, _origin)) in info.call_arg_origin.iter().enumerate() {
+                let rec = info
+                    .call_edge_record
+                    .get(ci)
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                if let Some(rest) = rec.strip_prefix("indirect:") {
+                    let parts: Vec<&str> = rest.split(':').collect();
+                    let origin = parts.first().copied().unwrap_or("other");
+                    let slot_va: i64 =
+                        parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(-1);
+                    let hit = if slot_va >= 0 {
+                        iat_map.get(&(slot_va - image_base))
+                    } else {
+                        None
+                    };
+                    match hit {
+                        Some((dll, nm, ordinal)) => {
+                            let key = match nm {
+                                Some(n) if !n.is_empty() => n.clone(),
+                                _ => format!("Ordinal_{}", ordinal.unwrap_or(0)),
+                            };
+                            resolved.push(format!("iat|{dll}|{key}"));
+                            edges.push(Edge::Terminal(
+                                dll.clone(),
+                                key,
+                                ordinal.map(|o| o as i64).unwrap_or(-1),
+                                "iat",
+                                None,
+                            ));
+                        }
+                        None => {
+                            if slot_va >= 0 {
+                                resolved.push(format!("indirect-slotmiss|{origin}"));
+                            } else {
+                                resolved.push(format!("indirect|{origin}"));
+                            }
+                            edges.push(Edge::Other);
+                        }
+                    }
+                    continue;
+                }
+                match tgt_va {
+                    None => {
+                        resolved.push("direct-unresolved".into());
+                        edges.push(Edge::Other);
+                    }
+                    Some(tgt_va) => {
+                        let trva = (tgt_va - image_base) & !1;
+                        if let Some((dll, key)) = thunk_map.get(&trva) {
+                            resolved.push(format!("thunk|{dll}|{key}"));
+                            edges.push(Edge::Terminal(
+                                dll.clone(),
+                                key.clone(),
+                                thunk_ord_map.get(&trva).copied().unwrap_or(-1),
+                                "thunk",
+                                Some(*tgt_va),
+                            ));
+                        } else if let Some((dll, key, ord)) =
+                            resolve_iat_thunk_target(pe, pe_bytes, trva, &iat_map)
+                        {
+                            resolved.push(format!("thunk|{dll}|{key}"));
+                            edges.push(Edge::Terminal(
+                                dll,
+                                key,
+                                ord,
+                                "thunk",
+                                Some(*tgt_va),
+                            ));
+                        } else {
+                            match callee_info.get(&trva) {
+                                Some(t)
+                                    if t.saw_return
+                                        && !t.is_thunk
+                                        && !t.is_tailcall_alias =>
+                                {
+                                    resolved.push("internal".into());
+                                    edges.push(Edge::Internal(trva, *tgt_va));
+                                }
+                                Some(_) => {
+                                    resolved.push("internal-nogate".into());
+                                    edges.push(Edge::Other);
+                                }
+                                None => {
+                                    resolved.push("direct-other".into());
+                                    edges.push(Edge::Other);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            callee_info.get_mut(start).unwrap().call_edge_resolved = resolved;
+            edges_by_start.insert(*start, edges);
+        }
+        // Return-passthrough targets, decoded lazily per start
+        // that has a terminal-thunk or internal edge.
+        let mut pass_cache: HashMap<i64, BTreeSet<u32>> = HashMap::new();
+        let mut pass_targets = |start: i64,
+                                callee_info: &HashMap<i64, CalleeInfo>,
+                                pass_cache: &mut HashMap<i64, BTreeSet<u32>>|
+         -> BTreeSet<u32> {
+            pass_cache
+                .entry(start)
+                .or_insert_with(|| {
+                    let info = &callee_info[&start];
+                    if info.is_thumb {
+                        return BTreeSet::new();
+                    }
+                    let size = (info.end_rva - start).min(8192);
+                    if size <= 0 {
+                        return BTreeSet::new();
+                    }
+                    let off = match pe.rva_to_offset(start as u32) {
+                        Some(o) if o < pe_bytes.len() => o,
+                        _ => return BTreeSet::new(),
+                    };
+                    let code = &pe_bytes[off..(off + size as usize).min(pe_bytes.len())];
+                    let decoded =
+                        disasm_arm(code, pe.image_base.wrapping_add(start as u32));
+                    crate::cfg_width::ret_passthrough_targets(&decoded, false)
+                })
+                .clone()
+        };
+        for _round in 0..64 {
+            let mut changed = false;
+            for start in &starts {
+                let start = *start;
+                let edges = edges_by_start[&start].clone();
+                if edges.iter().all(|e| matches!(e, Edge::Other)) {
+                    continue;
+                }
+                let origins = callee_info[&start].call_arg_origin.clone();
+                let pass = pass_targets(start, &callee_info, &mut pass_cache);
+                let mut additions: Vec<((String, String, i64, i64, i64), (u8, String))> =
+                    Vec::new();
+                for (ci, edge) in edges.iter().enumerate() {
+                    let origin = match origins.get(ci) {
+                        Some((_, o)) => o,
+                        None => continue,
+                    };
+                    match edge {
+                        Edge::Other => {}
+                        Edge::Terminal(dll, key, ord, via, tgt_va) => {
+                            for (j, o) in origin.iter().enumerate() {
+                                if let Some(p) = o {
+                                    additions.push((
+                                        (
+                                            dll.clone(),
+                                            key.clone(),
+                                            *ord,
+                                            j as i64,
+                                            *p as i64,
+                                        ),
+                                        (1, via.to_string()),
+                                    ));
+                                }
+                            }
+                            if let Some(va) = tgt_va {
+                                if pass.contains(&(*va as u32 & !1)) {
+                                    additions.push((
+                                        (dll.clone(), key.clone(), *ord, -1, -1),
+                                        (1, via.to_string()),
+                                    ));
+                                }
+                            }
+                        }
+                        Edge::Internal(trva, tgt_va) => {
+                            if *trva == start {
+                                continue;
+                            }
+                            let callee_facts: Vec<_> = callee_info
+                                .get(trva)
+                                .map(|t| {
+                                    t.indirect_transfer
+                                        .iter()
+                                        .map(|(k, v)| (k.clone(), v.clone()))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let ret_pass = pass.contains(&(*tgt_va as u32 & !1));
+                            for ((dll, key, ord, tpos, cpos), (hops, via)) in callee_facts {
+                                if hops >= 8 {
+                                    continue;
+                                }
+                                if cpos < 0 {
+                                    if ret_pass {
+                                        additions.push((
+                                            (dll, key, ord, tpos, -1),
+                                            (hops + 1, via),
+                                        ));
+                                    }
+                                } else if (cpos as usize) < origin.len() {
+                                    if let Some(p) = origin[cpos as usize] {
+                                        additions.push((
+                                            (dll, key, ord, tpos, p as i64),
+                                            (hops + 1, via),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if additions.is_empty() {
+                    continue;
+                }
+                let slot = &mut callee_info.get_mut(&start).unwrap().indirect_transfer;
+                for (fact, (hops, via)) in additions {
+                    match slot.get(&fact) {
+                        Some(&(h, _)) if h <= hops => {}
+                        _ => {
+                            if slot.len() >= 1024 && !slot.contains_key(&fact) {
+                                continue;
+                            }
+                            slot.insert(fact, (hops, via));
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
     // --- own-code evidence per export ---
     let mut owncode: Vec<(String, OwnCode)> = Vec::new();
     let mut owncode_idx: HashMap<String, usize> = HashMap::new();
@@ -502,6 +1013,26 @@ pub fn analyze_module_pe(
                 .filter(|d| !direct_detail.contains(d))
                 .cloned()
                 .collect();
+            oc.transfer_width = info
+                .transfer_width
+                .iter()
+                .map(|(fact, hops)| format!("{fact}h{hops}"))
+                .collect();
+            oc.indirect_transfer = info
+                .indirect_transfer
+                .iter()
+                .map(|((dll, key, ord, tpos, pos), (hops, via))| {
+                    let pos_s = if *pos < 0 {
+                        "ret".to_string()
+                    } else {
+                        pos.to_string()
+                    };
+                    format!("{dll}|{key}|{ord}|{tpos}|{pos_s}|{hops}|{via}")
+                })
+                .collect();
+            if info.call_edge_resolved.len() == oc.call_arg_origin.len() {
+                oc.call_edge_resolved = info.call_edge_resolved.clone();
+            }
         }
         let key = export_key(e);
         match owncode_idx.get(&key) {
@@ -1342,7 +1873,7 @@ fn internal_callee_pass(
             _ => (next_start(sorted_starts, trva), caller_thumb),
         };
         let oc = scan_function_owncode(pe, pe_bytes, trva as u32, tgt_end as u32, tgt_thumb);
-        let got = CalleeInfo::from_owncode(&oc, tgt_thumb);
+        let got = CalleeInfo::from_owncode(&oc, tgt_thumb, tgt_end);
         callee_info.insert(trva, got.clone());
         got
     };
@@ -1656,7 +2187,7 @@ fn ic_chain(
                 };
                 let oc =
                     scan_function_owncode(pe, pe_bytes, nxt_rva as u32, tgt_end as u32, tgt_thumb);
-                let got = CalleeInfo::from_owncode(&oc, tgt_thumb);
+                let got = CalleeInfo::from_owncode(&oc, tgt_thumb, tgt_end);
                 callee_info.insert(nxt_rva, got.clone());
                 got
             }
@@ -1761,4 +2292,89 @@ fn ic_chain(
             ),
         ),
     ]))
+}
+
+#[cfg(test)]
+mod transfer_width_tests {
+    use super::*;
+
+    fn facts(
+        cfg: &[&str],
+        body: &[&str],
+        origin: &[Option<u8>],
+        ret_pass: bool,
+    ) -> Vec<(String, u8)> {
+        edge_transfer_facts(
+            &cfg.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            &body.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            &BTreeMap::new(),
+            origin,
+            ret_pass,
+            0x1234,
+        )
+    }
+
+    #[test]
+    fn arg_pair_identity_propagates() {
+        let f = facts(
+            &["arg0-pair-double"],
+            &[],
+            &[Some(2), Some(3), None, None],
+            false,
+        );
+        assert_eq!(f, vec![("arg2-pair-double@x1234".to_string(), 1)]);
+    }
+
+    #[test]
+    fn arg_pair_partial_and_nonaligned_separate() {
+        let f = facts(
+            &["arg0-pair-double"],
+            &[],
+            &[Some(0), None, None, None],
+            false,
+        );
+        assert_eq!(
+            f,
+            vec![("partial-arg0-pair-double-o0@x1234".to_string(), 1)]
+        );
+        let f = facts(
+            &["arg0-pair-int64"],
+            &[],
+            &[Some(1), Some(2), None, None],
+            false,
+        );
+        assert_eq!(
+            f,
+            vec![("arg1-pair-int64-nonaligned@x1234".to_string(), 1)]
+        );
+    }
+
+    #[test]
+    fn ret_pair_needs_passthrough() {
+        let f = facts(&["ret-pair"], &[], &[None; 4], false);
+        assert!(f.is_empty(), "{f:?}");
+        let f = facts(&["ret-pair"], &[], &[None; 4], true);
+        assert_eq!(f, vec![("ret-pair@x1234".to_string(), 1)]);
+    }
+
+    #[test]
+    fn body_idiom_via_class() {
+        let f = facts(
+            &[],
+            &["fp64:exp-mask"],
+            &[Some(0), Some(1), None, None],
+            false,
+        );
+        // Structural pair forwarding is recorded as the edge
+        // class; it is not slot attribution of the idiom.
+        assert_eq!(
+            f,
+            vec![("body-fp64-exp-mask:via-argpair@x1234".to_string(), 1)]
+        );
+        let f = facts(&[], &["fp64:exp-mask"], &[None; 4], true);
+        assert_eq!(
+            f,
+            vec![("body-fp64-exp-mask:via-ret@x1234".to_string(), 1)]
+        );
+    }
 }

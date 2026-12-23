@@ -334,6 +334,19 @@ pub fn owncode_json(oc: &OwnCode) -> Json {
         ),
         ("width_shape".into(), jarr_str(&oc.width_shape)),
         ("cfg_width".into(), jarr_str(&oc.cfg_width)),
+        ("transfer_width".into(), jarr_str(&oc.transfer_width)),
+        (
+            "call_edge_record".into(),
+            jarr_str(&oc.call_edge_record),
+        ),
+        (
+            "indirect_transfer".into(),
+            jarr_str(&oc.indirect_transfer),
+        ),
+        (
+            "call_edge_resolved".into(),
+            jarr_str(&oc.call_edge_resolved),
+        ),
         ("arg_atomic".into(), jarr_str(&oc.arg_atomic)),
         ("arg_branch_cond".into(), jarr_str(&oc.arg_branch_cond)),
         ("arg_deref_subidx".into(), jarr_u8(&oc.arg_deref_subidx)),
@@ -770,6 +783,127 @@ pub fn resolve_ordinal_key(
         Some(e) => fs(e, "key").unwrap_or(key).to_string(),
         None => key.to_string(),
     }
+}
+
+
+/// Terminal body-evidence fragments for the indirect-transfer
+/// gate (proof catalog P78, cycles 119/121): the terminal
+/// declaration's own-code deref / scalar-arith positions.
+#[derive(Debug, Clone, Default)]
+pub struct IndirectTerminal {
+    pub arg_deref: BTreeSet<i64>,
+    pub arg_deref_transfer: BTreeSet<i64>,
+    pub arg_deref_subidx: BTreeSet<i64>,
+    pub arg_arith: BTreeSet<i64>,
+}
+
+/// Indirect-transfer two-evidence gate predicate (P78): the
+/// positions of one declaration whose declared type is DWORD
+/// but which carry (a) attributed direct deref evidence from a
+/// terminal body reached by forwarding this argument unchanged
+/// through direct-thunk / indirect-IAT edges and internal
+/// wrapper chains, and (b) independent weak caller setup
+/// (loaded / forwarded), with no scalar veto tag, no strong
+/// pointer tag, and no terminal scalar-arith conflict.
+///
+/// This is the engine-side form of the cycle-119 census
+/// predicate, with identical inputs (final declared parameter
+/// types, sig_evidence tags, indirect-transfer facts, terminal
+/// body fragments) and identical tag classes, so the census
+/// and the gate can be checked for exact set equivalence over
+/// the whole population (cycle 121).  `terminal` resolves a
+/// fact's (dll, key, ordinal) to the terminal fragments; the
+/// ordinal is the IAT ordinal for ordinal imports and -1 for
+/// name imports, whose terminal ordinal is resolved against
+/// the terminal module's export table by the caller.  One
+/// original evidence is one vote: attribution is a per-position
+/// class set, however many facts reach it.  Record-only until
+/// a consumption decision connects it; no type decision reads
+/// this yet.
+pub fn indirect_transfer_gate_positions(
+    param_types: &[String],
+    evidence: &[String],
+    facts: &[String],
+    terminal: &dyn Fn(&str, &str, i64) -> Option<IndirectTerminal>,
+) -> Vec<i64> {
+    // Per-position attribution classes from the facts.
+    let mut deref_direct: BTreeSet<i64> = BTreeSet::new();
+    let mut scalar_conflict: BTreeSet<i64> = BTreeSet::new();
+    for fact in facts {
+        let parts: Vec<&str> = fact.split('|').collect();
+        if parts.len() != 7 {
+            continue;
+        }
+        let (dll, key) = (parts[0], parts[1]);
+        let ord: i64 = parts[2].parse().unwrap_or(-1);
+        let tpos: i64 = match parts[3].parse() {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if parts[4] == "ret" {
+            continue;
+        }
+        let pos: i64 = match parts[4].parse() {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let Some(term) = terminal(dll, key, ord) else {
+            continue;
+        };
+        if term.arg_deref.contains(&tpos)
+            && !term.arg_deref_transfer.contains(&tpos)
+            && !term.arg_deref_subidx.contains(&tpos)
+        {
+            deref_direct.insert(pos);
+        }
+        if term.arg_arith.contains(&tpos) {
+            scalar_conflict.insert(pos);
+        }
+    }
+    let mut out = Vec::new();
+    for (pos, ty) in param_types.iter().enumerate() {
+        let pos = pos as i64;
+        if ty != "DWORD"
+            || !deref_direct.contains(&pos)
+            || scalar_conflict.contains(&pos)
+        {
+            continue;
+        }
+        let prefix = format!("arg{pos}:");
+        let tags: Vec<&str> = evidence
+            .iter()
+            .filter_map(|e| e.strip_prefix(&prefix))
+            .collect();
+        let weak_setup = tags
+            .iter()
+            .any(|t| t.starts_with("setup-loaded") || t.starts_with("setup-fwd"));
+        let scalar_veto = tags.iter().any(|t| {
+            t.starts_with("arith")
+                || t.starts_with("branch-")
+                || t.starts_with("const-shape")
+                || t.starts_with("consts-")
+                || t.starts_with("bool-consts")
+                || t.starts_with("boolgen-")
+                || t.starts_with("width-")
+        });
+        let strong_ptr = tags.iter().any(|t| {
+            t.starts_with("deref-size")
+                || t.starts_with("deref-offsets")
+                || t.starts_with("deref-transfer")
+                || t.starts_with("setup-stack-addr")
+                || t.starts_with("setup-literal")
+                || t.starts_with("string-type-")
+                || t.starts_with("pointer-type-")
+                || t.starts_with("scalar-out-")
+                || *t == "called"
+                || (t.starts_with("psl-marshal-")
+                    && (t.contains("ptr") || t.contains("buffer")))
+        });
+        if weak_setup && !scalar_veto && !strong_ptr {
+            out.push(pos);
+        }
+    }
+    out
 }
 
 /// `_CALLSITE_MODE_VARIADIC_RX`: printf|scanf|snprintf|wsprintf|dbgprint (i)
@@ -2913,6 +3047,108 @@ pub fn parse_forwarder(
     Some((dll, fs(e, "key")?.to_string()))
 }
 
+/// Forwarder identity classes (cycle 110): declarations linked
+/// by a resolved PE forwarder string are the same implementation
+/// reached under different import names, so caller evidence
+/// targeting any member is evidence about every member.  Before
+/// this pooling, `infer_one` saw only the sites importing the
+/// target declaration directly, and the forwarder pass then
+/// cloned the target entry over the forwarder entry, discarding
+/// every site that imported through the forwarder name (23
+/// declarations with evidence-tag sites 0 but 1,135 real sites
+/// in the cycle-109 measurement; 41 identity groups lose
+/// 1,429 sites in total).  Identity comes only from the
+/// device's own export-directory forwarder strings
+/// (`parse_forwarder`); no name semantics or built-in table.
+/// Classes are returned with members sorted and classes sorted
+/// by first member, so pooling order is deterministic and
+/// reproducible from the image alone.  Singleton declarations
+/// are omitted.
+pub fn forwarder_identity_classes(
+    analyses: &[Json],
+) -> Vec<Vec<(String, String)>> {
+    let mut by_dll_key: HashMap<(String, String), &Json> = HashMap::new();
+    let mut by_dll_ord: HashMap<(String, i64), &Json> = HashMap::new();
+    for a in analyses {
+        let mod_name = fs(a, "module").unwrap_or("").to_string();
+        for e in farr(a, "exports") {
+            by_dll_key.insert(
+                (mod_name.clone(), fs(e, "key").unwrap_or("").to_string()),
+                e,
+            );
+            if let Some(ord) = fi(e, "ordinal") {
+                by_dll_ord.insert((mod_name.clone(), ord), e);
+            }
+        }
+    }
+    // Union-find with the lexicographically smaller root kept,
+    // so the grouping does not depend on hash iteration order.
+    let mut parent: BTreeMap<(String, String), (String, String)> =
+        BTreeMap::new();
+    fn find(
+        parent: &mut BTreeMap<(String, String), (String, String)>,
+        mut x: (String, String),
+    ) -> (String, String) {
+        let mut path = Vec::new();
+        loop {
+            let p = parent.get(&x).cloned().unwrap_or_else(|| x.clone());
+            if p == x {
+                break;
+            }
+            path.push(x.clone());
+            x = p;
+        }
+        for node in path {
+            parent.insert(node, x.clone());
+        }
+        x
+    }
+    for a in analyses {
+        let mod_name = fs(a, "module").unwrap_or("").to_string();
+        for e in farr(a, "exports") {
+            let fwd = match fs(e, "forwarder") {
+                Some(v) if !v.is_empty() => v,
+                _ => continue,
+            };
+            let Some(target) = parse_forwarder(fwd, &by_dll_key, &by_dll_ord)
+            else {
+                continue;
+            };
+            let here = (mod_name.clone(), fs(e, "key").unwrap_or("").to_string());
+            if here == target {
+                continue;
+            }
+            for node in [&here, &target] {
+                parent.entry(node.clone()).or_insert_with(|| node.clone());
+            }
+            let ra = find(&mut parent, here);
+            let rb = find(&mut parent, target);
+            if ra != rb {
+                let (keep, drop) = if ra < rb { (ra, rb) } else { (rb, ra) };
+                parent.insert(drop, keep);
+            }
+        }
+    }
+    let nodes: Vec<(String, String)> = parent.keys().cloned().collect();
+    let mut classes: BTreeMap<(String, String), Vec<(String, String)>> =
+        BTreeMap::new();
+    for node in nodes {
+        let root = find(&mut parent, node.clone());
+        classes.entry(root).or_default().push(node);
+    }
+    let mut out: Vec<Vec<(String, String)>> = classes
+        .into_values()
+        .filter(|members| members.len() > 1)
+        .map(|mut members| {
+            members.sort();
+            members.dedup();
+            members
+        })
+        .collect();
+    out.sort();
+    out
+}
+
 fn single_site_strong_for(sites: &[SiteRef], pt_k: i64, own_argc: i64) -> bool {
     let arg_sites: Vec<&Json> =
         sites.iter().map(|s| s.site).filter(|s| fi(s, "argc").is_some()).collect();
@@ -5014,6 +5250,38 @@ fn infer_signatures_renamed(
                 caller_module,
                 caller_nand: is_nand_caller(caller_module),
             });
+        }
+    }
+    // Forwarder identity pooling (cycle 110): sites importing
+    // through a forwarder name are evidence about the target
+    // implementation and vice versa, so every member of a
+    // forwarder identity class sees the class-wide site list.
+    // Each original site targets exactly one member, so pooling
+    // counts it once per declaration (never twice inside one
+    // declaration).  This is a cross-entry (twin-family)
+    // transfer, so it is disabled with the twin source masked,
+    // exactly like the forwarder clone pass below; with the
+    // callsites source masked the site lists are empty and
+    // pooling is a no-op.
+    if !loso_twin {
+        for class in forwarder_identity_classes(analyses) {
+            let pooled: Vec<SiteRef> = class
+                .iter()
+                .flat_map(|member| {
+                    sites_by_target
+                        .get(member)
+                        .map(|v| v.as_slice())
+                        .unwrap_or(&[])
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            if pooled.is_empty() {
+                continue;
+            }
+            for member in class {
+                sites_by_target.insert(member, pooled.clone());
+            }
         }
     }
     // Consumer behavior classes per export from its own
@@ -7764,5 +8032,134 @@ mod rename_patch_tests {
         assert_eq!(stripped[0].get("exports").unwrap().as_arr().unwrap()[0]
             .get("key")
             .and_then(|v| v.as_str()), Some("#5"));
+    }
+}
+
+#[cfg(test)]
+mod forwarder_identity_tests {
+    use super::*;
+
+    fn module(name: &str, exports: Vec<Json>) -> Json {
+        obj(vec![
+            ("module", Json::str(name)),
+            ("exports", Json::Arr(exports)),
+            ("owncode", obj(vec![])),
+            ("callsites", Json::Arr(vec![])),
+            ("thunk_map", obj(vec![])),
+        ])
+    }
+
+    fn export(key: &str, ordinal: i64, forwarder: Option<&str>) -> Json {
+        obj(vec![
+            ("key", Json::str(key)),
+            ("ordinal", Json::int(ordinal)),
+            ("name", Json::str(key)),
+            (
+                "forwarder",
+                forwarder.map(Json::str).unwrap_or(Json::Null),
+            ),
+        ])
+    }
+
+    #[test]
+    fn identity_classes_group_forwarders_with_target() {
+        // Two forwarders (ordinal form and name form) onto one
+        // target, one unresolved forwarder, one plain export.
+        let analyses = vec![
+            module(
+                "a.dll",
+                vec![
+                    export("Foo", 1, Some("B.#7")),
+                    export("Bar", 2, Some("B.Baz")),
+                    export("Lost", 3, Some("B.#99")),
+                    export("Plain", 4, None),
+                ],
+            ),
+            module(
+                "b.dll",
+                vec![export("Baz", 7, None), export("Other", 8, None)],
+            ),
+            module("k.a.dll", vec![export("Foo", 1, Some("B.#7"))]),
+        ];
+        let classes = forwarder_identity_classes(&analyses);
+        assert_eq!(
+            classes,
+            vec![vec![
+                ("a.dll".to_string(), "Bar".to_string()),
+                ("a.dll".to_string(), "Foo".to_string()),
+                ("b.dll".to_string(), "Baz".to_string()),
+                ("k.a.dll".to_string(), "Foo".to_string()),
+            ]]
+        );
+    }
+
+    #[test]
+    fn identity_classes_empty_without_forwarders() {
+        let analyses = vec![module("a.dll", vec![export("Foo", 1, None)])];
+        assert!(forwarder_identity_classes(&analyses).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod indirect_gate_tests {
+    use super::*;
+
+    fn terminal(deref: &[i64], transfer: &[i64], arith: &[i64]) -> IndirectTerminal {
+        IndirectTerminal {
+            arg_deref: deref.iter().copied().collect(),
+            arg_deref_transfer: transfer.iter().copied().collect(),
+            arg_deref_subidx: BTreeSet::new(),
+            arg_arith: arith.iter().copied().collect(),
+        }
+    }
+
+    #[test]
+    fn gate_fires_on_two_evidence_dword() {
+        let types = vec!["DWORD".to_string(), "DWORD".to_string()];
+        let ev = vec!["arg0:setup-loaded-1".to_string()];
+        let facts = vec!["term.dll|Ordinal_7|7|0|0|2|thunk".to_string()];
+        let got = indirect_transfer_gate_positions(&types, &ev, &facts, &|dll, key, ord| {
+            assert_eq!((dll, key, ord), ("term.dll", "Ordinal_7", 7));
+            Some(terminal(&[0], &[], &[]))
+        });
+        assert_eq!(got, vec![0]);
+    }
+
+    #[test]
+    fn gate_abstains_without_second_evidence_or_with_veto() {
+        let types = vec!["DWORD".to_string()];
+        let facts = vec!["term.dll|Named|-1|0|0|1|iat".to_string()];
+        // No weak setup tag: attribution alone never fires.
+        let got = indirect_transfer_gate_positions(&types, &[], &facts, &|_, _, ord| {
+            assert_eq!(ord, -1);
+            Some(terminal(&[0], &[], &[]))
+        });
+        assert!(got.is_empty());
+        // Scalar veto tag blocks.
+        let ev = vec![
+            "arg0:setup-fwd-1".to_string(),
+            "arg0:arith-mask".to_string(),
+        ];
+        let got = indirect_transfer_gate_positions(&types, &ev, &facts, &|_, _, _| {
+            Some(terminal(&[0], &[], &[]))
+        });
+        assert!(got.is_empty());
+        // Terminal scalar-arith conflict blocks.
+        let ev = vec!["arg0:setup-fwd-1".to_string()];
+        let got = indirect_transfer_gate_positions(&types, &ev, &facts, &|_, _, _| {
+            Some(terminal(&[0], &[], &[0]))
+        });
+        assert!(got.is_empty());
+        // Transfer-only deref is not direct evidence.
+        let got = indirect_transfer_gate_positions(&types, &ev, &facts, &|_, _, _| {
+            Some(terminal(&[0], &[0], &[]))
+        });
+        assert!(got.is_empty());
+        // Already-pointer declaration is not a candidate.
+        let types = vec!["LPVOID".to_string()];
+        let got = indirect_transfer_gate_positions(&types, &ev, &facts, &|_, _, _| {
+            Some(terminal(&[0], &[], &[]))
+        });
+        assert!(got.is_empty());
     }
 }

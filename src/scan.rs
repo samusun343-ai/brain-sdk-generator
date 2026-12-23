@@ -162,6 +162,48 @@ pub struct OwnCode {
     /// CFG width facts (cfg_width::cfg_width_facts): return-pair
     /// all-paths production and argument-pair idiom provenance.
     pub cfg_width: Vec<String>,
+    /// Transfer width facts (cycle 113, P76 record-only):
+    /// width shapes of internal callees attributed to this
+    /// wrapper under argument-origin identity (argument pairs)
+    /// or return passthrough (return pair), as
+    /// "{fact}@x{callee_rva:x}h{hops}" strings.  Body idioms
+    /// carry a ":via-{argpair,ret,call}" edge class and are
+    /// slot-unattributed.  Filled by the analyze_module
+    /// transfer-width fixpoint; no type decision reads this.
+    pub transfer_width: Vec<String>,
+    /// Per-call edge record (cycle 119, record-only), same
+    /// order and length as call_arg_origin: "direct" (target
+    /// VA in call_arg_origin), "direct-unresolved" (immediate
+    /// target outside the image), or
+    /// "indirect:{origin}:{slot_va}:{tgt_reg}:{tgt_const}"
+    /// with -1 for absent values.  slot_va is the in-image VA
+    /// the target register was loaded from through a
+    /// pc-literal/constant base (the IAT-slot shape); identity
+    /// resolution against the module IAT happens in
+    /// analyze_module.  No type decision reads this.
+    pub call_edge_record: Vec<String>,
+    /// Indirect-transfer attribution facts (cycle 119,
+    /// record-only; cycle 121 adds the terminal ordinal):
+    /// "{dll}|{key}|{ord}|{terminal_pos}|{pos}|{hops}|{via}"
+    /// with ord=-1 for name imports (terminal ordinal then
+    /// resolved against the terminal module's export table).
+    /// meaning this declaration's argument pos (or "ret" for a
+    /// return-passthrough) is forwarded, through direct-thunk /
+    /// indirect-IAT edges and internal wrapper chains under
+    /// argument-origin identity, to dll!key's argument
+    /// terminal_pos (or its return).  Filled by the
+    /// analyze_module indirect-transfer fixpoint; the same
+    /// (dll, key, ord, terminal_pos, pos) keeps the minimum hop
+    /// count so one original evidence is one vote.  No type
+    /// decision reads this.
+    pub indirect_transfer: Vec<String>,
+    /// Per-call resolved edge classes (cycle 119, record-only),
+    /// same order and length as call_arg_origin:
+    /// "internal", "internal-nogate", "thunk|{dll}|{key}",
+    /// "iat|{dll}|{key}", "direct-other", "direct-unresolved",
+    /// "indirect|{origin}", "indirect-slotmiss|{origin}".
+    /// Filled by analyze_module; no type decision reads this.
+    pub call_edge_resolved: Vec<String>,
 }
 
 fn image_end_va(pe: &PEFile) -> i64 {
@@ -654,6 +696,7 @@ fn scan_body(
     let mut call_const_regs: Vec<(Option<i64>, Vec<u8>)> = Vec::new();
     let mut call_synth_addr_regs: Vec<(Option<i64>, Vec<u8>)> = Vec::new();
     let mut call_arg_origin: Vec<(Option<i64>, Vec<Option<u8>>)> = Vec::new();
+    let mut call_edge_record: Vec<String> = Vec::new();
     let mut call_synth_addr_bases: Vec<(Option<i64>, Vec<(u8, i64)>)> = Vec::new();
     let mut call_stack_stores: Vec<(Option<i64>, Vec<(i64, String, Option<i64>)>)> = Vec::new();
     let mut synth_ptr_base: HashMap<u8, i64> = HashMap::new();
@@ -669,6 +712,9 @@ fn scan_body(
     let mut saw_tailcall = false;
     let mut known_const: HashMap<u8, i64> = HashMap::new();
     let mut reg_origin: HashMap<u8, String> = HashMap::new();
+    // Cycle 119 record-only: register -> in-image VA it was
+    // loaded from through a constant base (IAT-slot shape).
+    let mut reg_iat_slot: HashMap<u8, i64> = HashMap::new();
     let mut spill_slots: HashMap<i64, u8> = HashMap::new();
     let mut spill_insn_idx: Option<usize> = None;
     let mut fp_base: Option<i64> = None;
@@ -916,6 +962,7 @@ fn scan_body(
         // Known constants / origins.
         let mut const_set: HashSet<u8> = HashSet::new();
         let mut origin_set: HashSet<u8> = HashSet::new();
+        let mut slot_set: HashSet<u8> = HashSet::new();
         if mnemonic == "ldr" && op_str.contains("[pc") {
             let dnum = dest_reg("ldr", op_str).and_then(reg_num);
             if let Some(dnum) = dnum {
@@ -961,6 +1008,27 @@ fn scan_body(
                     }
                 }
                 origin_set.insert(od);
+                // Cycle 119: word load through a constant
+                // in-image base records the loaded-from VA
+                // (IAT-slot shape).  Post-index loads read the
+                // base itself; register-offset loads are not a
+                // fixed slot.
+                if mnemonic == "ldr" && !two_reg_bracket(op_str) {
+                    if let Some(bv) = obn
+                        .and_then(|b| known_const.get(&b).copied())
+                        .map(|v| v & 0xFFFFFFFF)
+                    {
+                        if pe.image_base as i64 <= bv && bv < image_end_va(pe) {
+                            let off = if op_str.contains("],") {
+                                0
+                            } else {
+                                bracket_offset(op_str).unwrap_or(0)
+                            };
+                            reg_iat_slot.insert(od, bv + off);
+                            slot_set.insert(od);
+                        }
+                    }
+                }
             }
         } else if mnemonic == "mov" && op_str.contains('#') {
             let d = dest_reg(mnemonic, op_str).and_then(reg_num);
@@ -978,6 +1046,10 @@ fn scan_body(
                     reg_origin.insert(md, "other".into());
                 }
                 origin_set.insert(md);
+                if let Some(s) = reg_iat_slot.get(&ms).copied() {
+                    reg_iat_slot.insert(md, s);
+                    slot_set.insert(md);
+                }
             }
         } else if matches!(mnemonic, "movw" | "movt") && op_str.contains('#') {
             let d = dest_reg(mnemonic, op_str).and_then(reg_num);
@@ -1396,6 +1468,9 @@ fn scan_body(
                     if const_set.contains(r) { "const" } else { "other" }.into(),
                 );
             }
+            if !slot_set.contains(r) {
+                reg_iat_slot.remove(r);
+            }
         }
         written.extend(dests.iter().copied());
         written_all.extend(all_dests.iter().copied());
@@ -1754,6 +1829,7 @@ fn scan_body(
             }
             let is_indirect =
                 mnemonic == "bx" || (mnemonic == "blx" && parse_imm(op_str).is_none());
+            let mut edge_record: Option<String> = None;
             if is_indirect {
                 for r in &live_here {
                     indirect_call_live.insert(*r);
@@ -1781,6 +1857,15 @@ fn scan_body(
                         }
                     }
                 };
+                edge_record = Some(format!(
+                    "indirect:{}:{}:{}:{}",
+                    tgt_origin,
+                    tgt_reg
+                        .and_then(|r| reg_iat_slot.get(&r).copied())
+                        .unwrap_or(-1),
+                    tgt_reg.map(|r| r as i64).unwrap_or(-1),
+                    tgt_const.unwrap_or(-1)
+                ));
                 indirect_call_target_origins.push(tgt_origin);
             }
             let mut tgt_here: Option<i64> = None;
@@ -1820,6 +1905,13 @@ fn scan_body(
                 }
             }
             call_arg_origin.push((tgt_here, origin_here));
+            call_edge_record.push(edge_record.unwrap_or_else(|| {
+                if tgt_here.is_some() {
+                    "direct".into()
+                } else {
+                    "direct-unresolved".into()
+                }
+            }));
             let mut bases_here: Vec<(u8, i64)> = Vec::new();
             let mut synth_sorted: Vec<u8> = synth_ptr_regs.iter().copied().collect();
             synth_sorted.sort_unstable();
@@ -1849,6 +1941,7 @@ fn scan_body(
                 copy_sub.remove(&r);
                 synth_ptr_regs.remove(&r);
                 synth_ptr_base.remove(&r);
+                reg_iat_slot.remove(&r);
             }
             r0_last_kind = "call-result";
             r0_written_any = true;
@@ -1953,6 +2046,7 @@ fn scan_body(
     oc.call_const_regs = call_const_regs;
     oc.call_synth_addr_regs = call_synth_addr_regs;
     oc.call_arg_origin = call_arg_origin;
+    oc.call_edge_record = call_edge_record;
     oc.call_synth_addr_bases = call_synth_addr_bases;
     oc.call_stack_stores = call_stack_stores;
     oc.tail_b_target_va = tail_b_target_va;
@@ -2056,5 +2150,104 @@ fn mov_sp_dest(op: &str) -> Option<u8> {
         Some(dst)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod indirect_edge_tests {
+    use super::*;
+    use crate::pe::Section;
+
+    fn pe() -> PEFile {
+        PEFile {
+            machine: 0x1c0,
+            characteristics: 0,
+            timestamp: 0,
+            image_base: 0x10000,
+            entry_rva: 0,
+            subsystem: 0,
+            subsystem_major: 0,
+            subsystem_minor: 0,
+            image_major: 0,
+            image_minor: 0,
+            sections: vec![Section {
+                name: ".text".into(),
+                virtual_address: 0x1000,
+                virtual_size: 0x4000,
+                raw_size: 0x4000,
+                raw_offset: 0,
+                characteristics: 0,
+            }],
+            exports: Vec::new(),
+            export_base: 1,
+            export_dll_name: String::new(),
+            imports: Vec::new(),
+            has_resources: false,
+            has_debug: false,
+            data_directories: Vec::new(),
+        }
+    }
+
+    fn scan(words: &[u32], literal_at: usize, literal: u32) -> OwnCode {
+        let mut data = vec![0u8; 0x4000];
+        for (i, w) in words.iter().enumerate() {
+            data[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        data[literal_at..literal_at + 4]
+            .copy_from_slice(&literal.to_le_bytes());
+        scan_function_owncode(&pe(), &data, 0x1000, 0x1000 + 4 * words.len() as u32, false)
+    }
+
+    #[test]
+    fn iat_slot_indirect_edge_recorded() {
+        // ldr r3,[pc,#12]; ldr r3,[r3]; blx r3; bx lr
+        // literal at data offset 0x14 holds slot VA 0x12000.
+        let oc = scan(
+            &[0xE59F300C, 0xE5933000, 0xE12FFF33, 0xE12FFF1E],
+            0x14,
+            0x12000,
+        );
+        assert_eq!(oc.call_edge_record.len(), oc.call_arg_origin.len());
+        assert_eq!(
+            oc.call_edge_record,
+            vec!["indirect:pc_literal_deref:73728:3:-1".to_string()]
+        );
+    }
+
+    #[test]
+    fn iat_slot_survives_mov_copy() {
+        // ldr r3,[pc,#16]; ldr r3,[r3]; mov r2,r3; blx r2; bx lr
+        let oc = scan(
+            &[0xE59F3010, 0xE5933000, 0xE1A02003, 0xE12FFF32, 0xE12FFF1E],
+            0x18,
+            0x12004,
+        );
+        assert_eq!(
+            oc.call_edge_record,
+            vec!["indirect:pc_literal_deref:73732:2:-1".to_string()]
+        );
+    }
+
+    #[test]
+    fn iat_slot_cleared_by_overwrite() {
+        // ldr r3,[pc,#16]; ldr r3,[r3]; mov r3,#0; blx r3; bx lr
+        let oc = scan(
+            &[0xE59F3010, 0xE5933000, 0xE3A03000, 0xE12FFF33, 0xE12FFF1E],
+            0x18,
+            0x12000,
+        );
+        assert_eq!(oc.call_edge_record.len(), 1);
+        assert!(
+            oc.call_edge_record[0].contains(":-1:3:"),
+            "{:?}",
+            oc.call_edge_record
+        );
+    }
+
+    #[test]
+    fn direct_edge_recorded() {
+        // bl +0 (to next insn region, in image); bx lr
+        let oc = scan(&[0xEB000000, 0xE12FFF1E], 0x40, 0);
+        assert_eq!(oc.call_edge_record, vec!["direct".to_string()]);
     }
 }

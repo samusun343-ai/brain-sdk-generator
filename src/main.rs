@@ -296,6 +296,22 @@ fn main() {
         Some("infer-sig") => infer_sig(args.get(2).expect("emmc")),
         Some("callsites") => callsites(args.get(2).expect("emmc")),
         Some("format-census") => format_census(args.get(2).expect("emmc")),
+        Some("alloc-census") => alloc_census(args.get(2).expect("emmc")),
+        Some("transfer-census") => {
+            transfer_census(args.get(2).expect("emmc"))
+        }
+        Some("pair-prod-census") => {
+            pair_prod_census(args.get(2).expect("emmc"))
+        }
+        Some("indirect-census") => {
+            indirect_census(args.get(2).expect("emmc"))
+        }
+        Some("indirect-gate-census") => indirect_gate_census(
+            args.get(2).expect("indirect.json"),
+            args.get(3).expect("manifest.json"),
+            args.get(4).expect("inference.json"),
+        ),
+        Some("bool-census") => bool_census(args.get(2).expect("emmc")),
         Some("stub") => stub(
             args.get(2).expect("emmc"),
             args.get(3).expect("inference.json"),
@@ -1450,6 +1466,858 @@ fn callsites(emmc: &str) {
 }
 
 
+/// Transfer width census harness (cycle 113, P76): every export
+/// in the production module set (ROM + shipped extras, as
+/// alloc_census) with its direct width shape / cfg facts, the
+/// record-only transfer width facts from the analyze_module
+/// fixpoint, its internal call edges (target VA + argument
+/// origin map), and its CFG return-passthrough target VAs.
+/// Record only; no type decision reads this.
+fn transfer_census(emmc: &str) {
+    let t0 = std::time::Instant::now();
+    let rom = wince_core::romimage::parse_emmc(emmc, None).expect("parse_emmc");
+    let all_extras = wince_core::extras::collect_extra_modules(emmc, &rom);
+    let (gmap, _ce) =
+        wince_core::extras::global_va_map_and_ce_version(&rom, &all_extras);
+    let mut mods: Vec<(String, Vec<u8>)> = Vec::new();
+    for m in &rom.modules {
+        mods.push((m.name.clone(), m.pe.clone()));
+    }
+    for e in all_extras
+        .iter()
+        .filter(|e| e.shipped && e.exports > 0)
+        .chain(all_extras.iter().filter(|e| e.shipped && e.exports == 0))
+    {
+        mods.push((e.name.clone(), e.pe.clone()));
+    }
+    let strs = |v: &[String]| -> String {
+        v.iter().map(|s| esc(s)).collect::<Vec<_>>().join(",")
+    };
+    let mut rows: Vec<String> = Vec::new();
+    let mut n_modules = 0usize;
+    for (name, data) in &mods {
+        let pe = match parse_pe(data) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        n_modules += 1;
+        let analysis =
+            match wince_core::analyze_module::analyze_module(name, data, &gmap)
+            {
+                Ok(a) => a,
+                Err(_) => continue,
+            };
+        let pd = parse_pdata(&pe, data);
+        let mlow = name.to_lowercase();
+        for e in &analysis.exports {
+            let oc = analysis.owncode_get(&e.key);
+            let (width_shape, cfg_width, transfer_width, wrapper_shape) =
+                match oc {
+                    Some(oc) => (
+                        strs(&oc.width_shape),
+                        strs(&oc.cfg_width),
+                        strs(&oc.transfer_width),
+                        oc.wrapper_shape.clone(),
+                    ),
+                    None => (String::new(), String::new(), String::new(), String::new()),
+                };
+            let edges: Vec<String> = oc
+                .map(|oc| {
+                    oc.call_arg_origin
+                        .iter()
+                        .filter_map(|(tgt, origin)| {
+                            let tgt = (*tgt)?;
+                            let org: Vec<String> = origin
+                                .iter()
+                                .map(|o| match o {
+                                    Some(v) => v.to_string(),
+                                    None => "null".into(),
+                                })
+                                .collect();
+                            Some(format!(
+                                "{{\"target_va\":{},\"origin\":[{}]}}",
+                                tgt,
+                                org.join(",")
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            // Return-passthrough targets of the export body
+            // itself (general denominator, not only
+            // width-relevant edges).
+            let start = (e.rva & !1) as i64;
+            let is_thumb = e.rva & 1 == 1;
+            let mut pass: Vec<String> = Vec::new();
+            if e.forwarder.is_none() && !is_thumb {
+                let end = match pd.by_start.get(&(start as u32)) {
+                    Some(p) if p.has_exact_end() => p.end_rva as i64,
+                    _ => start + 4096,
+                };
+                let size = (end - start).min(8192);
+                if size > 0 {
+                    if let Some(off) = pe.rva_to_offset(start as u32) {
+                        if off < data.len() {
+                            let code = &data
+                                [off..(off + size as usize).min(data.len())];
+                            let decoded = disasm_arm(
+                                code,
+                                pe.image_base.wrapping_add(start as u32),
+                            );
+                            pass = wince_core::cfg_width::ret_passthrough_targets(
+                                &decoded, false,
+                            )
+                            .iter()
+                            .map(|v| v.to_string())
+                            .collect();
+                        }
+                    }
+                }
+            }
+            let arg_deref_transfer: Vec<String> = oc
+                .map(|oc| {
+                    oc.arg_deref_transfer
+                        .iter()
+                        .map(|v| v.to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            rows.push(format!(
+                "{{\"module\":{},\"key\":{},\"ordinal\":{},\"rva\":{},\
+                 \"forwarder\":{},\"image_base\":{},\"wrapper_shape\":{},\
+                 \"width_shape\":[{}],\"cfg_width\":[{}],\
+                 \"transfer_width\":[{}],\"edges\":[{}],\
+                 \"ret_pass_targets\":[{}],\"arg_deref_transfer\":[{}]}}",
+                esc(&mlow),
+                esc(&e.key),
+                e.ordinal,
+                e.rva,
+                opt_str(&e.forwarder),
+                pe.image_base,
+                esc(&wrapper_shape),
+                width_shape,
+                cfg_width,
+                transfer_width,
+                edges.join(","),
+                pass.join(","),
+                arg_deref_transfer.join(","),
+            ));
+        }
+    }
+    eprintln!(
+        "transfer-census {} modules {} rows {:.1}ms",
+        n_modules,
+        rows.len(),
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+    println!(
+        "{{\"modules\":{},\"rows\":[{}]}}",
+        n_modules,
+        rows.join(",")
+    );
+}
+
+/// Indirect-transfer attribution census harness (cycle 119):
+/// every export in the production module set (ROM + shipped
+/// extras, as transfer_census) with its record-only call-edge
+/// records, resolved edge classes, indirect-transfer facts
+/// (terminal dll|key identity + forwarded position + hops) and
+/// the body evidence fragments the census joins against the
+/// terminal declaration.  Record only; no type decision reads
+/// this.
+fn indirect_census(emmc: &str) {
+    let t0 = std::time::Instant::now();
+    let rom = wince_core::romimage::parse_emmc(emmc, None).expect("parse_emmc");
+    let all_extras = wince_core::extras::collect_extra_modules(emmc, &rom);
+    let (gmap, _ce) =
+        wince_core::extras::global_va_map_and_ce_version(&rom, &all_extras);
+    let mut mods: Vec<(String, Vec<u8>)> = Vec::new();
+    for m in &rom.modules {
+        mods.push((m.name.clone(), m.pe.clone()));
+    }
+    for e in all_extras
+        .iter()
+        .filter(|e| e.shipped && e.exports > 0)
+        .chain(all_extras.iter().filter(|e| e.shipped && e.exports == 0))
+    {
+        mods.push((e.name.clone(), e.pe.clone()));
+    }
+    let strs = |v: &[String]| -> String {
+        v.iter().map(|s| esc(s)).collect::<Vec<_>>().join(",")
+    };
+    let nums = |v: &[i64]| -> String {
+        v.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",")
+    };
+    let u8s = |v: &[u8]| -> String {
+        v.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",")
+    };
+    let mut rows: Vec<String> = Vec::new();
+    let mut n_modules = 0usize;
+    for (name, data) in &mods {
+        let pe = match parse_pe(data) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        n_modules += 1;
+        let analysis =
+            match wince_core::analyze_module::analyze_module(name, data, &gmap)
+            {
+                Ok(a) => a,
+                Err(_) => continue,
+            };
+        let mlow = name.to_lowercase();
+        for e in &analysis.exports {
+            let oc = analysis.owncode_get(&e.key);
+            let (edges, origins) = match oc {
+                Some(oc) => {
+                    let origins: Vec<String> = oc
+                        .call_arg_origin
+                        .iter()
+                        .map(|(tgt, origin)| {
+                            let org: Vec<String> = origin
+                                .iter()
+                                .map(|o| match o {
+                                    Some(v) => v.to_string(),
+                                    None => "null".into(),
+                                })
+                                .collect();
+                            format!(
+                                "{{\"target_va\":{},\"origin\":[{}]}}",
+                                tgt.map(|v| v.to_string())
+                                    .unwrap_or_else(|| "null".into()),
+                                org.join(",")
+                            )
+                        })
+                        .collect();
+                    (origins.len(), origins)
+                }
+                None => (0, Vec::new()),
+            };
+            let _ = edges;
+            rows.push(format!(
+                "{{\"module\":{},\"key\":{},\"ordinal\":{},\"rva\":{},\
+                 \"forwarder\":{},\"image_base\":{},\
+                 \"wrapper_shape\":{},\"is_thunk\":{},\
+                 \"is_tailcall_alias\":{},\"argc\":{},\
+                 \"arg_deref\":[{}],\"arg_deref_transfer\":[{}],\
+                 \"arg_deref_detail\":[{}],\
+                 \"arg_deref_detail_transfer\":[{}],\
+                 \"arg_deref_subidx\":[{}],\
+                 \"arg_arith\":[{}],\"arg_test0\":[{}],\
+                 \"arg_call\":[{}],\"arg_arith_detail\":[{}],\
+                 \"returns_value\":{},\"returns_boolish\":{},\
+                 \"returns_ptr\":{},\"returns_arg0\":{},\
+                 \"call_edge_record\":[{}],\
+                 \"call_edge_resolved\":[{}],\
+                 \"indirect_transfer\":[{}],\
+                 \"call_arg_origin\":[{}]}}",
+                esc(&mlow),
+                esc(&e.key),
+                e.ordinal,
+                e.rva,
+                opt_str(&e.forwarder),
+                pe.image_base,
+                esc(oc.map(|o| o.wrapper_shape.as_str()).unwrap_or("")),
+                oc.map(|o| o.is_thunk).unwrap_or(false),
+                oc.map(|o| o.is_tailcall_alias).unwrap_or(false),
+                oc.and_then(|o| o.argc)
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "null".into()),
+                oc.map(|o| u8s(&o.arg_deref)).unwrap_or_default(),
+                oc.map(|o| u8s(&o.arg_deref_transfer))
+                    .unwrap_or_default(),
+                oc.map(|o| strs(&o.arg_deref_detail))
+                    .unwrap_or_default(),
+                oc.map(|o| strs(&o.arg_deref_detail_transfer))
+                    .unwrap_or_default(),
+                oc.map(|o| u8s(&o.arg_deref_subidx))
+                    .unwrap_or_default(),
+                oc.map(|o| nums(&o.arg_arith)).unwrap_or_default(),
+                oc.map(|o| nums(&o.arg_test0)).unwrap_or_default(),
+                oc.map(|o| nums(&o.arg_call)).unwrap_or_default(),
+                oc.map(|o| strs(&o.arg_arith_detail))
+                    .unwrap_or_default(),
+                oc.map(|o| o.returns_value).unwrap_or(false),
+                oc.map(|o| o.returns_boolish).unwrap_or(false),
+                oc.map(|o| o.returns_ptr).unwrap_or(false),
+                oc.map(|o| o.returns_arg0).unwrap_or(false),
+                oc.map(|o| strs(&o.call_edge_record))
+                    .unwrap_or_default(),
+                oc.map(|o| strs(&o.call_edge_resolved))
+                    .unwrap_or_default(),
+                oc.map(|o| strs(&o.indirect_transfer))
+                    .unwrap_or_default(),
+                origins.join(","),
+            ));
+        }
+    }
+    eprintln!(
+        "indirect-census {} modules {} rows {:.1}ms",
+        n_modules,
+        rows.len(),
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+    println!(
+        "{{\"modules\":{},\"rows\":[{}]}}",
+        n_modules,
+        rows.join(",")
+    );
+}
+
+
+/// Indirect-transfer gate census harness (cycle 121): evaluate
+/// the engine-side gate predicate
+/// (infer::indirect_transfer_gate_positions) over the whole
+/// declaration population from the same primary inputs the
+/// Python census uses (indirect-census rows, kit manifest,
+/// inference sig_evidence), so the two implementations can be
+/// checked for exact set equivalence.  Terminal resolution is
+/// ordinal-first; name imports (fact ord=-1) resolve against
+/// the export table (manifest def_name -> ordinal).  Record
+/// only; no type decision reads this.
+fn indirect_gate_census(indirect_path: &str, manifest_path: &str, inference_path: &str) {
+    use std::collections::{BTreeSet, HashMap};
+    use wince_core::infer::{indirect_transfer_gate_positions, IndirectTerminal};
+    use wince_core::model::Json;
+    let load = |p: &str| -> Json {
+        let text = std::fs::read_to_string(p).expect("read input");
+        Json::parse(&text).expect("parse input")
+    };
+    let norm = |m: &str| -> String {
+        m.replace('\\', "/")
+            .rsplit('/')
+            .next()
+            .unwrap_or(m)
+            .to_lowercase()
+    };
+    let har = load(indirect_path);
+    let man = load(manifest_path);
+    let inf = load(inference_path);
+    let ints = |v: Option<&Json>| -> BTreeSet<i64> {
+        v.and_then(|x| x.as_arr())
+            .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+            .unwrap_or_default()
+    };
+    let strs = |v: Option<&Json>| -> Vec<String> {
+        v.and_then(|x| x.as_arr())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    // Terminal fragments by (module, ordinal) and (module, key),
+    // plus each declaration's facts by (module, ordinal).
+    let mut term_by_ord: HashMap<(String, i64), IndirectTerminal> = HashMap::new();
+    let mut term_by_key: HashMap<(String, String), IndirectTerminal> = HashMap::new();
+    let mut facts_by_decl: HashMap<(String, i64), Vec<String>> = HashMap::new();
+    for r in har.get("rows").and_then(|x| x.as_arr()).unwrap_or(&[]) {
+        let module = norm(r.get("module").and_then(|x| x.as_str()).unwrap_or(""));
+        let ordinal = r.get("ordinal").and_then(|x| x.as_i64()).unwrap_or(-1);
+        let key = r
+            .get("key")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let term = IndirectTerminal {
+            arg_deref: ints(r.get("arg_deref")),
+            arg_deref_transfer: ints(r.get("arg_deref_transfer")),
+            arg_deref_subidx: ints(r.get("arg_deref_subidx")),
+            arg_arith: ints(r.get("arg_arith")),
+        };
+        term_by_ord.insert((module.clone(), ordinal), term.clone());
+        term_by_key.entry((module.clone(), key)).or_insert(term);
+        facts_by_decl.insert(
+            (module, ordinal),
+            strs(r.get("indirect_transfer")),
+        );
+    }
+    // Export-table name -> ordinal per module (manifest), for
+    // resolving name-import terminals and counting coverage.
+    let decls = man
+        .get("export_prototypes")
+        .and_then(|x| x.as_arr())
+        .unwrap_or(&[]);
+    let mut ord_by_name: HashMap<(String, String), i64> = HashMap::new();
+    for d in decls {
+        let module = norm(d.get("module").and_then(|x| x.as_str()).unwrap_or(""));
+        let name = d
+            .get("def_name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let ordinal = d.get("ordinal").and_then(|x| x.as_i64()).unwrap_or(-1);
+        ord_by_name.entry((module, name)).or_insert(ordinal);
+    }
+    // sig_evidence by (module, def_name).
+    let mut evidence_by_decl: HashMap<(String, String), Vec<String>> = HashMap::new();
+    for (module, entries) in inf.fields() {
+        for (name, entry) in entries.fields() {
+            evidence_by_decl.insert(
+                (norm(module), name.clone()),
+                strs(entry.get("sig_evidence")),
+            );
+        }
+    }
+    let (mut facts, mut ord_iat, mut ord_name, mut ord_resolved, mut unresolved) =
+        (0i64, 0i64, 0i64, 0i64, 0i64);
+    for fs in facts_by_decl.values() {
+        for f in fs {
+            let parts: Vec<&str> = f.split('|').collect();
+            if parts.len() != 7 {
+                continue;
+            }
+            facts += 1;
+            let ord: i64 = parts[2].parse().unwrap_or(-1);
+            if ord >= 0 {
+                ord_iat += 1;
+                if !term_by_ord.contains_key(&(norm(parts[0]), ord)) {
+                    unresolved += 1;
+                }
+            } else {
+                ord_name += 1;
+                if ord_by_name.contains_key(&(norm(parts[0]), parts[1].to_string())) {
+                    ord_resolved += 1;
+                } else {
+                    unresolved += 1;
+                }
+            }
+        }
+    }
+    let terminal = |dll: &str, key: &str, ord: i64| -> Option<IndirectTerminal> {
+        if ord >= 0 {
+            term_by_ord.get(&(norm(dll), ord)).cloned()
+        } else {
+            term_by_key.get(&(norm(dll), key.to_string())).cloned()
+        }
+    };
+    let mut selected: Vec<String> = Vec::new();
+    let mut slots = 0i64;
+    for d in decls {
+        let module = norm(d.get("module").and_then(|x| x.as_str()).unwrap_or(""));
+        let ordinal = d.get("ordinal").and_then(|x| x.as_i64()).unwrap_or(-1);
+        let name = d.get("def_name").and_then(|x| x.as_str()).unwrap_or("");
+        let param_types = strs(d.get("param_types"));
+        slots += param_types.len() as i64;
+        let evidence = evidence_by_decl
+            .get(&(module.clone(), name.to_string()))
+            .cloned()
+            .unwrap_or_default();
+        let facts = facts_by_decl
+            .get(&(module.clone(), ordinal))
+            .cloned()
+            .unwrap_or_default();
+        for pos in indirect_transfer_gate_positions(
+            &param_types,
+            &evidence,
+            &facts,
+            &terminal,
+        ) {
+            selected.push(format!("[{},{},{}]", esc(&module), ordinal, pos));
+        }
+    }
+    println!(
+        "{{\"selected\":[{}],\"stats\":{{\"decls\":{},\"slots\":{},\
+         \"facts\":{},\"ord_from_iat\":{},\"ord_name_import\":{},\
+         \"ord_resolved_via_export_table\":{},\
+         \"terminal_unresolved\":{}}}}}",
+        selected.join(","),
+        decls.len(),
+        slots,
+        facts,
+        ord_iat,
+        ord_name,
+        ord_resolved,
+        unresolved
+    );
+}
+
+/// Body pair-production census harness (cycle 115, P77): every
+/// export in the production module set (ROM + shipped extras,
+/// as transfer_census) with its record-only pair-production
+/// facts (cfg_width::ret_pair_production_facts) and direct CFG
+/// width facts computed for every declaration (no width_shape
+/// gate, so the gate's blind spot is part of the denominator).
+/// Body bounds follow analyze_module (pdata exact end, else
+/// next function start).  Record only; no type decision reads
+/// this.
+fn pair_prod_census(emmc: &str) {
+    let t0 = std::time::Instant::now();
+    let rom = wince_core::romimage::parse_emmc(emmc, None).expect("parse_emmc");
+    let all_extras = wince_core::extras::collect_extra_modules(emmc, &rom);
+    let mut mods: Vec<(String, Vec<u8>)> = Vec::new();
+    for m in &rom.modules {
+        mods.push((m.name.clone(), m.pe.clone()));
+    }
+    for e in all_extras
+        .iter()
+        .filter(|e| e.shipped && e.exports > 0)
+        .chain(all_extras.iter().filter(|e| e.shipped && e.exports == 0))
+    {
+        mods.push((e.name.clone(), e.pe.clone()));
+    }
+    let strs = |v: &[String]| -> String {
+        v.iter().map(|s| esc(s)).collect::<Vec<_>>().join(",")
+    };
+    let mut rows: Vec<String> = Vec::new();
+    let mut n_modules = 0usize;
+    for (name, data) in &mods {
+        let pe = match parse_pe(data) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        n_modules += 1;
+        let pd = parse_pdata(&pe, data);
+        let mut starts: Vec<u32> = pd.starts();
+        for e in &pe.exports {
+            if e.forwarder.is_none() {
+                starts.push(e.rva & !1);
+            }
+        }
+        if pe.entry_rva != 0 {
+            starts.push(pe.entry_rva & !1);
+        }
+        starts.sort_unstable();
+        starts.dedup();
+        let mlow = name.to_lowercase();
+        for e in &pe.exports {
+            let start = e.rva & !1;
+            let next = starts
+                .iter()
+                .copied()
+                .find(|s| *s > start)
+                .unwrap_or(start + 4096);
+            let (end, pdata_thumb) = pd.scan_bounds(start, next);
+            let is_thumb = e.rva & 1 == 1 || pdata_thumb;
+            let key = match &e.name {
+                Some(nm) if !nm.is_empty() => nm.clone(),
+                _ => format!("Ordinal_{}", e.ordinal),
+            };
+            let mut abstain = "";
+            let mut n_insns = 0usize;
+            let mut prod: Vec<String> = Vec::new();
+            let mut cfg: Vec<String> = Vec::new();
+            if e.forwarder.is_some() {
+                abstain = "forwarder";
+            } else if is_thumb {
+                abstain = "thumb";
+            } else {
+                let size = (end as i64 - start as i64).min(8192);
+                if size <= 0 {
+                    abstain = "no-body";
+                } else if let Some(off) = pe.rva_to_offset(start) {
+                    if off >= data.len() {
+                        abstain = "no-body";
+                    } else {
+                        let code =
+                            &data[off..(off + size as usize).min(data.len())];
+                        let decoded = disasm_arm(
+                            code,
+                            pe.image_base.wrapping_add(start),
+                        );
+                        n_insns = decoded.len();
+                        if decoded.len() > 2048 {
+                            abstain = "too-large";
+                        }
+                        prod = wince_core::cfg_width::ret_pair_production_facts(
+                            &decoded, false,
+                        );
+                        cfg = wince_core::cfg_width::cfg_width_facts(
+                            &decoded, false,
+                        );
+                    }
+                } else {
+                    abstain = "no-body";
+                }
+            }
+            rows.push(format!(
+                "{{\"module\":{},\"key\":{},\"ordinal\":{},\"rva\":{},\
+                 \"forwarder\":{},\"thumb\":{},\"n_insns\":{},\
+                 \"abstain\":{},\"prod_facts\":[{}],\"cfg_width\":[{}]}}",
+                esc(&mlow),
+                esc(&key),
+                e.ordinal,
+                e.rva,
+                opt_str(&e.forwarder),
+                is_thumb,
+                n_insns,
+                esc(abstain),
+                strs(&prod),
+                strs(&cfg),
+            ));
+        }
+    }
+    eprintln!(
+        "pair-prod-census {} modules {} rows {:.1}ms",
+        n_modules,
+        rows.len(),
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+    println!(
+        "{{\"modules\":{},\"rows\":[{}]}}",
+        n_modules,
+        rows.join(",")
+    );
+}
+
+/// Caller allocation size census harness (cycle 107, P66):
+/// every call site in the production module set (ROM + shipped
+/// extras, as format_census) with its per-position setup kinds
+/// and, for stack-addr positions, the caller frame allocation
+/// record (class / U_frame / U_nextaddr / S candidate, anchor
+/// = caller module + call RVA + slot).  Record only; no rule
+/// reads this yet.
+fn alloc_census(emmc: &str) {
+    let t0 = std::time::Instant::now();
+    let rom = wince_core::romimage::parse_emmc(emmc, None).expect("parse_emmc");
+    let all_extras = wince_core::extras::collect_extra_modules(emmc, &rom);
+    let (gmap, _ce) =
+        wince_core::extras::global_va_map_and_ce_version(&rom, &all_extras);
+    let mut mods: Vec<(String, Vec<u8>)> = Vec::new();
+    for m in &rom.modules {
+        mods.push((m.name.clone(), m.pe.clone()));
+    }
+    for e in all_extras
+        .iter()
+        .filter(|e| e.shipped && e.exports > 0)
+        .chain(all_extras.iter().filter(|e| e.shipped && e.exports == 0))
+    {
+        mods.push((e.name.clone(), e.pe.clone()));
+    }
+    let mut by_dll_ord: BTreeMap<(String, i64), String> = BTreeMap::new();
+    for (name, data) in &mods {
+        if let Ok(pe) = parse_pe(data) {
+            for e in &pe.exports {
+                by_dll_ord.insert(
+                    (name.to_lowercase(), e.ordinal as i64),
+                    wince_core::callsites::export_key(e),
+                );
+            }
+        }
+    }
+    let resolve = |dll: &str, key: &str| -> String {
+        if let Some(n) = key
+            .strip_prefix("Ordinal_")
+            .and_then(|n| n.parse::<i64>().ok())
+        {
+            if let Some(k) = by_dll_ord.get(&(dll.to_string(), n)) {
+                return k.clone();
+            }
+        }
+        key.to_string()
+    };
+    let opt = |v: Option<i64>| match v {
+        Some(n) => n.to_string(),
+        None => "null".to_string(),
+    };
+    let mut rows: Vec<String> = Vec::new();
+    let mut n_modules = 0usize;
+    let mut n_sites = 0usize;
+    for (name, data) in &mods {
+        let pe = match parse_pe(data) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        n_modules += 1;
+        let mlow = name.to_lowercase();
+        let (exports_by_rva, func_starts, iat) =
+            wince_core::callsites::module_inputs(&pe, data);
+        let sites = wince_core::callsites::scan_callsites(
+            &pe, data, &mlow, &exports_by_rva, &iat, &func_starts, &gmap,
+        );
+        n_sites += sites.len();
+        for cs in &sites {
+            if cs.arg_setup.is_empty() && cs.arg_alloc.is_empty() {
+                continue;
+            }
+            let setup: Vec<String> = cs
+                .arg_setup
+                .iter()
+                .map(|(pos, kinds)| {
+                    let inner: Vec<String> = kinds
+                        .iter()
+                        .map(|(k, n)| format!("{}:{}", esc(k), n))
+                        .collect();
+                    format!("{}:{{{}}}", esc(&pos.to_string()), inner.join(","))
+                })
+                .collect();
+            let alloc: Vec<String> = cs
+                .arg_alloc
+                .iter()
+                .map(|(pos, a)| {
+                    format!(
+                        "{}:{{\"class\":{},\"slot\":{},\"frame_total\":{},\"u_frame\":{},\"u_nextaddr\":{},\"s\":{}}}",
+                        esc(&pos.to_string()),
+                        esc(&a.class),
+                        a.slot,
+                        opt(a.frame_total),
+                        opt(a.u_frame),
+                        opt(a.u_nextaddr),
+                        opt(a.s_candidate),
+                    )
+                })
+                .collect();
+            rows.push(format!(
+                "{{\"caller\":{},\"caller_rva\":{},\"target_dll\":{},\"target_key\":{},\"argc\":{},\"setup\":{{{}}},\"alloc\":{{{}}}}}",
+                esc(&mlow),
+                opt(cs.caller_rva),
+                esc(&cs.target_dll),
+                esc(&resolve(&cs.target_dll, &cs.target_key)),
+                opt(cs.argc),
+                setup.join(","),
+                alloc.join(","),
+            ));
+        }
+    }
+    eprintln!(
+        "alloc-census {} modules {} sites {} rows {:.1}ms",
+        n_modules,
+        n_sites,
+        rows.len(),
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+    println!(
+        "{{\"modules\":{},\"sites\":{},\"rows\":[{}]}}",
+        n_modules,
+        n_sites,
+        rows.join(",")
+    );
+}
+
+/// BOOL-return second-evidence census harness (cycle 109,
+/// P24): every call site in the production module set with
+/// the established retval consumption fields plus the
+/// parallel-tracker shapes (flag-setting zero test, memory
+/// round-trip zero test, cmp1/bit0 tests, store widths,
+/// consumer normalization) and the containing caller export
+/// when the caller function is itself an export.  Record
+/// only; no inference rule reads this yet.
+fn bool_census(emmc: &str) {
+    let t0 = std::time::Instant::now();
+    let rom = wince_core::romimage::parse_emmc(emmc, None).expect("parse_emmc");
+    let all_extras = wince_core::extras::collect_extra_modules(emmc, &rom);
+    let (gmap, _ce) =
+        wince_core::extras::global_va_map_and_ce_version(&rom, &all_extras);
+    let mut mods: Vec<(String, Vec<u8>)> = Vec::new();
+    for m in &rom.modules {
+        mods.push((m.name.clone(), m.pe.clone()));
+    }
+    for e in all_extras
+        .iter()
+        .filter(|e| e.shipped && e.exports > 0)
+        .chain(all_extras.iter().filter(|e| e.shipped && e.exports == 0))
+    {
+        mods.push((e.name.clone(), e.pe.clone()));
+    }
+    let mut by_dll_ord: BTreeMap<(String, i64), String> = BTreeMap::new();
+    for (name, data) in &mods {
+        if let Ok(pe) = parse_pe(data) {
+            for e in &pe.exports {
+                by_dll_ord.insert(
+                    (name.to_lowercase(), e.ordinal as i64),
+                    wince_core::callsites::export_key(e),
+                );
+            }
+        }
+    }
+    let resolve = |dll: &str, key: &str| -> String {
+        if let Some(n) = key
+            .strip_prefix("Ordinal_")
+            .and_then(|n| n.parse::<i64>().ok())
+        {
+            if let Some(k) = by_dll_ord.get(&(dll.to_string(), n)) {
+                return k.clone();
+            }
+        }
+        key.to_string()
+    };
+    let opt = |v: Option<i64>| match v {
+        Some(n) => n.to_string(),
+        None => "null".to_string(),
+    };
+    let mut rows: Vec<String> = Vec::new();
+    let mut n_modules = 0usize;
+    let mut n_sites = 0usize;
+    for (name, data) in &mods {
+        let pe = match parse_pe(data) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        n_modules += 1;
+        let mlow = name.to_lowercase();
+        let (exports_by_rva, func_starts, iat) =
+            wince_core::callsites::module_inputs(&pe, data);
+        let sites = wince_core::callsites::scan_callsites(
+            &pe, data, &mlow, &exports_by_rva, &iat, &func_starts, &gmap,
+        );
+        n_sites += sites.len();
+        let sorted_starts: Vec<i64> = func_starts.iter().copied().collect();
+        for cs in &sites {
+            let caller_export = cs.caller_rva.and_then(|rva| {
+                let idx = sorted_starts.partition_point(|f| *f <= rva);
+                if idx == 0 {
+                    return None;
+                }
+                let start = sorted_starts[idx - 1];
+                exports_by_rva
+                    .get(&start)
+                    .or_else(|| exports_by_rva.get(&(start & !1)))
+                    .map(|e| wince_core::callsites::export_key(e))
+            });
+            let flow: Vec<String> = cs
+                .retval_flow
+                .iter()
+                .map(|(d, k, pos)| {
+                    format!("[{},{},{}]", esc(d), esc(&resolve(d, k)), pos)
+                })
+                .collect();
+            let widths: Vec<String> =
+                cs.retval_store_widths.iter().map(|w| w.to_string()).collect();
+            let norms: Vec<String> =
+                cs.retval_normalize.iter().map(|k| esc(k)).collect();
+            let cmps: Vec<String> =
+                cs.retval_cmp_consts.iter().map(|v| v.to_string()).collect();
+            rows.push(format!(
+                "{{\"caller\":{},\"caller_rva\":{},\"caller_export\":{},\"target_dll\":{},\"target_key\":{},\"argc\":{},\"zt\":{},\"ztf\":{},\"ztm\":{},\"cmp1\":{},\"bit0\":{},\"deref\":{},\"widths\":[{}],\"norm\":[{}],\"flow\":[{}],\"returned\":{},\"stored\":{},\"ignored\":{},\"checked_null\":{},\"cmp\":[{}]}}",
+                esc(&mlow),
+                opt(cs.caller_rva),
+                caller_export.as_deref().map(esc).unwrap_or("null".into()),
+                esc(&cs.target_dll),
+                esc(&resolve(&cs.target_dll, &cs.target_key)),
+                opt(cs.argc),
+                cs.retval_zero_test,
+                cs.retval_zero_test_flag,
+                cs.retval_zero_test_mem,
+                cs.retval_cmp1_flag,
+                cs.retval_bit0_test,
+                cs.retval_deref_alias,
+                widths.join(","),
+                norms.join(","),
+                flow.join(","),
+                cs.retval_returned,
+                cs.retval_stored,
+                cs.retval_ignored,
+                cs.retval_checked_null,
+                cmps.join(","),
+            ));
+        }
+    }
+    eprintln!(
+        "bool-census {} modules {} sites {} rows {:.1}ms",
+        n_modules,
+        n_sites,
+        rows.len(),
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+    println!(
+        "{{\"modules\":{},\"sites\":{},\"rows\":[{}]}}",
+        n_modules,
+        n_sites,
+        rows.join(",")
+    );
+}
+
 /// Format-string census harness (cycle 32, P09): every call
 /// site in the production module set (ROM + shipped extras +
 /// caller extras) with its setup argc and '%'-literals by
@@ -1715,7 +2583,7 @@ fn modscan(emmc: &str) {
             let r = wince_core::module_scan::resolve_iat_thunk_target(&pe, &m.pe, *s, &iat);
             if r.is_some() { n_thunk += 1; }
             thunk_rows.push(match r {
-                Some((d, k)) => format!("[{},{}]", esc(&d), esc(&k)),
+                Some((d, k, _ord)) => format!("[{},{}]", esc(&d), esc(&k)),
                 None => "null".into(),
             });
         }

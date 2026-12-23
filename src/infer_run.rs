@@ -472,6 +472,10 @@ pub fn owncode_from_json(v: &Json) -> OwnCode {
         return_kinds_detail: j_strs(v, "return_kinds_detail"),
         width_shape: j_strs(v, "width_shape"),
         cfg_width: j_strs(v, "cfg_width"),
+        transfer_width: j_strs(v, "transfer_width"),
+        call_edge_record: j_strs(v, "call_edge_record"),
+        indirect_transfer: j_strs(v, "indirect_transfer"),
+        call_edge_resolved: j_strs(v, "call_edge_resolved"),
         arg_atomic: j_strs(v, "arg_atomic"),
         arg_branch_cond: j_strs(v, "arg_branch_cond"),
         passthrough_argc: j_i64(v, "passthrough_argc"),
@@ -2973,7 +2977,8 @@ pub fn run_inference(
     // No consumer reads them.
     rss_trace("late-post-width-types");
     rss_trace("late-pre-anchor-index");
-    let anchor_index = crate::anchors::build_index(&analyses);
+    let anchor_index =
+        crate::anchors::build_index_with_pooling(&analyses, !masked("twin"));
     // fw_callsites/ghidra map are built only after the anchor
     // index (cycle 103): both derive from `analyses`, and
     // building the ~145MB callsite copy first made it coexist

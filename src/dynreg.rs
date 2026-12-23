@@ -22,7 +22,7 @@
 //! identical to Python on the input image.
 
 use crate::arm::Insn;
-use crate::trap::{disasm, owner_mod, pc_literal, Derivation, Mod};
+use crate::trap::{disasm, info_entry_sane, owner_mod, pc_literal, Derivation, Mod};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 const MAX_FUNC_BYTES: u32 = 0x4000;
@@ -817,7 +817,8 @@ pub fn derive_dynamic_registration(mods: &[Mod], drv: &Derivation) -> DynDoc {
                 .count() as f64
                 / entries.len().max(1) as f64
         };
-        let sane = info.iter().filter(|e| e.1 == 0).count() as f64 / info.len().max(1) as f64;
+        let sane = info.iter().filter(|e| info_entry_sane(e.0, e.1)).count() as f64
+            / info.len().max(1) as f64;
         if code_frac(&user) < 0.8 || code_frac(&kern) < 0.8 || sane < 0.8 {
             doc.rejected.push((
                 bucket,
@@ -882,6 +883,14 @@ pub struct DynSlot {
     /// loading leaves this `None`: that format carries no
     /// site, and none is invented.
     pub info_site: Option<(String, i64)>,
+    /// Shift-uniqueness calibration inputs (cycle 131):
+    /// table owner module, user impl-table VA and info-table
+    /// VA from internal derivation.  Evidence-file loading
+    /// leaves these `None` and calibration then fails closed
+    /// (main-path adoption is unaffected).
+    pub shift_owner: Option<String>,
+    pub table_user_va: Option<i64>,
+    pub info_va: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -957,6 +966,9 @@ pub fn load_dynamic_registration_evidence(doc: &Json) -> Result<DynApplyDoc, Str
                     count,
                     entries: conv,
                     info_site: None,
+                    shift_owner: None,
+                    table_user_va: None,
+                    info_va: None,
                 },
             );
         }
@@ -975,6 +987,9 @@ pub fn dyn_doc_to_apply_doc(doc: &DynDoc) -> DynApplyDoc {
                     .info_site
                     .as_ref()
                     .map(|(m, rva)| (m.clone(), *rva as i64)),
+                shift_owner: Some(slot.module.clone()),
+                table_user_va: Some(slot.table_user_va as i64),
+                info_va: Some(slot.info_va as i64),
                 entries: slot
                     .entries
                     .iter()
@@ -1083,21 +1098,38 @@ pub fn apply_dynamic_registration(
         .iter()
         .map(|(k, _)| (k.to_lowercase(), k.clone()))
         .collect();
-    // Cycle 90 (Y5): per-bucket info-encoding calibration.
-    // A constant-stub impl carries no argc evidence of its
-    // own, but the registration info entry still encodes the
-    // contract argc.  Adopt it only for buckets where the
-    // info encoding is calibrated on the same table: unique
-    // non-stub impls (user+kernel tables pooled against the
-    // one info table) whose solid body argc equals the info
-    // argc in >=95% of >=10 samples.  Null impls stay held:
-    // their info entries are predominantly zero-filled.
+    // Cycle 90 (Y5) + cycle 131 (AA6): per-bucket info-table
+    // calibration.  A constant-stub/thunk impl carries no argc
+    // evidence of its own, but the registration info entry
+    // still encodes the contract argc.  Adopt it only for
+    // buckets where the info table's alignment and encoding
+    // are calibrated on the same table.  Cycle 131 corrected
+    // the definition: solid body argc is a lower bound (the
+    // highest touched argument + 1; untouched tail arguments
+    // are invisible), so equality with info argc conflates
+    // encoding correctness with how many arguments impls
+    // happen to touch.  A bucket now passes iff all of:
+    // (1) dedup sample >= 10 unique non-stub impls (user+kernel
+    // pooled against the one info table, same impl VA counted
+    // once) with solid <= info in >= 95% (lower-bound
+    // consistency; thresholds unchanged from cycle 90);
+    // (2) shift uniqueness: shifting the impl-table base or
+    // the info-table base by k in [-16,16]\{0} slots never
+    // reaches the base composite (sane rate x marshal-nibble
+    // validity x floor<=info rate); base >= 0.90 and
+    // >= 1.25x the best shifted composite for both kinds.
+    // Without shift inputs (evidence-file loading) calibration
+    // fails closed.  Null impls stay held: their info entries
+    // are predominantly zero-filled.
     let mut calib_pass: HashMap<i64, bool> = HashMap::new();
     {
         let mut solid_cache: HashMap<i64, Option<i64>> = HashMap::new();
         let mut stub_cache: HashMap<i64, bool> = HashMap::new();
+        let mut floor_cache: HashMap<i64, Option<i64>> = HashMap::new();
         for (bucket, slot) in &doc.slots {
-            let (mut agree, mut total) = (0i64, 0i64);
+            let (mut dle, mut dtotal) = (0i64, 0i64);
+            let mut seen_va: std::collections::HashSet<i64> =
+                std::collections::HashSet::new();
             for (kind_idx, kind) in ["impl_user", "impl_kernel"].iter().enumerate() {
                 for entry in &slot.entries {
                     let impl_va = if kind_idx == 0 { entry.0 } else { entry.1 };
@@ -1105,7 +1137,12 @@ pub fn apply_dynamic_registration(
                         Some(v) if v != 0 => v,
                         _ => continue,
                     };
-                    if entry.3 != Some(0) || entry.2.is_none() {
+                    if entry.2.is_none()
+                        || !info_entry_sane(
+                            entry.2.unwrap_or(0) as u32,
+                            entry.3.unwrap_or(0) as u32,
+                        )
+                    {
                         continue;
                     }
                     if mult.get(&(*bucket, kind, impl_va)).map(|v| v.len()).unwrap_or(0) != 1 {
@@ -1145,14 +1182,101 @@ pub fn apply_dynamic_registration(
                         )
                     });
                     if let Some(solid) = solid {
-                        total += 1;
-                        if solid == (entry.2.unwrap() & 15) {
-                            agree += 1;
+                        if seen_va.insert(impl_va) {
+                            dtotal += 1;
+                            if solid <= (entry.2.unwrap() & 15) {
+                                dle += 1;
+                            }
                         }
                     }
                 }
             }
-            calib_pass.insert(*bucket, total >= 10 && agree * 20 >= total * 19);
+            // Shift-uniqueness composite (cycle 131).  Reads
+            // shifted table/info entries from the owner module
+            // exactly as the cycle-99 audit harness did.
+            let shift_ok = (|| -> Option<bool> {
+                let owner = mod_by_name.get(slot.shift_owner.as_deref()?)?;
+                let table_va = slot.table_user_va? as u32;
+                let info_va = slot.info_va? as u32;
+                let composite = |kind: &str,
+                                 k: i64,
+                                 floor_cache: &mut HashMap<i64, Option<i64>>|
+                 -> f64 {
+                    let (mut n, mut sane, mut marshal_ok, mut marshal_n, mut floor_le, mut floor_n) =
+                        (0i64, 0i64, 0i64, 0i64, 0i64, 0i64);
+                    for (u, entry) in slot.entries.iter().enumerate() {
+                        let (impl_va, e0, e1) = if kind == "table" {
+                            let va = table_va
+                                .wrapping_add(((u as i64 + k) * 4) as u32);
+                            (
+                                owner.dw(va).unwrap_or(0) as i64,
+                                entry.2.unwrap_or(0),
+                                entry.3.unwrap_or(0),
+                            )
+                        } else {
+                            let va = info_va
+                                .wrapping_add(((u as i64 + k) * 8) as u32);
+                            (
+                                entry.0.unwrap_or(0),
+                                owner.dw(va).unwrap_or(0) as i64,
+                                owner.dw(va.wrapping_add(4)).unwrap_or(0) as i64,
+                            )
+                        };
+                        n += 1;
+                        if info_entry_sane(e0 as u32, e1 as u32) {
+                            sane += 1;
+                        }
+                        let argc = (e0 & 15) as usize;
+                        if info_entry_sane(e0 as u32, e1 as u32) && argc <= 15 {
+                            let stream: u64 =
+                                ((e0 >> 4) as u64) | ((e1 as u64) << 28);
+                            for i in 0..argc {
+                                marshal_n += 1;
+                                let c = ((stream >> (4 * i)) & 0xf) as u32;
+                                if matches!(c, 0 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 12 | 13 | 14) {
+                                    marshal_ok += 1;
+                                }
+                            }
+                        }
+                        if impl_va != 0 {
+                            let floor = *floor_cache.entry(impl_va).or_insert_with(|| {
+                                let om = owner_mod(mods, impl_va as u32)?;
+                                let rva = (impl_va as u32).wrapping_sub(om.base);
+                                let end = om.func_end(rva);
+                                scan_function_owncode(&om.pe, &om.data, rva, end, false).argc
+                            });
+                            if let Some(f) = floor {
+                                floor_n += 1;
+                                if f <= (e0 & 15) {
+                                    floor_le += 1;
+                                }
+                            }
+                        }
+                    }
+                    if n == 0 || marshal_n == 0 || floor_n == 0 {
+                        return 0.0;
+                    }
+                    (sane as f64 / n as f64)
+                        * (marshal_ok as f64 / marshal_n as f64)
+                        * (floor_le as f64 / floor_n as f64)
+                };
+                for kind in ["table", "info"] {
+                    let base = composite(kind, 0, &mut floor_cache);
+                    let best_shifted = (-16i64..=16)
+                        .filter(|k| *k != 0)
+                        .map(|k| composite(kind, k, &mut floor_cache))
+                        .fold(0.0f64, f64::max);
+                    if base < 0.90 || base < 1.25 * best_shifted {
+                        return Some(false);
+                    }
+                }
+                Some(true)
+            })()
+            .unwrap_or(false);
+            calib_pass.insert(
+                *bucket,
+                dtotal >= 10 && dle * 20 >= dtotal * 19 && shift_ok,
+            );
         }
     }
     let mut proto_changes = 0i64;
@@ -1287,12 +1411,36 @@ pub fn apply_dynamic_registration(
         // purity already proven above) leaves the set empty.
         // Measured on held361: empty-set rows agree info ==
         // filed argc 42/42.  Relax only under the same
-        // per-bucket info-encoding calibration gate as
-        // const-stub consumption; a non-empty set that is not
-        // exactly {name} still holds.
+        // per-bucket info-table calibration gate as const-stub
+        // consumption.
+        // Cycle 131 (AA6): a competing name that is an alias of
+        // this export (same RVA in the same module) is the same
+        // stub under another name, so dispatch attribution is
+        // still unique.  Relax only under the calibration gate
+        // and only when every competing name is either this
+        // name or such an alias; any other competing name
+        // still holds.  Measured on held321: alias rows agree
+        // info == filed argc 12/12.
+        let calib_bucket = calib_pass.get(&bucket).copied().unwrap_or(false);
         let names_ok = match names_per_trap.get(&(bucket, u)) {
-            Some(s) => s.len() == 1 && s.contains(name),
-            None => calib_pass.get(&bucket).copied().unwrap_or(false),
+            Some(s) => {
+                (s.len() == 1 && s.contains(name))
+                    || (calib_bucket && {
+                        let own_rva = m
+                            .exports
+                            .get(&Some(name.clone()))
+                            .map(|e| e.rva & !1);
+                        own_rva.is_some()
+                            && s.iter().all(|n| {
+                                n == name
+                                    || m.exports
+                                        .get(&Some(n.clone()))
+                                        .map(|e| e.rva & !1)
+                                        == own_rva
+                            })
+                    })
+            }
+            None => calib_bucket,
         };
         if !names_ok {
             held.push(obj(vec![
@@ -1325,8 +1473,11 @@ pub fn apply_dynamic_registration(
         // argc 38/38.  Adopt info only under the same
         // calibration gate; otherwise hold as before.
         let calib_ok = calib_pass.get(&bucket).copied().unwrap_or(false)
-            && entry.3 == Some(0)
-            && entry.2.is_some();
+            && entry.2.is_some()
+            && info_entry_sane(
+                entry.2.unwrap_or(0) as u32,
+                entry.3.unwrap_or(0) as u32,
+            );
         let thunk_info_only = oc.is_thunk && calib_ok;
         if oc.is_thunk && !thunk_info_only {
             held.push(obj(vec![
@@ -1355,7 +1506,8 @@ pub fn apply_dynamic_registration(
         let e0 = entry.2;
         let e1 = entry.3;
         let info = e0.map(|v| v & 15);
-        let info_sane = e1 == Some(0) && info.is_some();
+        let info_sane = info.is_some()
+            && info_entry_sane(e0.unwrap_or(0) as u32, e1.unwrap_or(0) as u32);
         let floor = oc.argc;
         let stack = oc.argc_stack;
         let solid = solid_argc(oc.is_thunk, floor, &oc.live_at_call, stack, oc.returns_value);
@@ -1372,25 +1524,38 @@ pub fn apply_dynamic_registration(
             )
         } else if let Some(solid) = solid {
             if info_sane && info != Some(solid) {
+                // Cycle 131 (AA6): solid is a lower bound, not
+                // an exact argc.  solid < info in a calibrated
+                // bucket is floor-consistent (untouched tail
+                // argument), not a contradiction; adopt the
+                // calibrated info argc.  solid > info remains
+                // a true contradiction and stays held.
+                // Measured on held321: 5 such rows, info ==
+                // filed argc 5/5; the 2 solid > info rows
+                // disagree with filed argc and stay held.
+                if calib_ok && solid < info.unwrap() {
+                    (info.unwrap(), "info-calibrated-floor")
+                } else {
+                    held.push(obj(vec![
+                        ("module", Json::str(mod_)),
+                        ("export", Json::str(name)),
+                        (
+                            "reason",
+                            Json::str(&format!("solid {} != info {}", solid, info.unwrap())),
+                        ),
+                    ]));
+                    continue;
+                }
+            } else if !info_sane && e1.is_some() && e1 != Some(0) {
                 held.push(obj(vec![
                     ("module", Json::str(mod_)),
                     ("export", Json::str(name)),
-                    (
-                        "reason",
-                        Json::str(&format!("solid {} != info {}", solid, info.unwrap())),
-                    ),
+                    ("reason", Json::str("info entry not sane, solid held")),
                 ]));
                 continue;
+            } else {
+                (solid, "solid-impl")
             }
-            if !info_sane && e1.is_some() && e1 != Some(0) {
-                held.push(obj(vec![
-                    ("module", Json::str(mod_)),
-                    ("export", Json::str(name)),
-                    ("reason", Json::str("info entry corrupt, solid held")),
-                ]));
-                continue;
-            }
-            (solid, "solid-impl")
         } else if info_sane {
             let info = info.unwrap();
             if let Some(f) = floor {
@@ -1406,7 +1571,16 @@ pub fn apply_dynamic_registration(
                     continue;
                 }
             }
-            if (info <= 4 && stack != 0) || (info > 4 && stack != info - 4) {
+            // Cycle 131 (AA6): touched stack slots are also a
+            // lower bound.  stack < info - 4 in a calibrated
+            // bucket is floor-consistent; stack above the info
+            // argc (or any stack use with info <= 4) remains a
+            // contradiction.  Measured on held321: 6 such
+            // rows, info == filed argc 6/6.
+            let stack_floor = info > 4 && stack < info - 4;
+            if (info <= 4 && stack != 0)
+                || (info > 4 && stack != info - 4 && !(calib_ok && stack_floor))
+            {
                 held.push(obj(vec![
                     ("module", Json::str(mod_)),
                     ("export", Json::str(name)),
@@ -1417,7 +1591,11 @@ pub fn apply_dynamic_registration(
                 ]));
                 continue;
             }
-            (info, "info")
+            if stack_floor {
+                (info, "info-calibrated-floor")
+            } else {
+                (info, "info")
+            }
         } else {
             held.push(obj(vec![
                 ("module", Json::str(mod_)),

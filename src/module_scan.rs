@@ -84,12 +84,17 @@ fn disasm_text(pe: &PEFile, code: &[u8], base_rva: i64, is_thumb: bool) -> Vec<T
 }
 
 /// `_resolve_iat_thunk_target`.
+/// Returns (dll, key, terminal ordinal): the ordinal is the
+/// IAT ordinal for ordinal imports and -1 for name imports
+/// (a name import's IAT entry carries only a hint, no ordinal;
+/// the terminal ordinal then comes from the terminal module's
+/// export table at a stage where all modules are known).
 pub fn resolve_iat_thunk_target(
     pe: &PEFile,
     data: &[u8],
     trva: i64,
     iat_map: &IatMap,
-) -> Option<(String, String)> {
+) -> Option<(String, String, i64)> {
     if trva < 0 {
         return None;
     }
@@ -120,7 +125,7 @@ pub fn resolve_iat_thunk_target(
         Some(n) if !n.is_empty() => n.clone(),
         _ => format!("Ordinal_{}", ordinal.unwrap_or(0)),
     };
-    Some((dll.clone(), key))
+    Some((dll.clone(), key, ordinal.map(|o| o as i64).unwrap_or(-1)))
 }
 
 // --- count-field ----------------------------------------------------

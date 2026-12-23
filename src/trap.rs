@@ -1354,6 +1354,33 @@ pub(crate) fn tag_psl_info(
     }
 }
 
+/// Whether a registration info entry (e0, e1) is a well-formed
+/// contract entry (cycle 195, AB8).  argc = e0 & 15; the marshal
+/// nibble stream is `(e0 >> 4) | (e1 << 28)`, one nibble per
+/// argument position.  Sane iff every nibble below argc is a
+/// valid marshal class and every nibble at or above argc is
+/// zero.  For argc <= 7 this is the old `e1 == 0` reading plus
+/// zero tail nibbles in e0; for argc >= 8 the marshal classes
+/// of positions 7.. live in e1, so a nonzero e1 is the encoding
+/// itself, not corruption.  Measured on all 1,154 dynamic-
+/// registration trap rows: e1 != 0 on 28 rows, all 28 sane
+/// under this definition, all with impl floor <= info argc and
+/// stack == info - 4; backward compatibility at argc <= 7 is
+/// exact (0 mismatches).  Bucket calibration pass set
+/// {80, 81, 84, 86} is unchanged under this definition.
+pub(crate) fn info_entry_sane(e0: u32, e1: u32) -> bool {
+    let argc = (e0 & 15) as usize;
+    let stream: u64 = ((e0 >> 4) as u64) | ((e1 as u64) << 28);
+    (0..15).all(|i| {
+        let c = ((stream >> (4 * i)) & 0xf) as u32;
+        if i < argc {
+            matches!(c, 0 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 12 | 13 | 14)
+        } else {
+            c == 0
+        }
+    })
+}
+
 /// PSL marshal-class type refinement (cycle 31, S2).
 ///
 /// The descriptor info entry encodes, above the argc nibble,

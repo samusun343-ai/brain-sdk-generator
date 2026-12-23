@@ -48,7 +48,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub const TOOL_VERSION: &str = "wince-analyzer 1.0";
-const REGISTRY_NOTE_NONE: &str = "No registry hives (system.hv / user.hv) were found in this image: neither on the FAT partitions nor among the ROM files. 0 keys / 0 values parsed. HKLM-only by construction: no HKCU data exists to include.";
+const REGISTRY_NOTE_NONE: &str = "No registry hives (system.hv / user.hv) were found in this image: neither on the FAT partitions nor among the ROM files. 0 keys / 0 values parsed from hives. HKLM-only by construction: no HKCU data exists to include.";
 const KIT_README: &str = include_str!("kit_readme.txt");
 
 /// Minimal basic-type surface emitted in full as
@@ -3956,6 +3956,14 @@ pub struct AnalyzedImage {
     pub retired_conflicts_restored: usize,
     pub ghidra_second_opinions: usize,
     pub registry_hives: Vec<String>,
+    /// Parsed default-registry (`.fdf`) ROM files, in ROM
+    /// order (cycle 132 / P74, record-only: counts and
+    /// Prefix/Dll/Index registrations are recorded in the kit;
+    /// nothing here feeds signature inference).
+    pub registry_fdf: Vec<crate::fdf::FdfRegistry>,
+    /// Abstention reasons for `.fdf` ROM files that failed the
+    /// strict record walk (see `crate::fdf`).
+    pub registry_fdf_errors: Vec<String>,
     pub nand_callsites: HashMap<String, NandCallsites>,
     pub content_data_verified: HashSet<String>,
     pub content_data_extensions: HashSet<String>,
@@ -4061,10 +4069,94 @@ fn registry_note(hives: &[String]) -> String {
         return REGISTRY_NOTE_NONE.into();
     }
     format!(
-        "{} registry hive file(s) found in this image ({}) but NOT parsed: the tool has no hive parser in v1. 0 keys / 0 values parsed. HKLM-only by construction: no HKCU data exists to include.",
+        "{} registry hive file(s) found in this image ({}) but NOT parsed: the tool has no hive parser in v1. 0 keys / 0 values parsed from hives. HKLM-only by construction: no HKCU data exists to include.",
         hives.len(),
         hives.join(", ")
     )
+}
+
+/// Totals over the parsed default-registry (`.fdf`) files:
+/// (files, keys, values, registration keys, Prefix
+/// registrations, Dll registrations).  Record-only
+/// (cycle 132 / P74).
+fn registry_fdf_totals(
+    ai: &AnalyzedImage,
+) -> (usize, usize, usize, usize, usize, usize) {
+    let mut keys = 0usize;
+    let mut values = 0usize;
+    let mut regs = 0usize;
+    let mut prefix_regs = 0usize;
+    let mut dll_regs = 0usize;
+    for reg in &ai.registry_fdf {
+        keys += reg.keys.len();
+        values += reg.value_count();
+        for r in reg.registrations() {
+            regs += 1;
+            if r.prefix.is_some() {
+                prefix_regs += 1;
+            }
+            if r.dll.is_some() {
+                dll_regs += 1;
+            }
+        }
+    }
+    (
+        ai.registry_fdf.len(),
+        keys,
+        values,
+        regs,
+        prefix_regs,
+        dll_regs,
+    )
+}
+
+/// `registry.txt` body: hive status plus, when present, the
+/// parsed default-registry (`.fdf`) counts, root distribution
+/// (stored root ids only; no root-to-hive mapping is asserted)
+/// and the Prefix/Dll/Index registration list in file order.
+fn registry_txt(ai: &AnalyzedImage) -> String {
+    let (files, keys, values, regs, prefix_regs, dll_regs) =
+        registry_fdf_totals(ai);
+    let mut lines: Vec<String> = vec![
+        format!("# {TOOL_VERSION} registry"),
+        format!(
+            "# Registry defaults parsed: files {files} keys {keys} values {values} \
+             registrations {regs} prefix_registrations {prefix_regs} \
+             dll_registrations {dll_regs}."
+        ),
+        format!("# {}", registry_note(&ai.registry_hives)),
+    ];
+    for reg in &ai.registry_fdf {
+        let roots: Vec<String> = reg
+            .root_counts()
+            .iter()
+            .map(|(root, n)| format!("root{root}={n}"))
+            .collect();
+        lines.push(format!(
+            "# {}: keys {} values {} ({}; root-to-hive mapping not asserted, \
+             no HKCU data claimed)",
+            reg.source_name,
+            reg.keys.len(),
+            reg.value_count(),
+            roots.join(" ")
+        ));
+        for r in reg.registrations() {
+            lines.push(format!(
+                "REGISTER root={} key={} prefix={} index={} dll={}",
+                r.root,
+                r.key,
+                r.prefix.as_deref().unwrap_or("-"),
+                r.index
+                    .map(|i| i.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+                r.dll.as_deref().unwrap_or("-")
+            ));
+        }
+    }
+    for reason in &ai.registry_fdf_errors {
+        lines.push(format!("# default-registry file not parsed: {reason}"));
+    }
+    lines.join("\n") + "\n"
 }
 
 fn check_input_json(path: &str, kind: &str, flag: &str) -> Result<(), String> {
@@ -4389,6 +4481,19 @@ pub fn analyze_image(
         .filter(|r| !r.retired_conflict_prototype.is_empty())
         .count();
     let registry_hives = find_registry_hives(&fat_files, &rom_files);
+    // Default-registry (.fdf) ROM files: strict record walk,
+    // all-or-nothing per file (crate::fdf).  Deterministic
+    // from the image alone; record-only (cycle 132 / P74).
+    let mut registry_fdf: Vec<crate::fdf::FdfRegistry> = Vec::new();
+    let mut registry_fdf_errors: Vec<String> = Vec::new();
+    for f in &rom.files {
+        if f.name.to_lowercase().ends_with(".fdf") {
+            match crate::fdf::parse_fdf(&f.name, &f.data) {
+                Ok(reg) => registry_fdf.push(reg),
+                Err(reason) => registry_fdf_errors.push(reason),
+            }
+        }
+    }
     Ok(AnalyzedImage {
         modules,
         rom_files,
@@ -4412,6 +4517,8 @@ pub fn analyze_image(
         retired_conflicts_restored: retired_restored,
         ghidra_second_opinions,
         registry_hives,
+        registry_fdf,
+        registry_fdf_errors,
         nand_callsites: nand_callsites.unwrap_or_default(),
         content_data_verified,
         content_data_extensions,
@@ -5904,6 +6011,20 @@ fn opaque_bucket(evidence: &[String], pos: usize) -> Option<i64> {
 /// minimum-size type.  Default expansion is void *, i.e.
 /// LPVOID; see wince_types.h.
 fn apply_opaque_types(proto: &str, rexp: &ResolvedExport) -> String {
+    apply_opaque_types_guarded(proto, rexp, usize::MAX)
+}
+
+/// As `apply_opaque_types`, but only positions below
+/// `max_pos` (exclusive) may be refined.  Used after named
+/// duplicate normalization, where the declaration may carry
+/// the canonical copy's parameter list: a rewritten copy's
+/// own deref evidence only speaks for positions present in
+/// its own inference prototype.
+fn apply_opaque_types_guarded(
+    proto: &str,
+    rexp: &ResolvedExport,
+    max_pos: usize,
+) -> String {
     let Some((ret, params, _name)) = parse_named_prototype(proto) else {
         return proto.to_string();
     };
@@ -5915,7 +6036,7 @@ fn apply_opaque_types(proto: &str, rexp: &ResolvedExport) -> String {
         .iter()
         .enumerate()
         .map(|(pos, (t, name))| {
-            if t == "LPVOID" {
+            if t == "LPVOID" && pos < max_pos {
                 if let Some(bucket) = opaque_bucket(&rexp.sig_evidence, pos) {
                     changed = true;
                     return format!("WINCE_KIT_OPAQUE_MIN{bucket} *{name}");
@@ -6363,6 +6484,142 @@ impl NamingStats {
     }
 }
 
+/// Deref census size lower bound at a position, if recorded.
+fn deref_size_lb(evidence: &[String], pos: usize) -> Option<i64> {
+    let prefix = format!("arg{pos}:deref-size>=");
+    evidence.iter().filter_map(|t| t.strip_prefix(&prefix)).filter_map(
+        |rest| rest.split('-').next().and_then(|v| v.parse().ok()),
+    ).max()
+}
+
+/// Group-level opaque refinement merge (cycle 105).
+///
+/// Duplicate normalization copies the canonical declaration
+/// over rewritten copies after per-copy opaque typing ran in
+/// named_parts, so a copy whose own deref census passes the
+/// opaque gate loses its WINCE_KIT_OPAQUE_MIN<N> refinement
+/// to the canonical LPVOID (census: 25 slots, all rewritten
+/// copies).  Per-copy re-application is not an option:
+/// duplicate declarations must agree in C when headers are
+/// co-included (strict-opaque verify combo).  Instead, for a
+/// same-name group and position, let B be the minimum opaque
+/// bucket among copies passing the existing gate; apply
+/// WINCE_KIT_OPAQUE_MIN<B> to every copy only if every copy
+/// has the position in its own inference prototype, declares
+/// LPVOID there (or already OPAQUE_MIN<B>), and its own deref
+/// size lower bound is at least B.  Convergence is preserved
+/// and every copy's own evidence supports the size bound.
+fn merge_opaque_refinement(modules: &mut [KitModule], only: &[usize]) {
+    let groups = group_by_name(modules, Some(only));
+    for (_name, pairs) in groups {
+        if pairs.len() < 2
+            || pairs.iter().any(|(mi, ei)| {
+                let r = &modules[*mi].exports[*ei];
+                r.export_kind == "data"
+                    || r.split_adjudicated
+                    || r.named_declaration.is_empty()
+            })
+        {
+            continue;
+        }
+        // Parse each copy's declaration and own argc once.
+        let mut parsed: Vec<Option<(String, Vec<(String, String)>, usize)>> =
+            Vec::new();
+        let mut max_pos = 0usize;
+        for (mi, ei) in &pairs {
+            let r = &modules[*mi].exports[*ei];
+            let own_argc = parse_named_prototype(
+                r.prototype.trim_end_matches(';'),
+            )
+            .map(|(_, params, _)| params.len())
+            .unwrap_or(0);
+            let decl = r
+                .named_declaration
+                .strip_prefix("extern ")
+                .and_then(|s| s.strip_suffix(';'))
+                .and_then(|proto| parse_named_prototype(proto))
+                .map(|(ret, params, _)| {
+                    max_pos = max_pos.max(params.len());
+                    (ret, params, own_argc)
+                });
+            parsed.push(decl);
+        }
+        if parsed.iter().any(|p| p.is_none()) {
+            continue;
+        }
+        for pos in 0..max_pos {
+            let bucket = pairs
+                .iter()
+                .zip(parsed.iter())
+                .filter(|(_, p)| pos < p.as_ref().unwrap().2)
+                .filter_map(|((mi, ei), _)| {
+                    opaque_bucket(
+                        &modules[*mi].exports[*ei].sig_evidence,
+                        pos,
+                    )
+                })
+                .min();
+            let Some(bucket) = bucket else { continue };
+            let want = format!("WINCE_KIT_OPAQUE_MIN{bucket}");
+            let mut targets: Vec<usize> = Vec::new();
+            let mut ok = true;
+            for (idx, ((mi, ei), p)) in
+                pairs.iter().zip(parsed.iter()).enumerate()
+            {
+                let (_, params, own_argc) = p.as_ref().unwrap();
+                if pos >= *own_argc || pos >= params.len() {
+                    ok = false;
+                    break;
+                }
+                let t = &params[pos].0;
+                if t == &want {
+                    continue;
+                }
+                if t != "LPVOID"
+                    || deref_size_lb(
+                        &modules[*mi].exports[*ei].sig_evidence,
+                        pos,
+                    )
+                    .map(|lb| lb < bucket)
+                    .unwrap_or(true)
+                {
+                    ok = false;
+                    break;
+                }
+                targets.push(idx);
+            }
+            if !ok || targets.is_empty() {
+                continue;
+            }
+            for idx in targets {
+                let (mi, ei) = pairs[idx];
+                let (ret, params, _) = parsed[idx].as_ref().unwrap();
+                let new_params: Vec<String> = params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (t, name))| {
+                        if i == pos {
+                            format!("{want} *{name}")
+                        } else if name.is_empty() {
+                            t.clone()
+                        } else if t.ends_with('*') {
+                            format!("{t}{name}")
+                        } else {
+                            format!("{t} {name}")
+                        }
+                    })
+                    .collect();
+                let c_name =
+                    modules[mi].exports[ei].c_name.clone();
+                modules[mi].exports[ei].named_declaration = format!(
+                    "extern {ret} {c_name}({});",
+                    new_params.join(", ")
+                );
+            }
+        }
+    }
+}
+
 pub fn apply_naming(
     modules: &mut [KitModule],
     only: &[usize],
@@ -6401,6 +6658,7 @@ pub fn apply_naming(
         split_choices,
         ce_version,
     );
+    merge_opaque_refinement(modules, only);
     Ok(NamingStats {
         counts,
         params_renamed,
@@ -6755,36 +7013,68 @@ fn module_def(km: &KitModule) -> String {
 }
 
 fn registry_status(ai: &AnalyzedImage) -> Json {
-    if ai.registry_hives.is_empty() {
-        Json::Obj(vec![
-            ("status".into(), Json::str("dormant")),
-            ("hives_found".into(), Json::int(0)),
-            ("keys".into(), Json::int(0)),
-            ("values".into(), Json::int(0)),
-            (
-                "detail".into(),
-                Json::str("no registry hives (system.hv/user.hv) found on the FAT volumes or among the ROM files; HKLM\\Software\\Apps / uninstall / CAB install-record checks dormant (0 records)"),
+    // Default-registry (.fdf) defaults are parsed record-only
+    // (cycle 132 / P74); hive install-record checks stay
+    // dormant until a hive parser exists.
+    let (files, keys, values, regs, prefix_regs, dll_regs) =
+        registry_fdf_totals(ai);
+    let defaults = format!(
+        "default-registry files parsed {files} (keys {keys}, values {values}, \
+         registrations {regs}, prefix_registrations {prefix_regs}, \
+         dll_registrations {dll_regs}); \
+         root-to-hive mapping not asserted"
+    );
+    let (status, detail) = if !ai.registry_hives.is_empty() {
+        (
+            "hives-found-no-parser",
+            format!(
+                "{} hive file(s) found ({}) but NOT parsed: no hive parser exists yet, so the install-record checks could not run; {defaults}",
+                ai.registry_hives.len(),
+                ai.registry_hives.join(", ")
             ),
-        ])
+        )
+    } else if files > 0 {
+        (
+            "defaults-parsed",
+            format!(
+                "no registry hives (system.hv/user.hv) found on the FAT volumes or among the ROM files; HKLM\\Software\\Apps / uninstall / CAB install-record checks dormant (0 records); {defaults}"
+            ),
+        )
     } else {
-        Json::Obj(vec![
-            ("status".into(), Json::str("hives-found-no-parser")),
-            (
-                "hives_found".into(),
-                Json::int(ai.registry_hives.len() as i64),
+        (
+            "dormant",
+            "no registry hives (system.hv/user.hv) found on the FAT volumes or among the ROM files; HKLM\\Software\\Apps / uninstall / CAB install-record checks dormant (0 records); no default-registry (.fdf) file parsed".to_string(),
+        )
+    };
+    let mut fields = vec![
+        ("status".into(), Json::str(status)),
+        (
+            "hives_found".into(),
+            Json::int(ai.registry_hives.len() as i64),
+        ),
+        ("keys".into(), Json::int(keys as i64)),
+        ("values".into(), Json::int(values as i64)),
+        ("default_registry_files".into(), Json::int(files as i64)),
+        ("registrations".into(), Json::int(regs as i64)),
+        (
+            "prefix_registrations".into(),
+            Json::int(prefix_regs as i64),
+        ),
+        ("dll_registrations".into(), Json::int(dll_regs as i64)),
+        ("detail".into(), Json::Str(detail)),
+    ];
+    if !ai.registry_fdf_errors.is_empty() {
+        fields.push((
+            "default_registry_errors".into(),
+            Json::Arr(
+                ai.registry_fdf_errors
+                    .iter()
+                    .map(|e| Json::Str(e.clone()))
+                    .collect(),
             ),
-            ("keys".into(), Json::int(0)),
-            ("values".into(), Json::int(0)),
-            (
-                "detail".into(),
-                Json::Str(format!(
-                    "{} hive file(s) found ({}) but NOT parsed: no hive parser exists yet, so the install-record checks could not run",
-                    ai.registry_hives.len(),
-                    ai.registry_hives.join(", ")
-                )),
-            ),
-        ])
+        ));
     }
+    Json::Obj(fields)
 }
 
 fn build_provenance(ai: &AnalyzedImage) -> Json {
@@ -7584,6 +7874,28 @@ pub fn write_kit(
         ("dup_normalized".into(), Json::int(ai.dup_normalized as i64)),
         ("rom_files".into(), Json::int(ai.rom_files.len() as i64)),
         ("fat_files".into(), Json::int(ai.fat_files.len() as i64)),
+        (
+            "registry".into(),
+            {
+                let (files, keys, values, regs, prefix_regs, dll_regs) =
+                    registry_fdf_totals(ai);
+                Json::Obj(vec![
+                    ("default_registry_files".into(), Json::int(files as i64)),
+                    ("keys".into(), Json::int(keys as i64)),
+                    ("values".into(), Json::int(values as i64)),
+                    ("registrations".into(), Json::int(regs as i64)),
+                    (
+                        "prefix_registrations".into(),
+                        Json::int(prefix_regs as i64),
+                    ),
+                    ("dll_registrations".into(), Json::int(dll_regs as i64)),
+                    (
+                        "hives_found".into(),
+                        Json::int(ai.registry_hives.len() as i64),
+                    ),
+                ])
+            },
+        ),
         (
             "context_prerequisites".into(),
             Json::Obj({
@@ -8476,13 +8788,7 @@ pub fn write_kit(
         ));
     }
     write_text(&out.join("inventory.txt"), &(inv.join("\n") + "\n"))?;
-    write_text(
-        &out.join("registry.txt"),
-        &format!(
-            "# {TOOL_VERSION} registry\n# Registry hives parsed: keys 0 values 0.\n# {}\n",
-            registry_note(&ai.registry_hives)
-        ),
-    )?;
+    write_text(&out.join("registry.txt"), &registry_txt(ai))?;
     let ram_mb = (ai.ram_end as i64 - ai.ram_start as i64) / (1024 * 1024);
     write_text(
         &out.join("profile.txt"),
@@ -8581,14 +8887,18 @@ pub fn write_kit(
             .and_then(|v| v.as_i64())
             .unwrap_or(0)
     };
-    let registry_line = if ai.registry_hives.is_empty() {
-        "PASS keys 0 values 0 (no hives found in image)".to_string()
-    } else {
-        format!(
-            "PASS keys 0 values 0 ({} hive(s) found, not parsed)",
-            ai.registry_hives.len()
-        )
-    };
+    let (reg_files, reg_keys, reg_values, reg_regs, reg_prefix, reg_dll) =
+        registry_fdf_totals(ai);
+    let registry_line = format!(
+        "PASS keys {reg_keys} values {reg_values} (default-registry files {reg_files}, \
+         registrations {reg_regs}, prefix_registrations {reg_prefix}, \
+         dll_registrations {reg_dll}; hives {})",
+        if ai.registry_hives.is_empty() {
+            "none found".to_string()
+        } else {
+            format!("{} found, not parsed", ai.registry_hives.len())
+        }
+    );
     let mut checks: Vec<(String, String)> = vec![
         ("overall".into(), "PASS".into()),
         (
@@ -8808,6 +9118,47 @@ mod tests {
         assert_eq!(
             h.hexdigest(),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn opaque_reapply_after_dup_normalization() {
+        // A rewritten duplicate copy keeps its own deref
+        // evidence; re-applying opaque typing to the canonical
+        // declaration restores the refinement the copy lost,
+        // guarded to positions in its own inference prototype.
+        let mut r = ResolvedExport::new(Export {
+            ordinal: 1,
+            name: Some("Foo".to_string()),
+            rva: 0,
+            forwarder: None,
+        });
+        r.c_name = "Foo".to_string();
+        r.prototype = "DWORD Foo(LPVOID a0);".to_string();
+        r.sig_evidence = vec![
+            "arg0:deref-size>=12-widths-4-r".to_string(),
+            "arg0:deref-offsets-2-maxgap-4".to_string(),
+            "arg1:deref-size>=12-widths-4-r".to_string(),
+            "arg1:deref-offsets-2-maxgap-4".to_string(),
+        ];
+        // Canonical declaration has a second LPVOID the copy's
+        // own prototype does not: only arg0 is refined.
+        assert_eq!(
+            apply_opaque_types_guarded(
+                "DWORD Foo(LPVOID pv, LPVOID pv2)",
+                &r,
+                1
+            ),
+            "DWORD Foo(WINCE_KIT_OPAQUE_MIN8 *pv, LPVOID pv2)"
+        );
+        // Idempotent once refined.
+        assert_eq!(
+            apply_opaque_types_guarded(
+                "DWORD Foo(WINCE_KIT_OPAQUE_MIN8 *pv, LPVOID pv2)",
+                &r,
+                1
+            ),
+            "DWORD Foo(WINCE_KIT_OPAQUE_MIN8 *pv, LPVOID pv2)"
         );
     }
 

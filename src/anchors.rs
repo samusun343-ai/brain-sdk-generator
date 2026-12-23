@@ -163,6 +163,25 @@ fn fs<'a>(v: &'a Json, key: &str) -> Option<&'a str> {
 }
 
 pub fn build_index(analyses: &[Json]) -> AnchorIndex {
+    build_index_with_pooling(analyses, true)
+}
+
+/// As `build_index`, with forwarder identity pooling of the
+/// callsite anchors (cycle 110) optionally disabled.  Pooling
+/// mirrors the inference-side site pooling
+/// (`infer::forwarder_identity_classes`): a site importing
+/// through a forwarder name is original evidence for every
+/// declaration of the same implementation, so the pooled
+/// evidence-tag counts reconcile against anchors under each
+/// member.  The anchor itself (caller module + RVA) is
+/// unchanged, so the same original evidence stays traceable
+/// across identity copies and is never a second vote inside
+/// one declaration.  Disabled when the twin source is masked
+/// (LOSO), matching the inference pooling gate.
+pub fn build_index_with_pooling(
+    analyses: &[Json],
+    pool_forwarder: bool,
+) -> AnchorIndex {
     // Ordinal imports carry `Ordinal_N` as target key; resolve
     // to the export key exactly as inference does
     // (`infer::resolve_ordinal_key`), otherwise most call
@@ -361,6 +380,80 @@ pub fn build_index(analyses: &[Json]) -> AnchorIndex {
                     .owncode
                     .entry((module.to_lowercase(), key.to_string()))
                     .or_insert_with(|| (module.clone(), rva & !1));
+            }
+        }
+    }
+    if pool_forwarder {
+        for class in crate::infer::forwarder_identity_classes(analyses) {
+            let members: Vec<(String, String)> = class
+                .into_iter()
+                .map(|(m, k)| (m.to_lowercase(), k))
+                .collect();
+            let mut pooled_set: BTreeSet<(String, i64)> = BTreeSet::new();
+            let mut pooled_attr: BTreeMap<(String, i64), SiteAttr> =
+                BTreeMap::new();
+            for member in &members {
+                if let Some(set) = call_sets.get(member) {
+                    pooled_set.extend(set.iter().cloned());
+                }
+                if let Some(am) = attr_map.get(member) {
+                    for (site, attr) in am {
+                        match pooled_attr.get_mut(site) {
+                            None => {
+                                pooled_attr.insert(site.clone(), attr.clone());
+                            }
+                            Some(existing) => {
+                                // Same anchor under two members:
+                                // merge like duplicate records of
+                                // one site (counts sum, argc
+                                // conflict fails closed).
+                                match (existing.argc, attr.argc) {
+                                    (None, a) => existing.argc = a,
+                                    (Some(x), Some(y)) if x != y => {
+                                        existing.argc = None
+                                    }
+                                    _ => {}
+                                }
+                                existing.nand |= attr.nand;
+                                for (dst, src) in [
+                                    (&mut existing.setup, &attr.setup),
+                                    (&mut existing.outuse, &attr.outuse),
+                                ] {
+                                    for (p, k, c) in src {
+                                        if let Some(e) = dst
+                                            .iter_mut()
+                                            .find(|(pp, kk, _)| {
+                                                pp == p && kk == k
+                                            })
+                                        {
+                                            e.2 += c;
+                                        } else {
+                                            dst.push((*p, *k, *c));
+                                        }
+                                    }
+                                }
+                                for (p, c) in &attr.outflow {
+                                    if let Some(e) = existing
+                                        .outflow
+                                        .iter_mut()
+                                        .find(|(pp, _)| pp == p)
+                                    {
+                                        e.1 += c;
+                                    } else {
+                                        existing.outflow.push((*p, *c));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if pooled_set.is_empty() {
+                continue;
+            }
+            for member in members {
+                call_sets.insert(member.clone(), pooled_set.clone());
+                attr_map.insert(member, pooled_attr.clone());
             }
         }
     }
@@ -1616,5 +1709,95 @@ mod tests {
         assert!(contract.contains(&site(0x2000, SITE_PROVIDER_TABLE)));
         assert!(contract
             .contains(&site(0x3100, SITE_PROVIDER_DISPATCH)));
+    }
+}
+
+#[cfg(test)]
+mod forwarder_pooling_tests {
+    use super::*;
+    use crate::model::Json;
+
+    fn obj(fields: Vec<(&str, Json)>) -> Json {
+        Json::Obj(
+            fields
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn anchors_pool_across_forwarder_identity() {
+        // One site imports through the forwarder name (a.dll
+        // Foo -> b.dll Baz), one imports the target directly.
+        // Both members must carry both anchors; with pooling
+        // disabled each carries only its direct site.
+        let analyses = vec![
+            obj(vec![
+                ("module", Json::str("caller.dll")),
+                (
+                    "callsites",
+                    Json::Arr(vec![
+                        obj(vec![
+                            ("target_dll", Json::str("a.dll")),
+                            ("target_key", Json::str("Foo")),
+                            ("caller_rva", Json::int(0x1000)),
+                            ("argc", Json::int(2)),
+                        ]),
+                        obj(vec![
+                            ("target_dll", Json::str("b.dll")),
+                            ("target_key", Json::str("Baz")),
+                            ("caller_rva", Json::int(0x2000)),
+                            ("argc", Json::int(2)),
+                        ]),
+                    ]),
+                ),
+                ("exports", Json::Arr(vec![])),
+                ("owncode", obj(vec![])),
+            ]),
+            obj(vec![
+                ("module", Json::str("a.dll")),
+                ("callsites", Json::Arr(vec![])),
+                (
+                    "exports",
+                    Json::Arr(vec![obj(vec![
+                        ("key", Json::str("Foo")),
+                        ("ordinal", Json::int(1)),
+                        ("rva", Json::int(0x3000)),
+                        ("forwarder", Json::str("B.Baz")),
+                    ])]),
+                ),
+                ("owncode", obj(vec![])),
+            ]),
+            obj(vec![
+                ("module", Json::str("b.dll")),
+                ("callsites", Json::Arr(vec![])),
+                (
+                    "exports",
+                    Json::Arr(vec![obj(vec![
+                        ("key", Json::str("Baz")),
+                        ("ordinal", Json::int(7)),
+                        ("rva", Json::int(0x4000)),
+                        ("forwarder", Json::Null),
+                    ])]),
+                ),
+                ("owncode", obj(vec![("Baz", obj(vec![]))])),
+            ]),
+        ];
+        let pooled = build_index(&analyses);
+        for key in [
+            ("a.dll".to_string(), "Foo".to_string()),
+            ("b.dll".to_string(), "Baz".to_string()),
+        ] {
+            assert_eq!(pooled.callsites.get(&key).map(|v| v.len()), Some(2));
+            assert_eq!(pooled.site_attrs.get(&key).map(|v| v.len()), Some(2));
+        }
+        let unpooled = build_index_with_pooling(&analyses, false);
+        for key in [
+            ("a.dll".to_string(), "Foo".to_string()),
+            ("b.dll".to_string(), "Baz".to_string()),
+        ] {
+            assert_eq!(unpooled.callsites.get(&key).map(|v| v.len()), Some(1));
+        }
     }
 }

@@ -34,6 +34,7 @@ pub mod dispatch;
 pub mod final_witness;
 pub mod dynreg;
 pub mod extras;
+pub mod fdf;
 pub mod fat;
 pub mod opstr;
 pub mod owncode;

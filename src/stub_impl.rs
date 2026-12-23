@@ -26,7 +26,7 @@
 use crate::dynreg::{derive_dynamic_registration, DynDoc};
 use crate::model::{filed_argc, parse_prototype, Entry, Json, Results};
 use crate::scan::{scan_function_owncode, OwnCode};
-use crate::trap::{derive_from_mods, disasm, owner_mod, Derivation, Mod};
+use crate::trap::{derive_from_mods, disasm, info_entry_sane, owner_mod, Derivation, Mod};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub const RULE_TAG: &str = "stub-impl:impl-argc";
@@ -517,7 +517,7 @@ pub fn census_impl(
             impl_va,
             owner: om_b,
             info,
-            info_sane: e1 == Some(0),
+            info_sane: info_entry_sane(e0.unwrap_or(0), e1.unwrap_or(0)),
             mult,
         });
     }
@@ -550,7 +550,7 @@ pub fn census_impl(
         impl_va: Some(impl_va),
         owner,
         info: Some(info),
-        info_sane: ent.info_e1 == 0,
+        info_sane: info_entry_sane(ent.info_e0, ent.info_e1),
         mult,
     })
 }

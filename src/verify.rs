@@ -1587,10 +1587,54 @@ pub fn verify_kit(
                 "registry.txt mentions HKCU data (must be HKLM-only)".into(),
             );
         }
-        if !reg.contains("keys 0") {
-            failures.push(
-                "registry.txt does not state parsed key count".into(),
-            );
+        // Default-registry (.fdf) record (cycle 132 / P74):
+        // registry.txt states parsed keys/values/registrations
+        // and lists one REGISTER line per registration key;
+        // both must agree with manifest counts.registry when
+        // present (older kits without it only need the stated
+        // counts).
+        let stated = |label: &str| -> Option<i64> {
+            reg.split_whitespace()
+                .collect::<Vec<_>>()
+                .windows(2)
+                .find(|w| w[0] == label)
+                .and_then(|w| {
+                    w[1].trim_end_matches(['.', ',']).parse::<i64>().ok()
+                })
+        };
+        match (stated("keys"), stated("values")) {
+            (Some(_), Some(_)) => {}
+            _ => failures.push(
+                "registry.txt does not state parsed key/value counts".into(),
+            ),
+        }
+        if let Some(reg_counts) = counts.get("registry") {
+            for (label, field) in [
+                ("keys", "keys"),
+                ("values", "values"),
+                ("registrations", "registrations"),
+                ("prefix_registrations", "prefix_registrations"),
+                ("dll_registrations", "dll_registrations"),
+            ] {
+                let expect = json_i64(reg_counts.get(field));
+                if stated(label) != Some(expect) {
+                    failures.push(format!(
+                        "registry.txt stated {label} {:?} != manifest counts.registry.{field} {expect}",
+                        stated(label)
+                    ));
+                }
+            }
+            let register_lines = reg
+                .lines()
+                .filter(|l| l.starts_with("REGISTER "))
+                .count() as i64;
+            let expect_regs = json_i64(reg_counts.get("registrations"));
+            if register_lines != expect_regs {
+                failures.push(format!(
+                    "registry.txt has {register_lines} REGISTER lines, \
+                     expected {expect_regs} (manifest counts.registry.registrations)"
+                ));
+            }
         }
     }
     let prov_path = kit.join("provenance.json");
