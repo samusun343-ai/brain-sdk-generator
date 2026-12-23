@@ -67,6 +67,21 @@
 //!   derived layer and has no original evidence by design,
 //!   like display/twin/derived-layer.
 //!
+//! - `per_tag_external` (cycle 242, AJ2/P92): for an
+//!   unmatched per-tag record whose generation-time
+//!   provenance sites lie outside the receiver's own
+//!   callsite set (clone/propagation receivers), the donor
+//!   side reference itself, `[[caller_module, caller_rva,
+//!   multiplicity], ...]`, recorded only when the
+//!   multiplicities sum to the tag's claimed count, at
+//!   least one site is external to the receiver, and every
+//!   site exists in the anchor index's callsite universe
+//!   (fail closed otherwise).  This is lineage of the same
+//!   original evidence, not an independent vote, and no
+//!   type decision or display reads it; the receiver's
+//!   `per_tag` record stays empty (unmatched), so no
+//!   coverage claim expands.
+//!
 //! Honest limitation: for aggregate (census) tags the anchor
 //! set is the family's contributing-candidate site set, a
 //! superset of the sites that produced that exact tag.
@@ -694,6 +709,70 @@ fn provenance_hits(
     Some(hits.into_iter().collect())
 }
 
+/// External-site provenance record (cycle 242, AJ2/P92):
+/// the donor-side reference for an unmatched tag whose
+/// generation-time provenance sites are not all in the
+/// receiver's callsite set.  Fail closed: returns None
+/// unless (a) the recorded multiplicities sum exactly to
+/// the claimed count (> 0), (b) at least one recorded
+/// site is absent from the receiver's call sites (the
+/// all-local case is the `per_tag` path above), and
+/// (c) every recorded site exists in the anchor index's
+/// callsite universe (`global_sites`, built from the same
+/// analyses the index came from, so a masked source yields
+/// no record).  Condition (c) excludes fabricated or stale
+/// references; it does not require the site's target to be
+/// a declaration in the results population (cycle-242
+/// diagnosis: the residual sites all target index keys
+/// outside that population).  Record-only lineage of the
+/// same original evidence, never an independent vote.
+fn provenance_external(
+    entry: &Json,
+    tag: &str,
+    claimed: i64,
+    call_sites: &[(String, i64)],
+    global_sites: &BTreeSet<(&str, i64)>,
+) -> Option<Vec<(String, i64, i64)>> {
+    if claimed <= 0 {
+        return None;
+    }
+    let prov = entry.get("sig_tag_provenance")?;
+    let rec = prov
+        .fields()
+        .iter()
+        .find(|(k, _)| k.to_lowercase() == tag)
+        .map(|(_, v)| v)?;
+    let sites = rec.get("sites")?.as_arr()?;
+    let mut merged: BTreeMap<(String, i64), i64> = BTreeMap::new();
+    let mut total = 0i64;
+    for site in sites {
+        let parts = site.as_arr()?;
+        let module = parts.first()?.as_str()?;
+        let rva = parts.get(1)?.as_i64()?;
+        let mult = parts.get(2)?.as_i64()?;
+        if mult <= 0 || !global_sites.contains(&(module, rva)) {
+            return None;
+        }
+        *merged.entry((module.to_string(), rva)).or_insert(0) += mult;
+        total += mult;
+    }
+    if total != claimed || merged.is_empty() {
+        return None;
+    }
+    if merged
+        .keys()
+        .all(|site| call_sites.iter().any(|local| local == site))
+    {
+        return None;
+    }
+    Some(
+        merged
+            .into_iter()
+            .map(|((module, rva), mult)| (module, rva, mult))
+            .collect(),
+    )
+}
+
 /// Claimed count of a per-tag in-scope tag, if it has one.
 fn tag_claimed(tag: &str) -> Option<i64> {
     if let Some((_, _, _, n)) = parse_arg_tag(tag) {
@@ -704,14 +783,18 @@ fn tag_claimed(tag: &str) -> Option<i64> {
         .and_then(|t| t.parse::<i64>().ok())
 }
 
-/// Returns (per_tag, per_tag_unmatched, matched, unmatched).
+/// Returns (per_tag, per_tag_unmatched, per_tag_external,
+/// matched, unmatched).  `global_sites` is the anchor
+/// index's callsite universe, used only to validate
+/// external-site provenance records (cycle 242).
 fn per_tag_records(
     entry: &Json,
     tags: &[String],
     attrs: &[SiteAttr],
     kind_names: &[String],
     call_sites: &[(String, i64)],
-) -> (Json, Json, usize, usize) {
+    global_sites: &BTreeSet<(&str, i64)>,
+) -> (Json, Json, Json, usize, usize) {
     let argc = prototype_argc(entry);
     let agreeing: Vec<bool> = attrs
         .iter()
@@ -723,6 +806,7 @@ fn per_tag_records(
         .collect();
     let mut out: Vec<(String, Json)> = Vec::new();
     let mut diag: Vec<(String, Json)> = Vec::new();
+    let mut external: Vec<(String, Json)> = Vec::new();
     let (mut matched, mut unmatched) = (0usize, 0usize);
     for tag in tags {
         // Generation-time provenance first (cycle 239): the
@@ -915,6 +999,36 @@ fn per_tag_records(
             } else {
                 unmatched += 1;
                 out.push((tag.clone(), Json::Arr(Vec::new())));
+                // External-site provenance (cycle 242): the
+                // receiver stays unmatched in `per_tag`; the
+                // donor-side reference is recorded in
+                // parallel only under the fail-closed
+                // conditions of `provenance_external`.
+                if let Some(sites) = tag_claimed(tag).and_then(|n| {
+                    provenance_external(
+                        entry,
+                        tag,
+                        n,
+                        call_sites,
+                        global_sites,
+                    )
+                }) {
+                    external.push((
+                        tag.clone(),
+                        Json::Arr(
+                            sites
+                                .into_iter()
+                                .map(|(module, rva, mult)| {
+                                    Json::Arr(vec![
+                                        Json::str(&module),
+                                        Json::int(rva),
+                                        Json::int(mult),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ));
+                }
                 diag.push((
                     tag.clone(),
                     Json::Obj(vec![
@@ -944,7 +1058,15 @@ fn per_tag_records(
     out.dedup_by(|a, b| a.0 == b.0);
     diag.sort_by(|a, b| a.0.cmp(&b.0));
     diag.dedup_by(|a, b| a.0 == b.0);
-    (Json::Obj(out), Json::Obj(diag), matched, unmatched)
+    external.sort_by(|a, b| a.0.cmp(&b.0));
+    external.dedup_by(|a, b| a.0 == b.0);
+    (
+        Json::Obj(out),
+        Json::Obj(diag),
+        Json::Obj(external),
+        matched,
+        unmatched,
+    )
 }
 
 fn anchor_json(module: &str, rva: i64, kind: i64) -> Json {
@@ -1009,6 +1131,14 @@ pub fn attach(results: &mut Json, index: &AnchorIndex) -> (usize, usize) {
             }
         }
     }
+    // Callsite universe of the anchor index (cycle 242):
+    // borrowed references, used only to validate
+    // external-site provenance records fail-closed.
+    let global_sites: BTreeSet<(&str, i64)> = index
+        .callsites
+        .values()
+        .flat_map(|sites| sites.iter().map(|(m, rva)| (m.as_str(), *rva)))
+        .collect();
     let mut entries_with = 0usize;
     let mut records = 0usize;
     for (module, mod_out) in results.fields_mut() {
@@ -1153,14 +1283,20 @@ pub fn attach(results: &mut Json, index: &AnchorIndex) -> (usize, usize) {
                 .get(&lookup)
                 .map(|v| v.as_slice())
                 .unwrap_or(empty_sites);
-            let (per_tag, per_tag_unmatched, _pt_match, _pt_unmatch) =
-                per_tag_records(
-                    entry,
-                    &tags,
-                    attrs,
-                    &index.kind_names,
-                    call_sites,
-                );
+            let (
+                per_tag,
+                per_tag_unmatched,
+                per_tag_external,
+                _pt_match,
+                _pt_unmatch,
+            ) = per_tag_records(
+                entry,
+                &tags,
+                attrs,
+                &index.kind_names,
+                call_sites,
+                &global_sites,
+            );
             entry.set(
                 "sig_anchors",
                 Json::Obj(vec![
@@ -1168,6 +1304,10 @@ pub fn attach(results: &mut Json, index: &AnchorIndex) -> (usize, usize) {
                     (
                         "per_tag_unmatched".to_string(),
                         per_tag_unmatched,
+                    ),
+                    (
+                        "per_tag_external".to_string(),
+                        per_tag_external,
                     ),
                     ("callsites".to_string(), Json::Arr(calls)),
                     ("owncode".to_string(), Json::Arr(own)),
@@ -1703,6 +1843,114 @@ mod tests {
             assert!(anchors.get("per_tag_unmatched").unwrap()
                 .get("arg0:setup-const-5").is_some());
         }
+    }
+
+    #[test]
+    fn per_tag_external_record() {
+        // Cycle 242 (AJ2/P92): a clone receiver whose
+        // provenance sites target a donor declaration (here
+        // a different target key, so the sites are in the
+        // anchor index but not in the receiver's callsite
+        // set) stays unmatched in `per_tag` and gains a
+        // donor-side `per_tag_external` reference.  Sum
+        // mismatch, a site absent from the index universe,
+        // and the all-local case record nothing external
+        // (fail closed, no misattribution).
+        let site = |target_dll: &str, target_key: &str, rva: i64| {
+            obj(vec![
+                ("target_dll", Json::str(target_dll)),
+                ("target_key", Json::str(target_key)),
+                ("caller_rva", Json::int(rva)),
+                ("argc", Json::int(1)),
+                ("arg_setup", obj(vec![("0", obj(vec![("const", Json::int(1))]))])),
+                ("arg_out_use", obj(vec![])),
+                ("arg_out_flow", Json::Arr(vec![])),
+            ])
+        };
+        let analyses = vec![obj(vec![
+            ("module", Json::str("c.dll")),
+            ("callsites", Json::Arr(vec![
+                site("t.dll", "Foo", 0x100),     // receiver site
+                site("donor.dll", "Bar", 0x300), // donor site
+            ])),
+            ("exports", Json::Arr(vec![])),
+            ("owncode", obj(vec![])),
+        ])];
+        let index = build_index(&analyses);
+        let entry = |prov_sites: Vec<Json>| {
+            obj(vec![("t.dll", obj(vec![("Foo", obj(vec![
+                ("prototype", Json::str("DWORD Foo(DWORD a0);")),
+                ("sig_evidence", Json::Arr(vec![
+                    Json::str("arg0:setup-const-5"),
+                ])),
+                ("sig_tag_provenance", obj(vec![
+                    ("arg0:setup-const-5", obj(vec![
+                        ("gen_argc", Json::int(1)),
+                        ("gen_register_part", Json::int(1)),
+                        ("sites", Json::Arr(prov_sites)),
+                    ])),
+                ])),
+            ]))]))])
+        };
+        let prov_site = |module: &str, rva: i64, mult: i64| {
+            Json::Arr(vec![
+                Json::str(module),
+                Json::int(rva),
+                Json::int(mult),
+            ])
+        };
+        // Valid external reference: per_tag stays empty,
+        // external records the donor site verbatim.
+        let mut results = entry(vec![prov_site("c.dll", 0x300, 5)]);
+        attach(&mut results, &index);
+        let anchors = results.get("t.dll").and_then(|m| m.get("Foo"))
+            .and_then(|e| e.get("sig_anchors")).unwrap().clone();
+        assert!(anchors.get("per_tag").unwrap()
+            .get("arg0:setup-const-5").unwrap().as_arr().unwrap()
+            .is_empty());
+        let ext = anchors.get("per_tag_external").unwrap()
+            .get("arg0:setup-const-5").unwrap().as_arr().unwrap();
+        assert_eq!(ext.len(), 1);
+        let rec = ext[0].as_arr().unwrap();
+        assert_eq!(rec[0].as_str(), Some("c.dll"));
+        assert_eq!(rec[1].as_i64(), Some(0x300));
+        assert_eq!(rec[2].as_i64(), Some(5));
+        // Fail closed: sum mismatch / site absent from the
+        // index universe / unknown caller module.
+        for bad in [
+            vec![prov_site("c.dll", 0x300, 4)],
+            vec![prov_site("c.dll", 0x999, 5)],
+            vec![prov_site("other.dll", 0x300, 5)],
+            vec![prov_site("c.dll", 0x300, 3), prov_site("c.dll", 0x999, 2)],
+        ] {
+            let mut results = entry(bad);
+            attach(&mut results, &index);
+            let anchors = results.get("t.dll").and_then(|m| m.get("Foo"))
+                .and_then(|e| e.get("sig_anchors")).unwrap().clone();
+            assert!(anchors.get("per_tag_external").unwrap()
+                .fields().is_empty());
+            assert!(anchors.get("per_tag").unwrap()
+                .get("arg0:setup-const-5").unwrap().as_arr().unwrap()
+                .is_empty());
+        }
+        // All-local provenance is the per_tag path: it
+        // reconciles there and records nothing external.
+        let mut results = entry(vec![prov_site("c.dll", 0x100, 5)]);
+        attach(&mut results, &index);
+        let anchors = results.get("t.dll").and_then(|m| m.get("Foo"))
+            .and_then(|e| e.get("sig_anchors")).unwrap().clone();
+        assert_eq!(anchors.get("per_tag").unwrap()
+            .get("arg0:setup-const-5").unwrap().as_arr().unwrap()
+            .len(), 1);
+        assert!(anchors.get("per_tag_external").unwrap()
+            .fields().is_empty());
+        // Masked source (empty index): no external record.
+        let mut results = entry(vec![prov_site("c.dll", 0x300, 5)]);
+        attach(&mut results, &build_index(&[]));
+        let anchors = results.get("t.dll").and_then(|m| m.get("Foo"))
+            .and_then(|e| e.get("sig_anchors")).unwrap().clone();
+        assert!(anchors.get("per_tag_external").unwrap()
+            .fields().is_empty());
     }
 
     #[test]
