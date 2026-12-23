@@ -1137,6 +1137,58 @@ pub fn callsite_register_agrees(site_argc: Option<i64>, kept_argc: Option<i64>) 
     }
 }
 
+/// Generation-time per-tag provenance record (cycle 239, AI6;
+/// P49/P56 lineage extension).  Record-only: no type decision
+/// reads `sig_tag_provenance`; only the anchors per-tag
+/// reconciliation may use it to map a tag back to the exact
+/// agreeing sites that contributed at generation time, instead
+/// of re-deriving the set under the final prototype (the
+/// mismatch mechanism behind the 347 unmatched per-tag records
+/// classified in cycle 228).  Returns None (fail closed, no
+/// record) unless the contributing multiplicities sum exactly
+/// to the tag's claimed count `expected`.
+pub fn tag_provenance_record(
+    gen_argc: Option<i64>,
+    expected: i64,
+    sites: Vec<(String, i64, i64)>,
+) -> Option<Json> {
+    let mut merged: BTreeMap<(String, i64), i64> = BTreeMap::new();
+    for (module, rva, mult) in sites {
+        if mult > 0 {
+            *merged.entry((module, rva)).or_insert(0) += mult;
+        }
+    }
+    let total: i64 = merged.values().sum();
+    if expected <= 0 || total != expected || merged.is_empty() {
+        return None;
+    }
+    Some(obj(vec![
+        (
+            "gen_argc",
+            gen_argc.map(Json::int).unwrap_or(Json::Null),
+        ),
+        (
+            "gen_register_part",
+            register_part(gen_argc).map(Json::int).unwrap_or(Json::Null),
+        ),
+        (
+            "sites",
+            Json::Arr(
+                merged
+                    .into_iter()
+                    .map(|((module, rva), mult)| {
+                        Json::Arr(vec![
+                            Json::str(&module),
+                            Json::int(rva),
+                            Json::int(mult),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ]))
+}
+
 pub fn caller_origin(module_name: &str) -> &'static str {
     if module_name.contains('\\') || module_name.contains('/') {
         "file"
@@ -4081,8 +4133,27 @@ pub fn infer_one(
         })
         .collect();
     let n_nand_agree = agreeing.iter().filter(|s| s.caller_nand).count();
+    // Generation-time per-tag provenance (cycle 239, record-only;
+    // see tag_provenance_record).  Filled at each in-scope tag
+    // emission below from the same agreeing set the tag was
+    // aggregated over.
+    let mut tag_prov: BTreeMap<String, Json> = BTreeMap::new();
     if n_nand_agree > 0 {
-        evidence.push(format!("nand:callsites:{n_nand_agree}-agree"));
+        let tag = format!("nand:callsites:{n_nand_agree}-agree");
+        evidence.push(tag.clone());
+        let sites: Vec<(String, i64, i64)> = agreeing
+            .iter()
+            .filter(|s| s.caller_nand)
+            .filter_map(|s| {
+                fi(s.site, "caller_rva")
+                    .map(|rva| (s.caller_module.to_string(), rva, 1))
+            })
+            .collect();
+        if let Some(rec) =
+            tag_provenance_record(argc, n_nand_agree as i64, sites)
+        {
+            tag_prov.insert(tag, rec);
+        }
     }
     let agreeing_votes = |pos: i64| -> BTreeMap<String, i64> {
         let mut votes: BTreeMap<String, i64> = BTreeMap::new();
@@ -4498,7 +4569,28 @@ pub fn infer_one(
             // out parameters and string buffers from struct
             // pointers.  Recorded for every position.
             for (kind, n) in agreeing_setup(pos) {
-                evidence.push(format!("arg{pos}:setup-{kind}-{n}"));
+                let tag = format!("arg{pos}:setup-{kind}-{n}");
+                evidence.push(tag.clone());
+                let sites: Vec<(String, i64, i64)> = agreeing
+                    .iter()
+                    .filter_map(|s| {
+                        let c = site_pos_map(s.site, "arg_setup", pos)
+                            .and_then(|m| m.get(&kind))
+                            .and_then(|c| c.as_i64())
+                            .unwrap_or(0);
+                        if c > 0 {
+                            fi(s.site, "caller_rva").map(|rva| {
+                                (s.caller_module.to_string(), rva, c)
+                            })
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if let Some(rec) = tag_provenance_record(argc, n, sites)
+                {
+                    tag_prov.insert(tag, rec);
+                }
             }
             // Post-call out-param consumption census: how the
             // caller uses the value written through a
@@ -4527,10 +4619,67 @@ pub fn infer_one(
                     }
                 }
                 for (kind, n) in outuse {
-                    evidence.push(format!("arg{pos}:outuse-{kind}-{n}"));
+                    let tag = format!("arg{pos}:outuse-{kind}-{n}");
+                    evidence.push(tag.clone());
+                    let sites: Vec<(String, i64, i64)> = agreeing
+                        .iter()
+                        .filter_map(|s| {
+                            let c = site_pos_map(
+                                s.site,
+                                "arg_out_use",
+                                pos,
+                            )
+                            .and_then(|m| m.get(&kind))
+                            .and_then(|c| c.as_i64())
+                            .unwrap_or(0);
+                            if c > 0 {
+                                fi(s.site, "caller_rva").map(|rva| {
+                                    (s.caller_module.to_string(), rva, c)
+                                })
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    if let Some(rec) =
+                        tag_provenance_record(argc, n, sites)
+                    {
+                        tag_prov.insert(tag, rec);
+                    }
                 }
                 if outflow > 0 {
-                    evidence.push(format!("arg{pos}:outflow-{outflow}"));
+                    let tag = format!("arg{pos}:outflow-{outflow}");
+                    evidence.push(tag.clone());
+                    let sites: Vec<(String, i64, i64)> = agreeing
+                        .iter()
+                        .filter_map(|s| {
+                            let c = match s.site.get("arg_out_flow") {
+                                Some(Json::Arr(flow)) => flow
+                                    .iter()
+                                    .filter(|f| {
+                                        f.as_arr()
+                                            .and_then(|a| a.first())
+                                            .and_then(|v| v.as_i64())
+                                            == Some(pos)
+                                    })
+                                    .count()
+                                    as i64,
+                                _ => 0,
+                            };
+                            if c > 0 {
+                                fi(s.site, "caller_rva").map(|rva| {
+                                    (s.caller_module.to_string(), rva, c)
+                                })
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    if let Some(rec) =
+                        tag_provenance_record(argc, outflow, sites)
+                    {
+                        tag_prov.insert(tag, rec);
+                    }
                 }
                 {
                     let mut classes: BTreeMap<String, i64> = BTreeMap::new();
@@ -5088,8 +5237,19 @@ pub fn infer_one(
             }
         }
     }
+    // Record-only generation-time provenance (cycle 239): a
+    // parallel field, present only when at least one in-scope
+    // tag was recorded.  No type decision reads it.
+    let prov_field: Vec<(&str, Json)> = if tag_prov.is_empty() {
+        Vec::new()
+    } else {
+        vec![(
+            "sig_tag_provenance",
+            Json::Obj(tag_prov.into_iter().collect()),
+        )]
+    };
     if !has_code_evidence {
-        return obj(vec![
+        let mut fields = vec![
             ("prototype", Json::str(&format!("void *{key}(void);"))),
             ("sig_source", Json::str("unknown")),
             ("sig_confidence", Json::str("none")),
@@ -5097,10 +5257,12 @@ pub fn infer_one(
                 "sig_evidence",
                 Json::Arr(evidence.into_iter().map(Json::Str).collect()),
             ),
-        ]);
+        ];
+        fields.extend(prov_field);
+        return obj(fields);
     }
     let proto = build_inferred_prototype(key, argc, &arg_types, ret);
-    obj(vec![
+    let mut fields = vec![
         ("prototype", Json::str(&proto)),
         ("sig_source", Json::str("inferred")),
         ("sig_confidence", Json::str(confidence)),
@@ -5108,7 +5270,9 @@ pub fn infer_one(
             "sig_evidence",
             Json::Arr(evidence.into_iter().map(Json::Str).collect()),
         ),
-    ])
+    ];
+    fields.extend(prov_field);
+    obj(fields)
 }
 
 const DYNINV_BLOCK: [&str; 7] = [
@@ -8110,6 +8274,43 @@ mod rename_patch_tests {
         // Idempotent re-toggle to the renamed state.
         apply_rename_patch(&mut toggled, &patch, true);
         assert_eq!(toggled, expected);
+    }
+
+    #[test]
+    fn tag_provenance_record_fail_closed() {
+        // Cycle 239 (AI6): exact sum records, merged
+        // duplicates; any mismatch records nothing.
+        let rec = tag_provenance_record(
+            Some(6),
+            5,
+            vec![
+                ("c.dll".to_string(), 0x100, 2),
+                ("c.dll".to_string(), 0x100, 1),
+                ("d.dll".to_string(), 0x200, 2),
+            ],
+        )
+        .unwrap();
+        assert_eq!(rec.get("gen_argc").unwrap().as_i64(), Some(6));
+        assert_eq!(
+            rec.get("gen_register_part").unwrap().as_i64(),
+            Some(4)
+        );
+        let sites = rec.get("sites").unwrap().as_arr().unwrap();
+        assert_eq!(sites.len(), 2);
+        assert_eq!(sites[0].as_arr().unwrap()[2].as_i64(), Some(3));
+        assert!(tag_provenance_record(
+            Some(2),
+            5,
+            vec![("c.dll".to_string(), 0x100, 4)],
+        )
+        .is_none());
+        assert!(tag_provenance_record(Some(2), 0, vec![]).is_none());
+        assert!(tag_provenance_record(
+            None,
+            1,
+            vec![("c.dll".to_string(), 0x100, 1)],
+        )
+        .is_some());
     }
 
     #[test]

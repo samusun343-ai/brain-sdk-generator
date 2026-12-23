@@ -646,12 +646,71 @@ fn parse_arg_tag(tag: &str) -> Option<(i64, &str, Option<&str>, i64)> {
 /// variadic conversion, post-hoc argc correction) from
 /// aggregate data alone: a tag generated under a different
 /// register part reproduces its claimed n at that k.
+/// Generation-time provenance hits (cycle 239, AI6): when the
+/// entry carries a `sig_tag_provenance` record for this tag
+/// (written at tag generation time in infer, record-only), map
+/// its contributing sites to anchor indices.  Fail closed:
+/// returns None unless every recorded site exists in the
+/// anchor list and the multiplicities sum exactly to the
+/// tag's claimed count, in which case the caller falls back
+/// to the re-derivation path below.  This records the exact
+/// generating set; it is lineage of the same original
+/// evidence, not an independent vote.
+fn provenance_hits(
+    entry: &Json,
+    tag: &str,
+    claimed: i64,
+    call_sites: &[(String, i64)],
+) -> Option<Vec<(i64, i64)>> {
+    if claimed <= 0 {
+        return None;
+    }
+    let prov = entry.get("sig_tag_provenance")?;
+    let rec = prov
+        .fields()
+        .iter()
+        .find(|(k, _)| k.to_lowercase() == tag)
+        .map(|(_, v)| v)?;
+    let sites = rec.get("sites")?.as_arr()?;
+    let mut hits: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut total = 0i64;
+    for site in sites {
+        let parts = site.as_arr()?;
+        let module = parts.first()?.as_str()?;
+        let rva = parts.get(1)?.as_i64()?;
+        let mult = parts.get(2)?.as_i64()?;
+        if mult <= 0 {
+            return None;
+        }
+        let idx = call_sites
+            .iter()
+            .position(|(m, r)| m == module && *r == rva)?;
+        *hits.entry(idx as i64).or_insert(0) += mult;
+        total += mult;
+    }
+    if total != claimed || hits.is_empty() {
+        return None;
+    }
+    Some(hits.into_iter().collect())
+}
+
+/// Claimed count of a per-tag in-scope tag, if it has one.
+fn tag_claimed(tag: &str) -> Option<i64> {
+    if let Some((_, _, _, n)) = parse_arg_tag(tag) {
+        return Some(n);
+    }
+    tag.strip_prefix("nand:callsites:")
+        .and_then(|t| t.strip_suffix("-agree"))
+        .and_then(|t| t.parse::<i64>().ok())
+}
+
 /// Returns (per_tag, per_tag_unmatched, matched, unmatched).
 fn per_tag_records(
     entry: &Json,
     tags: &[String],
     attrs: &[SiteAttr],
     kind_names: &[String],
+    call_sites: &[(String, i64)],
 ) -> (Json, Json, usize, usize) {
     let argc = prototype_argc(entry);
     let agreeing: Vec<bool> = attrs
@@ -666,6 +725,25 @@ fn per_tag_records(
     let mut diag: Vec<(String, Json)> = Vec::new();
     let (mut matched, mut unmatched) = (0usize, 0usize);
     for tag in tags {
+        // Generation-time provenance first (cycle 239): the
+        // exact generating set, when recorded and fully
+        // mappable.  Otherwise fall through to re-derivation.
+        if let Some(hits) = tag_claimed(tag).and_then(|n| {
+            provenance_hits(entry, tag, n, call_sites)
+        }) {
+            matched += 1;
+            out.push((
+                tag.clone(),
+                Json::Arr(
+                    hits.into_iter()
+                        .map(|(i, c)| {
+                            Json::Arr(vec![Json::int(i), Json::int(c)])
+                        })
+                        .collect(),
+                ),
+            ));
+            continue;
+        }
         // (contributing (index, multiplicity), total, wanted,
         //  totals_by_register for the unmatched diagnostic)
         let computed: Option<(
@@ -1069,8 +1147,20 @@ pub fn attach(results: &mut Json, index: &AnchorIndex) -> (usize, usize) {
                 .get(&lookup)
                 .map(|v| v.as_slice())
                 .unwrap_or(empty_attrs);
+            let empty_sites: &[(String, i64)] = &[];
+            let call_sites = index
+                .callsites
+                .get(&lookup)
+                .map(|v| v.as_slice())
+                .unwrap_or(empty_sites);
             let (per_tag, per_tag_unmatched, _pt_match, _pt_unmatch) =
-                per_tag_records(entry, &tags, attrs, &index.kind_names);
+                per_tag_records(
+                    entry,
+                    &tags,
+                    attrs,
+                    &index.kind_names,
+                    call_sites,
+                );
             entry.set(
                 "sig_anchors",
                 Json::Obj(vec![
@@ -1534,6 +1624,85 @@ mod tests {
             .as_arr().unwrap().iter()
             .map(|v| v.as_i64().unwrap()).collect();
         assert_eq!(totals, vec![0, 0, 5, 0, 3]);
+    }
+
+    #[test]
+    fn per_tag_generation_provenance() {
+        // Cycle 239 (AI6): a tag generated under register
+        // part 2 whose final argc was corrected to 1 slot is
+        // unmatched by re-derivation (previous test), but
+        // reconciles exactly when the generation-time
+        // provenance record names the contributing site.
+        // Corrupt records (sum mismatch, unknown site) fail
+        // closed to the unmatched diagnostic: no false anchor.
+        let site = |rva: i64, argc: i64, setup: i64| {
+            obj(vec![
+                ("target_dll", Json::str("t.dll")),
+                ("target_key", Json::str("Foo")),
+                ("caller_rva", Json::int(rva)),
+                ("argc", Json::int(argc)),
+                ("arg_setup", obj(vec![("0", obj(vec![("const", Json::int(setup))]))])),
+                ("arg_out_use", obj(vec![])),
+                ("arg_out_flow", Json::Arr(vec![])),
+            ])
+        };
+        let analyses = vec![obj(vec![
+            ("module", Json::str("c.dll")),
+            ("callsites", Json::Arr(vec![site(0x100, 4, 2), site(0x200, 4, 1), site(0x300, 2, 5)])),
+            ("exports", Json::Arr(vec![])),
+            ("owncode", obj(vec![])),
+        ])];
+        let index = build_index(&analyses);
+        let entry = |prov_sites: Vec<Json>| {
+            obj(vec![("t.dll", obj(vec![("Foo", obj(vec![
+                ("prototype", Json::str("DWORD Foo(DWORD a0);")),
+                ("sig_evidence", Json::Arr(vec![
+                    Json::str("arg0:setup-const-5"),
+                ])),
+                ("sig_tag_provenance", obj(vec![
+                    ("arg0:setup-const-5", obj(vec![
+                        ("gen_argc", Json::int(2)),
+                        ("gen_register_part", Json::int(2)),
+                        ("sites", Json::Arr(prov_sites)),
+                    ])),
+                ])),
+            ]))]))])
+        };
+        let prov_site = |module: &str, rva: i64, mult: i64| {
+            Json::Arr(vec![
+                Json::str(module),
+                Json::int(rva),
+                Json::int(mult),
+            ])
+        };
+        // Exact record: reconciles to anchor index 2, mult 5.
+        let mut results = entry(vec![prov_site("c.dll", 0x300, 5)]);
+        attach(&mut results, &index);
+        let anchors = results.get("t.dll").and_then(|m| m.get("Foo"))
+            .and_then(|e| e.get("sig_anchors")).unwrap().clone();
+        let hit = anchors.get("per_tag").unwrap()
+            .get("arg0:setup-const-5").unwrap().as_arr().unwrap();
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].as_arr().unwrap()[0].as_i64(), Some(2));
+        assert_eq!(hit[0].as_arr().unwrap()[1].as_i64(), Some(5));
+        assert!(anchors.get("per_tag_unmatched").unwrap()
+            .fields().is_empty());
+        // Sum mismatch and unknown site: fail closed.
+        for bad in [
+            vec![prov_site("c.dll", 0x300, 4)],
+            vec![prov_site("c.dll", 0x999, 5)],
+            vec![prov_site("other.dll", 0x300, 5)],
+        ] {
+            let mut results = entry(bad);
+            attach(&mut results, &index);
+            let anchors = results.get("t.dll").and_then(|m| m.get("Foo"))
+                .and_then(|e| e.get("sig_anchors")).unwrap().clone();
+            assert!(anchors.get("per_tag").unwrap()
+                .get("arg0:setup-const-5").unwrap().as_arr().unwrap()
+                .is_empty());
+            assert!(anchors.get("per_tag_unmatched").unwrap()
+                .get("arg0:setup-const-5").is_some());
+        }
     }
 
     #[test]
