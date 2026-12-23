@@ -334,6 +334,8 @@ pub fn owncode_from_json(v: &Json) -> OwnCode {
         arg_deref_subidx: j_u8s(v, "arg_deref_subidx"),
         arg_deref_detail: j_strs(v, "arg_deref_detail"),
         arg_deref_x_detail: j_strs(v, "arg_deref_x_detail"),
+        arg_deref_derived_detail: j_strs(v, "arg_deref_derived_detail"),
+        arg_deref_derived_rebase: j_strs(v, "arg_deref_derived_rebase"),
         stack_ptr: j_i64s(v, "stack_ptr"),
         arg_arith: j_i64s(v, "arg_arith"),
         arg_call: j_i64s(v, "arg_call"),

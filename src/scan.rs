@@ -55,6 +55,20 @@ pub struct OwnCode {
     /// writeback [rn,#imm]!, and block ldm/stm transfers.
     /// Record only (cycle 217): no type decision reads this.
     pub arg_deref_x_detail: Vec<String>,
+    /// Derived-base deref detail "pos:delta:width:rw:kind"
+    /// (cycle 219, record only): accesses through a base
+    /// derived from a parameter by pointer arithmetic
+    /// (add/sub immediate or register, writeback advance,
+    /// spill/store-load propagation).  Delta is the known
+    /// cumulative displacement plus bracket offset, or
+    /// "var"/"var<scale>" for variable derivation.  Plain
+    /// accesses through a non-derived base are not recorded
+    /// (arg_deref_detail already has them).  No type
+    /// decision reads this.
+    pub arg_deref_derived_detail: Vec<String>,
+    /// Large-immediate sub derivations excluded as rebasing
+    /// suspects, "pos:imm" (cycle 219, record only).
+    pub arg_deref_derived_rebase: Vec<String>,
     pub stack_ptr: Vec<i64>,
     /// Parameter positions the body uses as a scalar (shift,
     /// logical op, multiply, or compare against a nonzero
@@ -599,6 +613,194 @@ fn sp_reg_operand(op_str: &str) -> Option<u8> {
     reg_num(name)
 }
 
+/// Derived-base origin state (cycle 219): displacement of a
+/// register value from the parameter it derives from.
+#[derive(Clone, PartialEq, Debug)]
+enum DerivedDelta {
+    Known(i64),
+    /// Variable displacement; scale when discriminable
+    /// (signed multiplier of the index register).
+    Var(Option<i64>),
+}
+
+/// (pos, delta, derived): derived means the value passed
+/// through pointer arithmetic or a writeback advance, as
+/// opposed to a plain copy / spill / stack load.
+type DerivedEntry = (i64, DerivedDelta, bool);
+type DerivedMap = HashMap<u8, Vec<DerivedEntry>>;
+type DerivedSlots = HashMap<i64, Vec<DerivedEntry>>;
+
+fn merge_derived_entries(entries: Vec<DerivedEntry>) -> Vec<DerivedEntry> {
+    let mut out: Vec<DerivedEntry> = Vec::new();
+    for (pos, delta, derived) in entries {
+        if let Some(e) = out.iter_mut().find(|e| e.0 == pos) {
+            if e.1 != delta {
+                e.1 = DerivedDelta::Var(None);
+            }
+            e.2 = e.2 || derived;
+        } else {
+            out.push((pos, delta, derived));
+        }
+    }
+    out.sort_by_key(|e| e.0);
+    out
+}
+
+fn derived_add_imm(entries: &[DerivedEntry], imm: i64) -> Vec<DerivedEntry> {
+    entries
+        .iter()
+        .map(|(pos, delta, _)| {
+            let d = match delta {
+                DerivedDelta::Known(v) => DerivedDelta::Known(v + imm),
+                DerivedDelta::Var(s) if imm == 0 => DerivedDelta::Var(*s),
+                DerivedDelta::Var(_) => DerivedDelta::Var(None),
+            };
+            (*pos, d, true)
+        })
+        .collect()
+}
+
+fn derived_add_var(entries: &[DerivedEntry], scale: Option<i64>) -> Vec<DerivedEntry> {
+    entries
+        .iter()
+        .map(|(pos, delta, _)| {
+            let d = match delta {
+                DerivedDelta::Known(0) => DerivedDelta::Var(scale),
+                _ => DerivedDelta::Var(None),
+            };
+            (*pos, d, true)
+        })
+        .collect()
+}
+
+fn format_derived_delta(delta: &DerivedDelta) -> String {
+    match delta {
+        DerivedDelta::Known(v) => v.to_string(),
+        DerivedDelta::Var(None) => "var".into(),
+        DerivedDelta::Var(Some(s)) => format!("var{s}"),
+    }
+}
+
+/// Intersection join of derived entry lists across paths:
+/// a position survives only if present on every path, and
+/// disagreeing deltas widen to var.
+fn join_derived_entries(paths: &[Vec<DerivedEntry>]) -> Vec<DerivedEntry> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (pos, delta, derived) in &paths[0] {
+        let mut delta = delta.clone();
+        let mut derived = *derived;
+        let mut present = true;
+        for p in &paths[1..] {
+            match p.iter().find(|e| e.0 == *pos) {
+                Some(e) => {
+                    if e.1 != delta {
+                        delta = DerivedDelta::Var(None);
+                    }
+                    derived = derived || e.2;
+                }
+                None => {
+                    present = false;
+                    break;
+                }
+            }
+        }
+        if present {
+            out.push((*pos, delta, derived));
+        }
+    }
+    merge_derived_entries(out)
+}
+
+fn join_derived_map(paths: &[DerivedMap]) -> DerivedMap {
+    let mut out = DerivedMap::new();
+    if paths.is_empty() {
+        return out;
+    }
+    for reg in paths[0].keys() {
+        let lists: Vec<Vec<DerivedEntry>> = paths
+            .iter()
+            .map(|p| p.get(reg).cloned().unwrap_or_default())
+            .collect();
+        let joined = join_derived_entries(&lists);
+        if !joined.is_empty() {
+            out.insert(*reg, joined);
+        }
+    }
+    out
+}
+
+fn join_derived_slots(paths: &[DerivedSlots]) -> DerivedSlots {
+    let mut out = DerivedSlots::new();
+    if paths.is_empty() {
+        return out;
+    }
+    for coord in paths[0].keys() {
+        let lists: Vec<Vec<DerivedEntry>> = paths
+            .iter()
+            .map(|p| p.get(coord).cloned().unwrap_or_default())
+            .collect();
+        let joined = join_derived_entries(&lists);
+        if !joined.is_empty() {
+            out.insert(*coord, joined);
+        }
+    }
+    out
+}
+
+/// Origin entries for a register: the derived map when it
+/// tracks the register, otherwise the existing attribution
+/// (direct unwritten r0-3, stack/spill load, copy) at
+/// delta 0, not derived.
+#[allow(clippy::too_many_arguments)]
+fn derived_origin_entries(
+    reg: u8,
+    written_before: &HashSet<u8>,
+    derived_origin: &DerivedMap,
+    stack_loaded: &HashMap<u8, i64>,
+    spill_loaded: &HashMap<u8, u8>,
+    copy_of: &HashMap<u8, u8>,
+) -> Vec<DerivedEntry> {
+    if let Some(entries) = derived_origin.get(&reg) {
+        return entries.clone();
+    }
+    let mut entries = Vec::new();
+    if !written_before.contains(&reg) && reg <= 3 {
+        entries.push((reg as i64, DerivedDelta::Known(0), false));
+    }
+    if let Some(v) = stack_loaded.get(&reg) {
+        entries.push((4 + *v, DerivedDelta::Known(0), false));
+    }
+    if let Some(v) = spill_loaded.get(&reg) {
+        entries.push((*v as i64, DerivedDelta::Known(0), false));
+    }
+    if let Some(v) = copy_of.get(&reg) {
+        entries.push((*v as i64, DerivedDelta::Known(0), false));
+    }
+    merge_derived_entries(entries)
+}
+
+/// Stack-slot coordinate (entry-relative) of a plain
+/// `[sp/fp/r7/frame-base{, #imm}]` operand, matching the
+/// incoming-coordinate convention of spill/stack loads.
+fn derived_slot_coord(
+    op: &str,
+    sp_delta_before: i64,
+    fp_base: Option<i64>,
+    r7fp_base: Option<i64>,
+    frame_base: &HashMap<u8, i64>,
+) -> Option<i64> {
+    let (breg, off) = bracket_reg_imm(op)?;
+    match breg {
+        13 => Some(off - sp_delta_before),
+        11 => fp_base.map(|fb| fb + off),
+        7 => r7fp_base.map(|rb| rb + off),
+        _ => frame_base.get(&breg).map(|fb| fb + off),
+    }
+}
+
 #[derive(Clone, Default)]
 struct Snap {
     /// Return-value kind of r0 at the branch (see
@@ -618,6 +820,8 @@ struct Snap {
     stores_len: usize,
     synth_ptr_base: HashMap<u8, i64>,
     copy_sub: HashSet<u8>,
+    derived_origin: DerivedMap,
+    derived_slots: DerivedSlots,
 }
 
 /// Join two r0 return kinds at a control-flow merge.  Equal
@@ -831,6 +1035,12 @@ fn scan_body(
     // destination.  x_origin keeps reg -> positions for later
     // accesses and mov/add/sub derivations of that base.
     let mut x_origin: HashMap<u8, Vec<i64>> = HashMap::new();
+    // Derived-base origin (cycle 219, record only): parallel
+    // to the existing origin maps, which are not modified.
+    let mut derived_origin: DerivedMap = HashMap::new();
+    let mut derived_slots: DerivedSlots = HashMap::new();
+    let mut arg_deref_derived_detail: BTreeSet<String> = BTreeSet::new();
+    let mut arg_deref_derived_rebase: BTreeSet<String> = BTreeSet::new();
     let mut return_kinds_detail: Vec<String> = Vec::new();
     let mut arg_atomic: BTreeSet<String> = BTreeSet::new();
     let mut arg_branch_cond: BTreeSet<String> = BTreeSet::new();
@@ -958,6 +1168,22 @@ fn scan_body(
                     }
                     r0_last_kind = joined;
                 }
+                // Derived-origin join (cycle 219): Snap
+                // intersection over branch paths plus the
+                // fallthrough state when it reaches here;
+                // delta disagreement widens to var.
+                {
+                    let mut maps: Vec<DerivedMap> =
+                        snaps.iter().map(|s| s.derived_origin.clone()).collect();
+                    let mut slot_maps: Vec<DerivedSlots> =
+                        snaps.iter().map(|s| s.derived_slots.clone()).collect();
+                    if !away {
+                        maps.push(derived_origin.clone());
+                        slot_maps.push(derived_slots.clone());
+                    }
+                    derived_origin = join_derived_map(&maps);
+                    derived_slots = join_derived_slots(&slot_maps);
+                }
             }
         }
         let sp_delta_before = sp_delta;
@@ -982,6 +1208,8 @@ fn scan_body(
                 stores_len: stack_stores_raw.len(),
                 synth_ptr_base: synth_ptr_base.clone(),
                 copy_sub: copy_sub.clone(),
+                derived_origin: derived_origin.clone(),
+                derived_slots: derived_slots.clone(),
             };
             if let Some(btgt) = btgt {
                 branch_snaps.entry(btgt).or_default().push(snap.clone());
@@ -1635,6 +1863,95 @@ fn scan_body(
                         }
                     }
                 }
+                // Derived-base detail (cycle 219, record only).
+                {
+                    let entries = derived_origin_entries(
+                        base,
+                        &written_before,
+                        &derived_origin,
+                        &stack_loaded,
+                        &spill_loaded,
+                        &copy_of,
+                    );
+                    if !entries.is_empty() {
+                        let width = match mnemonic {
+                            "ldrb" | "strb" | "ldrsb" => 1,
+                            "ldrh" | "strh" | "ldrsh" => 2,
+                            "ldrd" | "strd" => 8,
+                            _ => 4,
+                        };
+                        let rw = if mnemonic.starts_with("str") { "w" } else { "r" };
+                        let (kind, access_delta): (&str, DerivedDelta) =
+                            match x_deref_class(mnemonic, op_str) {
+                                Some(("indexed", _, _, aux)) => {
+                                    let sign = if aux.contains("idx-") { -1 } else { 1 };
+                                    let scale = aux
+                                        .split("lsl")
+                                        .nth(1)
+                                        .and_then(|t| {
+                                            t.trim_end_matches("wb")
+                                                .parse::<u32>()
+                                                .ok()
+                                        })
+                                        .map(|n| sign * (1i64 << n.min(30)));
+                                    let scale = if aux.contains("lsr")
+                                        || aux.contains("asr")
+                                        || aux.contains("ror")
+                                        || aux.contains("rrx")
+                                    {
+                                        None
+                                    } else {
+                                        Some(scale.unwrap_or(sign))
+                                    };
+                                    ("indexed", DerivedDelta::Var(scale))
+                                }
+                                Some(("postidx", _, _, _)) => {
+                                    ("postidx", DerivedDelta::Known(0))
+                                }
+                                Some(("prewb", _, _, aux)) => (
+                                    "prewb",
+                                    DerivedDelta::Known(
+                                        aux.parse::<i64>().unwrap_or(0),
+                                    ),
+                                ),
+                                _ => (
+                                    "plain",
+                                    DerivedDelta::Known(
+                                        bracket_offset(op_str).unwrap_or(0),
+                                    ),
+                                ),
+                            };
+                        for (pos, delta, derived) in entries {
+                            let total = match (&delta, &access_delta) {
+                                (DerivedDelta::Known(a), DerivedDelta::Known(b)) => {
+                                    DerivedDelta::Known(a + b)
+                                }
+                                (DerivedDelta::Known(0), DerivedDelta::Var(s)) => {
+                                    DerivedDelta::Var(*s)
+                                }
+                                (DerivedDelta::Var(s), DerivedDelta::Known(0)) => {
+                                    DerivedDelta::Var(*s)
+                                }
+                                _ => DerivedDelta::Var(None),
+                            };
+                            let is_var =
+                                matches!(total, DerivedDelta::Var(_));
+                            let record = if kind == "plain" {
+                                derived
+                                    && (is_var
+                                        || total != DerivedDelta::Known(0))
+                            } else {
+                                derived || is_var
+                            };
+                            if record {
+                                arg_deref_derived_detail.insert(format!(
+                                    "{pos}:{}:{width}:{rw}:{kind}",
+                                    format_derived_delta(&total)
+                                ));
+                            }
+                        }
+                    }
+                }
                 if !written_before.contains(&base) && base <= 3 {
                     arg_deref.insert(base);
                 }
@@ -1689,6 +2006,52 @@ fn scan_body(
                                     ));
                                 }
                                 x_origin.insert(base, positions.clone());
+                            }
+                        }
+                    }
+                    // Derived-base block detail (cycle 219).
+                    {
+                        let entries = derived_origin_entries(
+                            base,
+                            &written_before,
+                            &derived_origin,
+                            &stack_loaded,
+                            &spill_loaded,
+                            &copy_of,
+                        );
+                        let n = parse_reg_list(op_str).len() as i64;
+                        if n > 0 {
+                            let start_off = match mnemonic {
+                                "stmib" | "ldmib" => 4,
+                                "stmda" | "ldmda" => -4 * (n - 1),
+                                "stmdb" | "stmfd" | "ldmdb" => -4 * n,
+                                _ => 0,
+                            };
+                            let rw = if mnemonic.starts_with("stm") {
+                                "w"
+                            } else {
+                                "r"
+                            };
+                            for (pos, delta, derived) in entries {
+                                if !derived {
+                                    continue;
+                                }
+                                let total = match delta {
+                                    DerivedDelta::Known(v) => {
+                                        DerivedDelta::Known(v + start_off)
+                                    }
+                                    DerivedDelta::Var(s) if start_off == 0 => {
+                                        DerivedDelta::Var(s)
+                                    }
+                                    DerivedDelta::Var(_) => {
+                                        DerivedDelta::Var(None)
+                                    }
+                                };
+                                arg_deref_derived_detail.insert(format!(
+                                    "{pos}:{}:{}:{rw}:block",
+                                    format_derived_delta(&total),
+                                    4 * n
+                                ));
                             }
                         }
                     }
@@ -1936,6 +2299,447 @@ fn scan_body(
                 x_origin.remove(r);
             }
         }
+        // Derived-origin maintenance (cycle 219, record only):
+        // mov copy, add/sub derivation, writeback advance and
+        // spill/store-load propagation inherit origin; any
+        // other write clears it.  Existing maps are untouched.
+        {
+            let origin_of = |reg: u8| {
+                derived_origin_entries(
+                    reg,
+                    &written_before,
+                    &derived_origin,
+                    &stack_loaded,
+                    &spill_loaded,
+                    &copy_of,
+                )
+            };
+            let mut assign: HashMap<u8, Vec<DerivedEntry>> = HashMap::new();
+            // Slot stores (read pre-state origin).
+            if matches!(mnemonic, "str" | "strd")
+                && !op_str.contains("],")
+            {
+                if let Some(coord) = derived_slot_coord(
+                    op_str,
+                    sp_delta_before,
+                    fp_base,
+                    r7fp_base,
+                    &frame_base,
+                ) {
+                    if let Some(src) =
+                        reg_token(op_str).and_then(|(n, _)| reg_num(n))
+                    {
+                        let entries = origin_of(src);
+                        if entries.is_empty() {
+                            derived_slots.remove(&coord);
+                        } else {
+                            derived_slots.insert(coord, entries);
+                        }
+                    }
+                }
+            } else if matches!(mnemonic, "strb" | "strh") {
+                if let Some(coord) = derived_slot_coord(
+                    op_str,
+                    sp_delta_before,
+                    fp_base,
+                    r7fp_base,
+                    &frame_base,
+                ) {
+                    derived_slots.remove(&coord);
+                }
+            }
+            if matches!(
+                mnemonic,
+                "push" | "stm" | "stmfd" | "stmia" | "stmdb" | "stmib" | "stmda"
+            ) {
+                let base = if mnemonic == "push" {
+                    Some(13)
+                } else {
+                    reg_token(op_str).and_then(|(n, _)| reg_num(n))
+                };
+                if base == Some(13)
+                    && (mnemonic == "push" || op_str.contains('!'))
+                {
+                    let mut regs = parse_reg_list(op_str);
+                    regs.sort_unstable();
+                    let n = regs.len() as i64;
+                    let base_off = match mnemonic {
+                        "stmia" | "stm" => 0,
+                        "stmib" => 4,
+                        "stmda" => -4 * (n - 1),
+                        _ => -4 * n,
+                    };
+                    for (i, r) in regs.iter().enumerate() {
+                        let coord =
+                            -sp_delta_before + base_off + 4 * i as i64;
+                        let entries = origin_of(*r);
+                        if entries.is_empty() {
+                            derived_slots.remove(&coord);
+                        } else {
+                            derived_slots.insert(coord, entries);
+                        }
+                    }
+                }
+            }
+            // Mov copy.
+            if matches!(mnemonic, "mov" | "movs") {
+                if let Some((d, src)) = reg_reg_exact(op_str) {
+                    let entries = origin_of(src);
+                    if !entries.is_empty() {
+                        assign.insert(d, entries);
+                    }
+                }
+            }
+            // Add/sub derivation.
+            if matches!(mnemonic, "add" | "sub" | "adds" | "subs") {
+                let is_add = matches!(mnemonic, "add" | "adds");
+                let tokens: Vec<&str> =
+                    op_str.split(',').map(|t| t.trim()).collect();
+                let dst = tokens.first().and_then(|t| reg_num(t));
+                if let Some(dst) = dst {
+                    let imm_form: Option<(u8, i64)> =
+                        if tokens.len() >= 2 && tokens[1].starts_with('#') {
+                            parse_imm(op_str).map(|imm| (dst, imm))
+                        } else if let Some((d, src)) = reg_reg_hash(op_str) {
+                            effective_imm(op_str).map(|imm| {
+                                let _ = d;
+                                (src, imm)
+                            })
+                        } else {
+                            None
+                        };
+                    if let Some((src, imm)) = imm_form {
+                        let entries = origin_of(src);
+                        if !entries.is_empty() {
+                            if !is_add && imm.abs() >= 0x1000 {
+                                // Rebasing suspect: excluded from
+                                // derivation, counted separately.
+                                for (pos, _, _) in &entries {
+                                    arg_deref_derived_rebase
+                                        .insert(format!("{pos}:{imm}"));
+                                }
+                            } else {
+                                let delta = if is_add { imm } else { -imm };
+                                assign.insert(
+                                    dst,
+                                    derived_add_imm(&entries, delta),
+                                );
+                            }
+                        }
+                    } else if tokens.len() >= 2 {
+                        // Register form: rd, rn, rm{, shift} or
+                        // two-operand rd, rm.
+                        let (base_reg, index_reg) = if tokens.len() == 2 {
+                            (dst, reg_num(tokens[1]))
+                        } else {
+                            (
+                                reg_num(tokens[1]).unwrap_or(255),
+                                reg_num(tokens[2].trim_start_matches('-')),
+                            )
+                        };
+                        if let Some(index_reg) = index_reg {
+                            let shift_toks = if tokens.len() > 3 {
+                                &tokens[3..]
+                            } else {
+                                &tokens[0..0]
+                            };
+                            let mut scale: Option<i64> = Some(1);
+                            for t in shift_toks {
+                                if let Some(rest) = t.strip_prefix("lsl") {
+                                    let n = rest
+                                        .trim()
+                                        .trim_start_matches('#')
+                                        .parse::<u32>()
+                                        .unwrap_or(0);
+                                    scale = Some(1i64 << n.min(30));
+                                } else if t.starts_with("lsr")
+                                    || t.starts_with("asr")
+                                    || t.starts_with("ror")
+                                    || *t == "rrx"
+                                {
+                                    scale = None;
+                                }
+                            }
+                            let base_entries = if base_reg <= 15 {
+                                origin_of(base_reg)
+                            } else {
+                                Vec::new()
+                            };
+                            let index_entries = if index_reg != base_reg {
+                                origin_of(index_reg)
+                            } else {
+                                Vec::new()
+                            };
+                            let index_const =
+                                known_const.get(&index_reg).copied();
+                            if is_add {
+                                if let (Some(c), Some(s)) =
+                                    (index_const, scale)
+                                {
+                                    if !base_entries.is_empty() {
+                                        assign.insert(
+                                            dst,
+                                            derived_add_imm(
+                                                &base_entries,
+                                                c * s,
+                                            ),
+                                        );
+                                    }
+                                } else {
+                                    // Base register is the pointer
+                                    // candidate (existing copy_of
+                                    // convention); the index
+                                    // register's own origin is used
+                                    // only when the base has none
+                                    // (commutative form), so a
+                                    // scalar index argument is not
+                                    // misattributed as the pointer.
+                                    let entries = if !base_entries.is_empty()
+                                    {
+                                        derived_add_var(&base_entries, scale)
+                                    } else {
+                                        derived_add_var(
+                                            &index_entries,
+                                            scale,
+                                        )
+                                    };
+                                    let entries =
+                                        merge_derived_entries(entries);
+                                    if !entries.is_empty() {
+                                        assign.insert(dst, entries);
+                                    }
+                                }
+                            } else if let (Some(c), Some(s)) =
+                                (index_const, scale)
+                            {
+                                if !base_entries.is_empty() {
+                                    assign.insert(
+                                        dst,
+                                        derived_add_imm(
+                                            &base_entries,
+                                            -c * s,
+                                        ),
+                                    );
+                                }
+                            } else if !base_entries.is_empty() {
+                                // Base is the pointer candidate
+                                // even when the index register
+                                // also has argument origin
+                                // (scalar index argument).
+                                assign.insert(
+                                    dst,
+                                    derived_add_var(
+                                        &base_entries,
+                                        scale.map(|s| -s),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            // Writeback advance.
+            {
+                let wb: Option<(u8, DerivedDelta)> =
+                    match x_deref_class(mnemonic, op_str) {
+                        Some(("postidx", _, _, aux)) => {
+                            bracket_base(op_str).map(|base| {
+                                let adv = match aux.parse::<i64>() {
+                                    Ok(imm) => DerivedDelta::Known(imm),
+                                    Err(_) => {
+                                        let sign = if aux.contains("idx-") {
+                                            -1
+                                        } else {
+                                            1
+                                        };
+                                        let scale = aux
+                                            .split("lsl")
+                                            .nth(1)
+                                            .and_then(|t| {
+                                                t.parse::<u32>().ok()
+                                            })
+                                            .map(|n| {
+                                                sign * (1i64 << n.min(30))
+                                            });
+                                        DerivedDelta::Var(
+                                            if aux.contains("lsr")
+                                                || aux.contains("asr")
+                                                || aux.contains("ror")
+                                                || aux.contains("rrx")
+                                            {
+                                                None
+                                            } else {
+                                                Some(scale.unwrap_or(sign))
+                                            },
+                                        )
+                                    }
+                                };
+                                (base, adv)
+                            })
+                        }
+                        Some(("prewb", _, _, aux)) => {
+                            bracket_base(op_str).map(|base| {
+                                (
+                                    base,
+                                    DerivedDelta::Known(
+                                        aux.parse::<i64>().unwrap_or(0),
+                                    ),
+                                )
+                            })
+                        }
+                        Some(("indexed", _, _, aux))
+                            if aux.ends_with("wb") =>
+                        {
+                            bracket_base(op_str)
+                                .map(|base| (base, DerivedDelta::Var(None)))
+                        }
+                        Some(("block", width, _, aux))
+                            if aux.ends_with("wb") =>
+                        {
+                            reg_token(op_str)
+                                .and_then(|(n, _)| reg_num(n))
+                                .map(|base| {
+                                    let sign = match mnemonic {
+                                        "stmdb" | "stmfd" | "stmda"
+                                        | "ldmdb" | "ldmda" => -1,
+                                        _ => 1,
+                                    };
+                                    (base, DerivedDelta::Known(sign * width))
+                                })
+                        }
+                        _ => None,
+                    };
+                if let Some((base, adv)) = wb {
+                    let load_dest_wins = all_dests.contains(&base)
+                        && matches!(
+                            mnemonic,
+                            "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh"
+                                | "ldrd" | "ldm" | "ldmia" | "ldmfd"
+                                | "ldmib" | "ldmda" | "ldmdb" | "pop"
+                        );
+                    if !load_dest_wins {
+                        let entries = origin_of(base);
+                        if !entries.is_empty() {
+                            let advanced: Vec<DerivedEntry> = entries
+                                .iter()
+                                .map(|(pos, delta, _)| {
+                                    let d = match (delta, &adv) {
+                                        (
+                                            DerivedDelta::Known(a),
+                                            DerivedDelta::Known(b),
+                                        ) => DerivedDelta::Known(a + b),
+                                        (
+                                            DerivedDelta::Known(0),
+                                            DerivedDelta::Var(s),
+                                        ) => DerivedDelta::Var(*s),
+                                        (
+                                            DerivedDelta::Var(s),
+                                            DerivedDelta::Known(0),
+                                        ) => DerivedDelta::Var(*s),
+                                        _ => DerivedDelta::Var(None),
+                                    };
+                                    (*pos, d, true)
+                                })
+                                .collect();
+                            assign.insert(base, advanced);
+                        }
+                    }
+                }
+            }
+            // Slot load / spill-stack synthesis.
+            let synth = |reg: u8| -> Vec<DerivedEntry> {
+                let mut entries = Vec::new();
+                if let Some(v) = spill_loaded.get(&reg) {
+                    entries.push((*v as i64, DerivedDelta::Known(0), false));
+                }
+                if let Some(v) = stack_loaded.get(&reg) {
+                    entries
+                        .push((4 + *v, DerivedDelta::Known(0), false));
+                }
+                merge_derived_entries(entries)
+            };
+            if mnemonic == "ldr" {
+                if let Some(d) =
+                    dest_reg(mnemonic, op_str).and_then(reg_num)
+                {
+                    let slot_entries = derived_slot_coord(
+                        op_str,
+                        sp_delta_before,
+                        fp_base,
+                        r7fp_base,
+                        &frame_base,
+                    )
+                    .and_then(|coord| derived_slots.get(&coord).cloned());
+                    if let Some(entries) = slot_entries {
+                        assign.insert(d, entries);
+                    } else if just_loaded.contains(&d) {
+                        let entries = synth(d);
+                        if !entries.is_empty() {
+                            assign.insert(d, entries);
+                        }
+                    }
+                }
+            } else if matches!(
+                mnemonic,
+                "pop" | "ldm" | "ldmia" | "ldmfd" | "ldmib" | "ldmda"
+                    | "ldmdb"
+            ) {
+                let base = if mnemonic == "pop" {
+                    Some(13)
+                } else {
+                    reg_token(op_str).and_then(|(n, _)| reg_num(n))
+                };
+                if base == Some(13) {
+                    let mut regs = parse_reg_list(op_str);
+                    regs.sort_unstable();
+                    for (i, r) in regs.iter().enumerate() {
+                        let coord = 4 * i as i64 - sp_delta_before;
+                        if let Some(entries) =
+                            derived_slots.get(&coord).cloned()
+                        {
+                            assign.insert(*r, entries);
+                        } else if just_loaded.contains(r) {
+                            let entries = synth(*r);
+                            if !entries.is_empty() {
+                                assign.insert(*r, entries);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for r in &just_loaded {
+                    if !assign.contains_key(r) {
+                        let entries = synth(*r);
+                        if !entries.is_empty() {
+                            assign.insert(*r, entries);
+                        }
+                    }
+                }
+            }
+            // Apply: assigned registers keep origin, other
+            // written registers clear it.
+            let no_dest = matches!(
+                mnemonic,
+                "str" | "strb" | "strh" | "strd" | "stm" | "stmfd"
+                    | "stmia" | "stmdb" | "stmib" | "stmda" | "push"
+                    | "cmp" | "cmn" | "tst" | "teq" | "b" | "bl" | "bx"
+                    | "blx"
+            );
+            if !no_dest {
+                for r in &all_dests {
+                    if !assign.contains_key(r) {
+                        derived_origin.remove(r);
+                    }
+                }
+            }
+            for (r, entries) in assign {
+                if entries.is_empty() {
+                    derived_origin.remove(&r);
+                } else {
+                    derived_origin.insert(r, entries);
+                }
+            }
+        }
         for r in &all_dests {
             if !just_loaded.contains(r) {
                 stack_loaded.remove(r);
@@ -2136,6 +2940,7 @@ fn scan_body(
                 synth_ptr_regs.remove(&r);
                 synth_ptr_base.remove(&r);
                 reg_iat_slot.remove(&r);
+                derived_origin.remove(&r);
             }
             r0_last_kind = "call-result";
             r0_written_any = true;
@@ -2177,6 +2982,8 @@ fn scan_body(
                         synth_ptr_regs = snap.synth_ptr_regs.clone();
                         synth_ptr_base = snap.synth_ptr_base.clone();
                         copy_sub = snap.copy_sub.clone();
+                        derived_origin = snap.derived_origin.clone();
+                        derived_slots = snap.derived_slots.clone();
                         prev_raw_mnemonic = Some(raw_mnemonic.to_string());
                         prev_op_str = Some(op_str.to_string());
                         continue 'outer;
@@ -2213,6 +3020,10 @@ fn scan_body(
     oc.arg_deref_subidx = arg_deref_subidx.into_iter().collect();
     oc.arg_deref_detail = arg_deref_detail.into_iter().collect();
     oc.arg_deref_x_detail = arg_deref_x_detail.into_iter().collect();
+    oc.arg_deref_derived_detail =
+        arg_deref_derived_detail.into_iter().collect();
+    oc.arg_deref_derived_rebase =
+        arg_deref_derived_rebase.into_iter().collect();
     oc.return_kinds_detail = return_kinds_detail;
     oc.arg_atomic = arg_atomic.into_iter().collect();
     oc.arg_branch_cond = arg_branch_cond.into_iter().collect();
@@ -2511,6 +3322,178 @@ mod indirect_edge_tests {
             !oc2.arg_deref_x_detail.iter().any(|d| d.contains("indexed")),
             "{:?}",
             oc2.arg_deref_x_detail
+        );
+    }
+
+    #[test]
+    fn derived_imm_and_reg_attribution() {
+        // add r4,r0,#8; str r1,[r4]; bx lr
+        let oc = scan(&[0xE2804008, 0xE5841000, 0xE12FFF1E], 0x40, 0);
+        assert_eq!(
+            oc.arg_deref_derived_detail,
+            vec!["0:8:4:w:plain".to_string()],
+            "{:?}",
+            oc.arg_deref_derived_detail
+        );
+        // add r4,r0,r2,lsl #2; ldr r1,[r4]; bx lr
+        let oc = scan(&[0xE0804102, 0xE5941000, 0xE12FFF1E], 0x40, 0);
+        assert_eq!(
+            oc.arg_deref_derived_detail,
+            vec!["0:var4:4:r:plain".to_string()],
+            "{:?}",
+            oc.arg_deref_derived_detail
+        );
+        // sub r4,r0,r2; ldr r1,[r4]; bx lr
+        let oc = scan(&[0xE0404002, 0xE5941000, 0xE12FFF1E], 0x40, 0);
+        assert_eq!(
+            oc.arg_deref_derived_detail,
+            vec!["0:var-1:4:r:plain".to_string()],
+            "{:?}",
+            oc.arg_deref_derived_detail
+        );
+        // Cumulative: add r4,r0,#4; add r4,r4,#4; ldr r1,[r4,#-4]
+        let oc = scan(
+            &[0xE2804004, 0xE2844004, 0xE5141004, 0xE12FFF1E],
+            0x40,
+            0,
+        );
+        assert_eq!(
+            oc.arg_deref_derived_detail,
+            vec!["0:4:4:r:plain".to_string()],
+            "{:?}",
+            oc.arg_deref_derived_detail
+        );
+        // Net-zero plain is not recorded: add r4,r0,#4;
+        // ldr r1,[r4,#-4]; bx lr
+        let oc = scan(&[0xE2804004, 0xE5141004, 0xE12FFF1E], 0x40, 0);
+        assert!(
+            oc.arg_deref_derived_detail.is_empty(),
+            "{:?}",
+            oc.arg_deref_derived_detail
+        );
+    }
+
+    #[test]
+    fn derived_stack_spill_writeback_propagation() {
+        // sub sp,sp,#16; ldr r4,[sp,#16] (stack arg pos4);
+        // add r4,r4,#4; ldr r1,[r4]; add sp,sp,#16; bx lr
+        let oc = scan(
+            &[
+                0xE24DD010, 0xE59D4010, 0xE2844004, 0xE5941000, 0xE28DD010,
+                0xE12FFF1E,
+            ],
+            0x40,
+            0,
+        );
+        assert_eq!(
+            oc.arg_deref_derived_detail,
+            vec!["4:4:4:r:plain".to_string()],
+            "{:?}",
+            oc.arg_deref_derived_detail
+        );
+        // Store-load: sub sp,sp,#4; str r0,[sp]; ldr r4,[sp];
+        // add r4,r4,#8; str r1,[r4]; add sp,sp,#4; bx lr
+        let oc = scan(
+            &[
+                0xE24DD004, 0xE58D0000, 0xE59D4000, 0xE2844008, 0xE5841000,
+                0xE28DD004, 0xE12FFF1E,
+            ],
+            0x40,
+            0,
+        );
+        assert_eq!(
+            oc.arg_deref_derived_detail,
+            vec!["0:8:4:w:plain".to_string()],
+            "{:?}",
+            oc.arg_deref_derived_detail
+        );
+        // Derived flag survives store-load: add r4,r0,#8;
+        // sub sp,sp,#4; str r4,[sp]; ldr r5,[sp]; ldr r1,[r5];
+        // add sp,sp,#4; bx lr
+        let oc = scan(
+            &[
+                0xE2804008, 0xE24DD004, 0xE58D4000, 0xE59D5000, 0xE5951000,
+                0xE28DD004, 0xE12FFF1E,
+            ],
+            0x40,
+            0,
+        );
+        assert_eq!(
+            oc.arg_deref_derived_detail,
+            vec!["0:8:4:r:plain".to_string()],
+            "{:?}",
+            oc.arg_deref_derived_detail
+        );
+        // Writeback advance: strb r1,[r0],#1; ldr r1,[r0]; bx lr
+        let oc = scan(&[0xE4C01001, 0xE5901000, 0xE12FFF1E], 0x40, 0);
+        assert_eq!(
+            oc.arg_deref_derived_detail,
+            vec!["0:1:4:r:plain".to_string()],
+            "{:?}",
+            oc.arg_deref_derived_detail
+        );
+    }
+
+    #[test]
+    fn derived_join_clear_and_nonattribution() {
+        // Join widening: mov r4,r0; cmp r1,#0; beq +0 (to ldr);
+        // add r4,r4,#4; ldr r1,[r4]; bx lr
+        let oc = scan(
+            &[
+                0xE1A04000, 0xE3510000, 0x0A000000, 0xE2844004, 0xE5941000,
+                0xE12FFF1E,
+            ],
+            0x40,
+            0,
+        );
+        assert_eq!(
+            oc.arg_deref_derived_detail,
+            vec!["0:var:4:r:plain".to_string()],
+            "{:?}",
+            oc.arg_deref_derived_detail
+        );
+        // Overwrite clears: add r4,r0,#8; mov r4,#0; ldr r1,[r4]
+        let oc = scan(
+            &[0xE2804008, 0xE3A04000, 0xE5941000, 0xE12FFF1E],
+            0x40,
+            0,
+        );
+        assert!(oc.arg_deref_derived_detail.is_empty());
+        // Plain direct / copy-only accesses are not derived.
+        let oc = scan(&[0xE5901004, 0xE12FFF1E], 0x40, 0);
+        assert!(oc.arg_deref_derived_detail.is_empty());
+        let oc = scan(&[0xE1A04000, 0xE5941004, 0xE12FFF1E], 0x40, 0);
+        assert!(oc.arg_deref_derived_detail.is_empty());
+        // Large sub is rebasing: sub r4,r0,#4096; ldr r1,[r4]
+        let oc = scan(&[0xE2404A01, 0xE5941000, 0xE12FFF1E], 0x40, 0);
+        assert!(oc.arg_deref_derived_detail.is_empty());
+        assert_eq!(
+            oc.arg_deref_derived_rebase,
+            vec!["0:4096".to_string()],
+            "{:?}",
+            oc.arg_deref_derived_rebase
+        );
+        // Call clobbers r0-r3 origin: add r0,r0,#8; bl +0;
+        // ldr r1,[r0]; bx lr
+        let oc = scan(
+            &[0xE2800008, 0xEB000000, 0xE5901000, 0xE12FFF1E],
+            0x40,
+            0,
+        );
+        assert!(
+            oc.arg_deref_derived_detail.is_empty(),
+            "{:?}",
+            oc.arg_deref_derived_detail
+        );
+        // Indexed through derived base: add r4,r0,#4;
+        // ldr r1,[r4,r2]; bx lr (known offset + index widens
+        // the scale away: delta is var, not var1)
+        let oc = scan(&[0xE2804004, 0xE7941002, 0xE12FFF1E], 0x40, 0);
+        assert_eq!(
+            oc.arg_deref_derived_detail,
+            vec!["0:var:4:r:indexed".to_string()],
+            "{:?}",
+            oc.arg_deref_derived_detail
         );
     }
 

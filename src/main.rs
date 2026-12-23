@@ -1702,6 +1702,8 @@ fn indirect_census(emmc: &str) {
                  \"arg_deref\":[{}],\"arg_deref_transfer\":[{}],\
                  \"arg_deref_detail\":[{}],\
                  \"arg_deref_x_detail\":[{}],\
+                 \"arg_deref_derived_detail\":[{}],\
+                 \"arg_deref_derived_rebase\":[{}],\
                  \"arg_deref_detail_transfer\":[{}],\
                  \"arg_deref_subidx\":[{}],\
                  \"arg_arith\":[{}],\"arg_test0\":[{}],\
@@ -1730,6 +1732,10 @@ fn indirect_census(emmc: &str) {
                 oc.map(|o| strs(&o.arg_deref_detail))
                     .unwrap_or_default(),
                 oc.map(|o| strs(&o.arg_deref_x_detail))
+                    .unwrap_or_default(),
+                oc.map(|o| strs(&o.arg_deref_derived_detail))
+                    .unwrap_or_default(),
+                oc.map(|o| strs(&o.arg_deref_derived_rebase))
                     .unwrap_or_default(),
                 oc.map(|o| strs(&o.arg_deref_detail_transfer))
                     .unwrap_or_default(),
