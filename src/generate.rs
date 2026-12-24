@@ -5778,7 +5778,7 @@ fn header_comment(rexp: &ResolvedExport) -> String {
     let mut lines: Vec<String> = Vec::new();
     if rexp.sig_source == "inferred" {
         lines.push(format!(
-            "/* INFERRED ({}, {}): {} @{} */",
+            "/* INFERRED (argc-confidence={}, evidence: {}): {} @{} */",
             rexp.sig_confidence, ev, exp_name, exp.ordinal
         ));
     } else if rexp
@@ -5787,7 +5787,7 @@ fn header_comment(rexp: &ResolvedExport) -> String {
         .any(|e| e == TRUSTED_UNKNOWN_MARKER)
     {
         lines.push(format!(
-            "/* UNKNOWN SIGNATURE ({}, {}): {} @{} -- sig_source unknown; prototype kept from the inference file under the trusted-unknown rule (see resolve_export), not a placeholder */",
+            "/* UNKNOWN SIGNATURE (argc-confidence={}, evidence: {}): {} @{} -- sig_source unknown; prototype kept from the inference file under the trusted-unknown rule (see resolve_export), not a placeholder */",
             rexp.sig_confidence, ev, exp_name, exp.ordinal
         ));
     } else if rexp
@@ -5796,7 +5796,7 @@ fn header_comment(rexp: &ResolvedExport) -> String {
         .any(|e| e == SPLIT_ADJUDICATED_MARKER)
     {
         lines.push(format!(
-            "/* UNKNOWN SIGNATURE ({}, {}): {} @{} -- sig_source unknown; prototype kept from the inference file under the split-adjudication rule (see resolve_export): this copy's form was adjudicated genuinely different from its twin's, so it is NOT converged onto the twin -- not a placeholder */",
+            "/* UNKNOWN SIGNATURE (argc-confidence={}, evidence: {}): {} @{} -- sig_source unknown; prototype kept from the inference file under the split-adjudication rule (see resolve_export): this copy's form was adjudicated genuinely different from its twin's, so it is NOT converged onto the twin -- not a placeholder */",
             rexp.sig_confidence, ev, exp_name, exp.ordinal
         ));
     } else if rexp
@@ -5805,12 +5805,12 @@ fn header_comment(rexp: &ResolvedExport) -> String {
         .any(|e| e == KEPT_UNKNOWN_MARKER)
     {
         lines.push(format!(
-            "/* UNKNOWN SIGNATURE ({}, {}): {} @{} -- sig_source unknown; inference prototype kept at low confidence, not a placeholder; treat argc/types as unconfirmed */",
+            "/* UNKNOWN SIGNATURE (argc-confidence={}, evidence: {}): {} @{} -- sig_source unknown; inference prototype kept at low confidence, not a placeholder; treat argc/types as unconfirmed */",
             rexp.sig_confidence, ev, exp_name, exp.ordinal
         ));
     } else if rexp.export_kind == "data" {
         lines.push(format!(
-            "/* UNKNOWN SIGNATURE ({}, {}): {} @{} -- no signature inferred; declared below as a data byte array, not a function placeholder */",
+            "/* UNKNOWN SIGNATURE (argc-confidence={}, evidence: {}): {} @{} -- no signature inferred; declared below as a data byte array, not a function placeholder */",
             rexp.sig_confidence, ev, exp_name, exp.ordinal
         ));
     } else if rexp
@@ -6767,7 +6767,14 @@ fn module_header(
     lines.extend(context_comment_lines(km, ctx));
     lines.extend([
         "   Signatures: see the INFERRED / UNKNOWN comment".into(),
-        "   above each prototype.".into(),
+        "   above each prototype; its argc-confidence tier is".into(),
+        "   evidence volume for the argument count only.".into(),
+        "   The CONFIDENCE AXES line separates argc / type /".into(),
+        "   proof (semi-circular is NOT independent proof),".into(),
+        "   and the INTERVAL line shows the partially".into(),
+        "   identified argc range and per-slot type classes.".into(),
+        "   A DWORD / LPVOID slot is generic: the image did".into(),
+        "   not decide that slot's class (see README.txt).".into(),
         "   Parameter names: evidence-derived by the naming engine".into(),
         format!("   (convention: {convention}); every"),
         "   renamed parameter carries a NAMING-GENERATED comment".into(),
@@ -6989,6 +6996,9 @@ fn module_def(km: &KitModule) -> String {
             km.pe.ordinal_only_count(),
             km.pe.forwarder_count()
         ),
+        "; Signatures and confidence: see the module header".into(),
+        "; (INFERRED / UNKNOWN, CONFIDENCE AXES, INTERVAL per".into(),
+        "; export); this .def carries names/ordinals only.".into(),
         format!("LIBRARY {}", km.stem()),
         "EXPORTS".into(),
     ];
@@ -9249,6 +9259,11 @@ mod tests {
         assert!(axes.tail_position_unproven);
         assert!(confidence_axes_comment(&axes)
             .contains("not independently proven"));
+        // Cycle 293 (AO11/P136, display only): the INFERRED
+        // line names its tier as argc-confidence so the bare
+        // tier cannot be read as overall confidence.
+        assert!(header_comment(&r)
+            .contains("INFERRED (argc-confidence=high, evidence:"));
         // All slots specific with two witness families each.
         let r = mk(
             "Bar",

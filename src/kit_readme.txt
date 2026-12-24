@@ -134,7 +134,8 @@ Signatures
 ---------
 Each prototype carries a comment marking its provenance:
 INFERRED (code evidence, with its
-confidence and the evidence that supports it) or UNKNOWN
+argc-confidence tier and the evidence that supports it)
+or UNKNOWN
 (declared with the best device-derived form available, or
 as void* Ordinal_N(void) when no form could be derived;
 the comment says which). There is
@@ -307,6 +308,23 @@ kept device-derived form before the dictionary was dropped
 UNKNOWN export that carries evidence (for example a Ghidra
 disagreement) prints that evidence instead of claiming
 "no evidence".
+Other per-export annotation lines, all display only (none
+of them changes the declaration, and none is evidence for
+the signature): STUB-VARIADIC marks a stub that reads no
+arguments whose argc is unconfirmed, declared variadic by
+construction rather than because it is known to take
+varargs (STUB EVIDENCE SUPERSEDED is the same stub
+evidence under a fixed duplicate-name canonical form);
+FORMAT-VARIADIC marks a format-string function whose
+fixed part plus varargs is witnessed at call sites, with
+vararg specifier types not claimed; DATA EXPORT marks an
+export classified as data, declared as an untyped byte
+array, and DATA SIZE gives its exact size or an upper
+bound whose basis is named (sizeof must not be trusted
+for the upper-bound form); FORWARDER names the module
+and export the PE forwards to.  The .def files carry
+names and ordinals only; signature and confidence
+annotation lives in the module headers and manifest.json.
 
 Parameter naming
 ----------------
