@@ -209,6 +209,105 @@ fn naming_pairs(text: &str) -> Vec<(String, String)> {
     pairs
 }
 
+/// Parse a sig-marking comment line: (`"inferred"` /
+/// `"unknown"`, tier when the line carries one).  Both the
+/// current `argc-confidence=<tier>` form (cycle 293) and the
+/// older bare `(<tier>, evidence…)` form are accepted; the
+/// tierless UNKNOWN forms (duplicate-normalized, placeholder,
+/// no-evidence) return `None` for the tier.
+fn parse_sig_mark(line: &str) -> Option<(&'static str, Option<String>)> {
+    let line = line.trim();
+    let (kind, rest) = if let Some(rest) = line.strip_prefix("/* INFERRED") {
+        ("inferred", rest)
+    } else if let Some(rest) = line.strip_prefix("/* UNKNOWN SIGNATURE") {
+        ("unknown", rest)
+    } else {
+        return None;
+    };
+    let tier = if let Some(idx) = rest.find("argc-confidence=") {
+        let v: String = rest[idx + "argc-confidence=".len()..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic() || *c == '/')
+            .collect();
+        if v.is_empty() {
+            None
+        } else {
+            Some(v)
+        }
+    } else if let Some(inner) = rest.trim_start().strip_prefix('(') {
+        let v: String = inner
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic() || *c == '/')
+            .collect();
+        if matches!(v.as_str(), "high" | "medium" | "low" | "none" | "n/a")
+            && inner[v.len()..].starts_with(',')
+        {
+            Some(v)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Some((kind, tier))
+}
+
+/// Parsed head of a header INTERVAL line (display only; see
+/// generate::interval_comment).  The type-class sets after the
+/// head are not parsed here; their slot arithmetic is checked
+/// against the manifest in the axes consistency check.
+#[derive(Debug, PartialEq)]
+struct IntervalMark {
+    data: bool,
+    lower: i64,
+    declared: i64,
+    width: i64,
+    upper: String,
+    variadic: bool,
+    powerless: bool,
+}
+
+fn parse_interval_mark(line: &str) -> Option<IntervalMark> {
+    let line = line.trim();
+    let rest = line.strip_prefix("/* INTERVAL:")?;
+    if rest.trim_start().starts_with("data export") {
+        return Some(IntervalMark {
+            data: true,
+            lower: 0,
+            declared: 0,
+            width: 0,
+            upper: String::new(),
+            variadic: false,
+            powerless: false,
+        });
+    }
+    let num_after = |key: &str| -> Option<i64> {
+        let idx = rest.find(key)?;
+        let tail = &rest[idx + key.len()..];
+        let digits: String = tail
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        digits.parse().ok()
+    };
+    let upper = {
+        let idx = rest.find("upper=")?;
+        rest[idx + "upper=".len()..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect::<String>()
+    };
+    Some(IntervalMark {
+        data: false,
+        lower: num_after("body-use>=")?,
+        declared: num_after("declared=")?,
+        width: num_after("width=")?,
+        upper,
+        variadic: rest.contains("; variadic: declared is the fixed part"),
+        powerless: rest.contains("; powerless: unknown placeholder"),
+    })
+}
+
 fn split_top_level_commas(s: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut cur = String::new();
@@ -471,6 +570,17 @@ pub fn verify_kit(
     }
     let mut total_def = 0usize;
     let mut total_hdr = 0usize;
+    // Kit-wide annotation totals (cycle 305 / P145): individual
+    // annotation lines were previously unchecked, so deleting
+    // or editing one passed verify.  Totals are compared with
+    // the manifest counts after the module loop.
+    let mut total_noname = 0usize;
+    let mut total_stub_tagged = 0usize;
+    let mut total_format_variadic = 0usize;
+    let mut total_data_export_notes = 0usize;
+    let mut total_data_size_notes = 0usize;
+    let mut total_forwarder_notes = 0usize;
+    let mut total_interval_marks = 0usize;
     let mut new_names: HashMap<String, HashSet<String>> = HashMap::new();
     for module in &modules {
         let name = json_str(module.get("name"));
@@ -533,6 +643,7 @@ pub fn verify_kit(
             .or_default()
             .extend(defs.iter().map(|(n, _, _, _)| n.clone()));
         total_def += defs.len();
+        total_noname += defs.iter().filter(|(_, _, nn, _)| *nn).count();
         let hdr_text = read_text_lossy(&hdr_path);
         let decls = header_declarations(&hdr_text);
         if decls.len() != expected {
@@ -621,6 +732,36 @@ pub fn verify_kit(
                 "{name}: {axes_marks} confidence-axes comments != exports {expected}"
             ));
         }
+        // INTERVAL line per declaration, same partial-set rule
+        // as CONFIDENCE AXES: older kits without the lines
+        // skip, a partial set is a failure.  Content is
+        // cross-checked per declaration below.
+        let interval_marks = hdr_text
+            .lines()
+            .filter(|line| line.trim().starts_with("/* INTERVAL:"))
+            .count();
+        if interval_marks != 0 && interval_marks != expected {
+            failures.push(format!(
+                "{name}: {interval_marks} interval comments != exports {expected}"
+            ));
+        }
+        total_interval_marks += interval_marks;
+        for line in hdr_text.lines() {
+            let line = line.trim();
+            if line.starts_with("/* STUB-VARIADIC")
+                || line.starts_with("/* STUB EVIDENCE SUPERSEDED")
+            {
+                total_stub_tagged += 1;
+            } else if line.starts_with("/* FORMAT-VARIADIC") {
+                total_format_variadic += 1;
+            } else if line.starts_with("/* DATA EXPORT") {
+                total_data_export_notes += 1;
+            } else if line.starts_with("/* DATA SIZE") {
+                total_data_size_notes += 1;
+            } else if line.starts_with("/* FORWARDER") {
+                total_forwarder_notes += 1;
+            }
+        }
         let naming_blocks = hdr_text.matches("/* NAMING-GENERATED").count()
             + hdr_text.matches("/* NAMING-PENDING").count();
         if naming_blocks != expected {
@@ -684,6 +825,87 @@ pub fn verify_kit(
             "header prototype total {total_hdr} != def total {total_def}"
         ));
     }
+    if let Some(want) = counts.get("modules").and_then(|v| v.as_i64()) {
+        if want != modules.len() as i64 {
+            failures.push(format!(
+                "manifest counts.modules {want} != {} module rows",
+                modules.len()
+            ));
+        }
+    }
+    // NONAME total vs counts: per-row NONAME has no manifest
+    // counterpart (named NONAME and ordinal-only named rows
+    // both exist), but the total is counts.exports_ordinal_only
+    // by construction, and exports_named is the complement.
+    if let Some(want) = counts
+        .get("exports_ordinal_only")
+        .and_then(|v| v.as_i64())
+    {
+        if want != total_noname as i64 {
+            failures.push(format!(
+                "manifest counts.exports_ordinal_only {want} != def NONAME total {total_noname}"
+            ));
+        }
+        if let Some(named) = counts.get("exports_named").and_then(|v| v.as_i64())
+        {
+            if named != total_def as i64 - want {
+                failures.push(format!(
+                    "manifest counts.exports_named {named} != exports_total - exports_ordinal_only {}",
+                    total_def as i64 - want
+                ));
+            }
+        }
+    }
+    // Individual-annotation totals vs manifest counts.  A zero
+    // total skips the check (kits predating the annotation);
+    // a present-but-wrong total is a failure.
+    if let Some(iv) = counts.get("interval_display") {
+        if let Some(want) = iv
+            .get("stub_variadic_tagged_declarations")
+            .and_then(|v| v.as_i64())
+        {
+            if total_stub_tagged != 0 && want != total_stub_tagged as i64 {
+                failures.push(format!(
+                    "manifest stub_variadic_tagged_declarations {want} != STUB-VARIADIC/SUPERSEDED comments {total_stub_tagged}"
+                ));
+            }
+        }
+        if let Some(want) = iv
+            .get("format_variadic_tagged_declarations")
+            .and_then(|v| v.as_i64())
+        {
+            if total_format_variadic != 0 && want != total_format_variadic as i64
+            {
+                failures.push(format!(
+                    "manifest format_variadic_tagged_declarations {want} != FORMAT-VARIADIC comments {total_format_variadic}"
+                ));
+            }
+        }
+    }
+    if let Some(want) = counts.get("data_exports").and_then(|v| v.as_i64()) {
+        if total_data_export_notes != 0
+            && want != total_data_export_notes as i64
+        {
+            failures.push(format!(
+                "manifest counts.data_exports {want} != DATA EXPORT comments {total_data_export_notes}"
+            ));
+        }
+        if total_data_size_notes != 0 && want != total_data_size_notes as i64 {
+            failures.push(format!(
+                "manifest counts.data_exports {want} != DATA SIZE comments {total_data_size_notes}"
+            ));
+        }
+    }
+    if let Some(want) = counts
+        .get("exports_forwarders")
+        .and_then(|v| v.as_i64())
+    {
+        if total_forwarder_notes != 0 && want != total_forwarder_notes as i64 {
+            failures.push(format!(
+                "manifest counts.exports_forwarders {want} != FORWARDER comments {total_forwarder_notes}"
+            ));
+        }
+    }
     // Export-prototype summary cross-check: the manifest
     // records every export's def name, ordinal, DATA flag,
     // declared name, return/parameter types and a hash of the
@@ -716,6 +938,18 @@ pub fn verify_kit(
             String,
             HashMap<String, (String, String, String)>,
         > = HashMap::new();
+        // Sig-marking and INTERVAL lines per declared name
+        // (cycle 305 / P145): previously only their counts
+        // were checked, so swapping INFERRED/UNKNOWN between
+        // declarations or editing an interval passed verify.
+        let mut sig_maps: HashMap<
+            String,
+            HashMap<String, (&'static str, Option<String>)>,
+        > = HashMap::new();
+        let mut interval_maps: HashMap<
+            String,
+            HashMap<String, IntervalMark>,
+        > = HashMap::new();
         for module in &modules {
             let name = json_str(module.get("name"));
             let def_name = json_str(module.get("def"));
@@ -737,9 +971,22 @@ pub fn verify_kit(
                 (String, String, String),
             > = HashMap::new();
             let mut pending_axes: Option<(String, String, String)> = None;
+            let mut sig_map: HashMap<
+                String,
+                (&'static str, Option<String>),
+            > = HashMap::new();
+            let mut interval_map: HashMap<String, IntervalMark> =
+                HashMap::new();
+            let mut pending_sig: Option<(&'static str, Option<String>)> =
+                None;
+            let mut pending_interval: Option<IntervalMark> = None;
             for line in hdr_text.lines() {
                 let line = line.trim();
-                if let Some(rest) =
+                if let Some(mark) = parse_sig_mark(line) {
+                    pending_sig = Some(mark);
+                } else if line.starts_with("/* INTERVAL:") {
+                    pending_interval = parse_interval_mark(line);
+                } else if let Some(rest) =
                     line.strip_prefix("/* CONFIDENCE AXES:")
                 {
                     let field = |key: &str| {
@@ -758,14 +1005,26 @@ pub fn verify_kit(
                 } else if line.starts_with("extern ")
                     && !line.starts_with("extern \"")
                 {
-                    if let (Some(axes), Some((decl_name, _, _))) =
-                        (pending_axes.take(), decl_summary(line))
-                    {
-                        axes_map.insert(decl_name, axes);
+                    if let Some((decl_name, _, _)) = decl_summary(line) {
+                        if let Some(axes) = pending_axes.take() {
+                            axes_map.insert(decl_name.clone(), axes);
+                        }
+                        if let Some(mark) = pending_sig.take() {
+                            sig_map.insert(decl_name.clone(), mark);
+                        }
+                        if let Some(mark) = pending_interval.take() {
+                            interval_map.insert(decl_name, mark);
+                        }
+                    } else {
+                        pending_axes = None;
+                        pending_sig = None;
+                        pending_interval = None;
                     }
                 }
             }
-            axes_maps.insert(name, axes_map);
+            axes_maps.insert(name.clone(), axes_map);
+            sig_maps.insert(name.clone(), sig_map);
+            interval_maps.insert(name, interval_map);
         }
         let mut mismatches: Vec<String> = Vec::new();
         for row in summary {
@@ -893,6 +1152,96 @@ pub fn verify_kit(
                         )),
                         None => mismatches.push(format!(
                             "{module}:{decl_name} manifest has confidence axes but header line is missing"
+                        )),
+                    }
+                }
+            }
+            // Header sig-mark vs manifest sig_source/tier
+            // (cycle 305 / P145).  Count checks alone let an
+            // INFERRED/UNKNOWN swap or a tier edit pass.
+            {
+                let want_kind = json_str(row.get("sig_source"));
+                if want_kind == "inferred" || want_kind == "unknown" {
+                    match sig_maps.get(&module).and_then(|m| m.get(&decl_name))
+                    {
+                        Some((kind, tier)) => {
+                            if *kind != want_kind {
+                                mismatches.push(format!(
+                                    "{module}:{decl_name} header sig-mark {kind} != manifest sig_source {want_kind}"
+                                ));
+                            } else if let Some(tier) = tier {
+                                let want_tier =
+                                    json_str(row.get("sig_confidence"));
+                                if *tier != want_tier {
+                                    mismatches.push(format!(
+                                        "{module}:{decl_name} header sig-mark tier {tier} != manifest sig_confidence {want_tier}"
+                                    ));
+                                }
+                            }
+                        }
+                        None => mismatches.push(format!(
+                            "{module}:{decl_name} header sig-marking comment is missing"
+                        )),
+                    }
+                }
+            }
+            // Header INTERVAL head vs manifest argc_interval
+            // (cycle 305 / P145).  Kits without INTERVAL lines
+            // skip; a kit with them must match per declaration.
+            if total_interval_marks != 0 {
+                if let Some(iv) = row
+                    .get("confidence_axes")
+                    .and_then(|a| a.get("argc_interval"))
+                {
+                    match interval_maps
+                        .get(&module)
+                        .and_then(|m| m.get(&decl_name))
+                    {
+                        Some(mark) => {
+                            let axes = row.get("confidence_axes");
+                            let want_upper =
+                                match json_str(iv.get("upper_bound_basis"))
+                                    .as_str()
+                                {
+                                    "" => "unproven".to_string(),
+                                    other => other.to_string(),
+                                };
+                            let ok = if data {
+                                mark.data
+                            } else {
+                                !mark.data
+                                    && mark.lower
+                                        == json_i64(
+                                            iv.get("lower_bound_body_use"),
+                                        )
+                                    && mark.declared
+                                        == json_i64(
+                                            iv.get("declared_dword_argc"),
+                                        )
+                                    && mark.width
+                                        == json_i64(iv.get(
+                                            "width_declared_minus_lower",
+                                        ))
+                                    && mark.upper == want_upper
+                                    && mark.variadic
+                                        == axes
+                                            .and_then(|a| a.get("variadic"))
+                                            .map(|v| v.truthy())
+                                            .unwrap_or(false)
+                                    && mark.powerless
+                                        == iv
+                                            .get("powerless")
+                                            .map(|v| v.truthy())
+                                            .unwrap_or(false)
+                            };
+                            if !ok {
+                                mismatches.push(format!(
+                                    "{module}:{decl_name} header INTERVAL {mark:?} != manifest argc_interval"
+                                ));
+                            }
+                        }
+                        None => mismatches.push(format!(
+                            "{module}:{decl_name} header INTERVAL comment is missing"
                         )),
                     }
                 }
@@ -1201,7 +1550,263 @@ pub fn verify_kit(
                         break;
                     }
                 }
+                // The flat target string must agree with the
+                // structured fields (cycle 305 / P145): it is
+                // what header FORWARDER notes and readers show.
+                let tname = json_str(row.get("target_name"));
+                let tord = json_i64(row.get("target_ordinal"));
+                let want_target = if !tname.is_empty() {
+                    format!("{tmod}.{tname}")
+                } else if tord > 0 {
+                    format!("{tmod}.#{tord}")
+                } else {
+                    String::new()
+                };
+                if !want_target.is_empty()
+                    && json_str(row.get("target")) != want_target
+                {
+                    failures.push(format!(
+                        "manifest forwarder {}:{} target string disagrees with structured target",
+                        key.0, key.1
+                    ));
+                    break;
+                }
             }
+        }
+    }
+    // Counts recomputation (cycle 305 / P145): distribution
+    // counts that are derivable from the export_prototypes
+    // rows must agree with them.  Previously only
+    // exports_total/forwarders/data/registry/provenance were
+    // checked, so editing sig_unknown or a confidence
+    // distribution passed verify.  Fields not derivable from
+    // the kit surface (naming_*, opaque, callsites, dup,
+    // sig_usable, context) are not checked here.  Only fields
+    // present in counts are compared, so older kits skip the
+    // distributions they do not carry.
+    if let Some(summary) = manifest
+        .get("export_prototypes")
+        .and_then(|v| v.as_arr())
+    {
+        let mut check_count = |label: &str, want: Option<i64>, got: i64| {
+            if let Some(want) = want {
+                if want != got {
+                    failures.push(format!(
+                        "manifest counts.{label} {want} != recomputed {got}"
+                    ));
+                }
+            }
+        };
+        let field = |obj: &Json, key: &str| {
+            obj.get(key).and_then(|v| v.as_i64())
+        };
+        let n_source = |src: &str| {
+            summary
+                .iter()
+                .filter(|r| json_str(r.get("sig_source")) == src)
+                .count() as i64
+        };
+        check_count("sig_inferred", field(&counts, "sig_inferred"), n_source("inferred"));
+        check_count("sig_unknown", field(&counts, "sig_unknown"), n_source("unknown"));
+        if let Some(dist) = counts.get("sig_confidence") {
+            for (tier, _) in dist.fields() {
+                let got = summary
+                    .iter()
+                    .filter(|r| json_str(r.get("sig_confidence")) == *tier)
+                    .count() as i64;
+                check_count(
+                    &format!("sig_confidence.{tier}"),
+                    field(dist, tier),
+                    got,
+                );
+            }
+        }
+        if let Some(axes_counts) = counts.get("confidence_axes") {
+            for (group, row_key) in [
+                ("argc", "argc_confidence"),
+                ("type", "type_confidence"),
+                ("proof", "proof_state"),
+                ("proof_substate", "proof_substate"),
+                ("caller_site_support", "caller_site_support"),
+            ] {
+                if let Some(dist) = axes_counts.get(group) {
+                    for (tier, _) in dist.fields() {
+                        let got = summary
+                            .iter()
+                            .filter(|r| {
+                                r.get("confidence_axes")
+                                    .map(|a| json_str(a.get(row_key)))
+                                    .as_deref()
+                                    == Some(tier.as_str())
+                            })
+                            .count() as i64;
+                        check_count(
+                            &format!("confidence_axes.{group}.{tier}"),
+                            field(dist, tier),
+                            got,
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(iv) = counts.get("interval_display") {
+            let axes_of = |r: &Json| r.get("confidence_axes").cloned();
+            let iv_of = |r: &Json| {
+                r.get("confidence_axes")
+                    .and_then(|a| a.get("argc_interval"))
+                    .cloned()
+            };
+            let width_of = |r: &Json| {
+                iv_of(r).and_then(|iv| {
+                    iv.get("width_declared_minus_lower")
+                        .and_then(|v| v.as_i64())
+                })
+            };
+            let n_width = |pred: &dyn Fn(i64) -> bool| {
+                summary
+                    .iter()
+                    .filter(|r| width_of(r).map(|w| pred(w)).unwrap_or(false))
+                    .count() as i64
+            };
+            check_count(
+                "interval_display.function_declarations",
+                field(iv, "function_declarations"),
+                summary
+                    .iter()
+                    .filter(|r| {
+                        !r.get("data").map(|v| v.truthy()).unwrap_or(false)
+                    })
+                    .count() as i64,
+            );
+            check_count(
+                "interval_display.lower_eq_declared",
+                field(iv, "lower_eq_declared"),
+                n_width(&|w| w == 0),
+            );
+            check_count(
+                "interval_display.lower_lt_declared",
+                field(iv, "lower_lt_declared"),
+                n_width(&|w| w > 0),
+            );
+            check_count(
+                "interval_display.lower_gt_declared",
+                field(iv, "lower_gt_declared"),
+                n_width(&|w| w < 0),
+            );
+            if let Some(hist) =
+                iv.get("width_declared_dword_minus_bodyuse_lower")
+            {
+                for (w, _) in hist.fields() {
+                    if let Ok(want_w) = w.parse::<i64>() {
+                        check_count(
+                            &format!(
+                                "interval_display.width_declared_dword_minus_bodyuse_lower.{w}"
+                            ),
+                            field(hist, w),
+                            n_width(&|x| x == want_w),
+                        );
+                    }
+                }
+            }
+            let n_basis = |basis: &str| {
+                summary
+                    .iter()
+                    .filter(|r| {
+                        iv_of(r)
+                            .map(|iv| json_str(iv.get("upper_bound_basis")))
+                            .as_deref()
+                            == Some(basis)
+                    })
+                    .count() as i64
+            };
+            check_count(
+                "interval_display.upper_bound_psl_info_exact",
+                field(iv, "upper_bound_psl_info_exact"),
+                n_basis("psl-info-exact"),
+            );
+            check_count(
+                "interval_display.upper_bound_stream_contract_adopted",
+                field(iv, "upper_bound_stream_contract_adopted"),
+                n_basis("stream-contract-adopted"),
+            );
+            check_count(
+                "interval_display.variadic_declarations",
+                field(iv, "variadic_declarations"),
+                summary
+                    .iter()
+                    .filter(|r| {
+                        axes_of(r)
+                            .and_then(|a| {
+                                a.get("variadic").map(|v| v.truthy())
+                            })
+                            .unwrap_or(false)
+                    })
+                    .count() as i64,
+            );
+            check_count(
+                "interval_display.unknown_placeholder_declarations",
+                field(iv, "unknown_placeholder_declarations"),
+                summary
+                    .iter()
+                    .filter(|r| {
+                        iv_of(r)
+                            .and_then(|iv| {
+                                iv.get("powerless").map(|v| v.truthy())
+                            })
+                            .unwrap_or(false)
+                    })
+                    .count() as i64,
+            );
+            let slot_sum = |key: &str| {
+                summary
+                    .iter()
+                    .map(|r| {
+                        axes_of(r)
+                            .map(|a| json_i64(a.get(key)))
+                            .unwrap_or(0)
+                    })
+                    .sum::<i64>()
+            };
+            check_count(
+                "interval_display.generic_slots",
+                field(iv, "generic_slots"),
+                slot_sum("generic_slots"),
+            );
+            check_count(
+                "interval_display.specific_slots",
+                field(iv, "specific_slots"),
+                slot_sum("specific_slots"),
+            );
+            let powerless_slots = |r: &Json| {
+                axes_of(r)
+                    .and_then(|a| {
+                        a.get("type_class_sets")
+                            .and_then(|v| v.as_arr())
+                            .map(|sets| {
+                                sets.iter()
+                                    .filter(|s| {
+                                        s.get("powerless")
+                                            .map(|v| v.truthy())
+                                            .unwrap_or(false)
+                                    })
+                                    .count() as i64
+                            })
+                    })
+                    .unwrap_or(0)
+            };
+            check_count(
+                "interval_display.powerless_slots",
+                field(iv, "powerless_slots"),
+                summary.iter().map(powerless_slots).sum(),
+            );
+            check_count(
+                "interval_display.declarations_with_powerless_slot",
+                field(iv, "declarations_with_powerless_slot"),
+                summary
+                    .iter()
+                    .filter(|r| powerless_slots(r) > 0)
+                    .count() as i64,
+            );
         }
     }
     // Data-export size records: manifest data_exports must
@@ -1540,6 +2145,20 @@ pub fn verify_kit(
             }
         }
     }
+    // Kit top-level documents (cycle 305 / P145): README is
+    // where annotation semantics are explained, modules.txt /
+    // profile.txt / build-import-libs.sh are user-facing kit
+    // surfaces; deleting any of them previously passed verify.
+    for fname in [
+        "README.txt",
+        "modules.txt",
+        "profile.txt",
+        "build-import-libs.sh",
+    ] {
+        if !kit.join(fname).exists() {
+            failures.push(format!("{fname} missing"));
+        }
+    }
     let cov_path = kit.join("COVERAGE.txt");
     if !cov_path.exists() {
         failures.push("COVERAGE.txt missing".into());
@@ -1557,6 +2176,31 @@ pub fn verify_kit(
         ] {
             if !cov.contains(key) {
                 failures.push(format!("COVERAGE.txt lacks '{key}' line"));
+            }
+        }
+        // Stated sig numbers must agree with manifest counts
+        // (cycle 305 / P145) when both are present.
+        let stated_after = |label: &str| -> Option<i64> {
+            let idx = cov.find(label)?;
+            let tail = cov[idx + label.len()..].trim_start();
+            let digits: String =
+                tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse().ok()
+        };
+        for (label, count_key) in [
+            ("sig_inferred ", "sig_inferred"),
+            ("sig_unknown ", "sig_unknown"),
+            ("sig: inferred ", "sig_inferred"),
+        ] {
+            if let (Some(stated), Some(want)) = (
+                stated_after(label),
+                counts.get(count_key).and_then(|v| v.as_i64()),
+            ) {
+                if stated != want {
+                    failures.push(format!(
+                        "COVERAGE.txt stated {label}{stated} != manifest counts.{count_key} {want}"
+                    ));
+                }
             }
         }
     }
@@ -2319,4 +2963,66 @@ fn verify_link_stage_inner(
         Err(e) => failures.push(format!("link smoke could not run: {e}")),
     }
     failures
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sig_mark_current_and_legacy_forms() {
+        // Cycle 293 form.
+        assert_eq!(
+            parse_sig_mark("/* INFERRED (argc-confidence=high, evidence: x): F @1 */"),
+            Some(("inferred", Some("high".to_string())))
+        );
+        // Pre-293 bare-tier form.
+        assert_eq!(
+            parse_sig_mark("/* INFERRED (medium, debug:x): F @1 */"),
+            Some(("inferred", Some("medium".to_string())))
+        );
+        assert_eq!(
+            parse_sig_mark("/* UNKNOWN SIGNATURE (argc-confidence=low, evidence: x): F @1 */"),
+            Some(("unknown", Some("low".to_string())))
+        );
+        // Tierless UNKNOWN forms carry no tier to check.
+        assert_eq!(
+            parse_sig_mark("/* UNKNOWN SIGNATURE: F ordinal 1 - no evidence */"),
+            Some(("unknown", None))
+        );
+        assert_eq!(parse_sig_mark("/* CONFIDENCE AXES: argc=high */"), None);
+        assert_eq!(parse_sig_mark("extern DWORD F(DWORD a0);"), None);
+    }
+
+    #[test]
+    fn interval_mark_forms() {
+        let m = parse_interval_mark(
+            "/* INTERVAL: argc body-use>=1 declared=3dword width=2 upper=unproven (declared is not a proven ceiling); type-classes ret={scalar:powerless} (see README) */",
+        )
+        .unwrap();
+        assert_eq!(
+            m,
+            IntervalMark {
+                data: false,
+                lower: 1,
+                declared: 3,
+                width: 2,
+                upper: "unproven".to_string(),
+                variadic: false,
+                powerless: false,
+            }
+        );
+        let m = parse_interval_mark(
+            "/* INTERVAL: argc body-use>=0 declared=1dword width=1 upper=psl-info-exact (descriptor-info argc; proven ceiling); variadic: declared is the fixed part only, interval open above; powerless: unknown placeholder, declared form is not a claim; type-classes ret={void} */",
+        )
+        .unwrap();
+        assert!(m.variadic && m.powerless);
+        assert_eq!(m.upper, "psl-info-exact");
+        let m = parse_interval_mark(
+            "/* INTERVAL: data export; no signature interval */",
+        )
+        .unwrap();
+        assert!(m.data);
+        assert_eq!(parse_interval_mark("/* INFERRED (high, x) */"), None);
+    }
 }
