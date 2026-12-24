@@ -345,7 +345,15 @@ constant-set analysis: an observation only, not a signed
 status-code type claim, with no per-value meaning, no
 coverage of unexercised or indirectly reached paths,
 literal-pool-sourced constants excluded, and the declared
-DWORD return type unchanged.  All three are counted
+DWORD return type unchanged.
+OBSERVED ARG DIRECTION (read-only / write-only) marks a
+generic LPVOID/opaque argument the function body is
+observed reading through (at least two deref reads, no
+write or escape observed in the body sweep) or writing
+through (no read or escape observed): an observation
+only, not a const or out-parameter claim, with aliasing
+or interprocedural accesses not excluded and the declared
+type unchanged.  All four are counted
 in manifest.json counts.observed_annotations.  The .def files carry
 names and ordinals only; signature and confidence
 annotation lives in the module headers and manifest.json.

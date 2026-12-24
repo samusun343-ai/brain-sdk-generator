@@ -1,7 +1,7 @@
 //! Observed-only header annotations (cycle 320 / AQ9 / P156,
-//! cycle 335 / AR10 / P168).
+//! cycle 335 / AR10 / P168, cycle 350 / AS11 / P180).
 //!
-//! Three display-only annotation families, detected by general
+//! Four display-only annotation families, detected by general
 //! shape mechanisms over the image bytes (no function- or
 //! module-name dependence) and connected only to header
 //! comments and manifest counts.  Nothing here feeds type,
@@ -48,6 +48,21 @@
 //!   production return-point tracking, so this is a
 //!   semi-circular restatement in detail, never an
 //!   independent vote.
+//! - Argument direction (cycle 332 census definition): a
+//!   generic LPVOID/opaque argument (positions 0..3) whose
+//!   function body, under conservative origin tracking with
+//!   an escape closure (call-arg / store-value / return /
+//!   callback / unknown), is observed reading through the
+//!   argument at >=2 deref sites with no write or escape
+//!   observed (read-only), or writing through it with no
+//!   read or escape observed (write-only).  The claim is
+//!   the observation only: not a const or out-parameter
+//!   claim, and aliasing or interprocedural accesses are
+//!   not excluded.  Production already records deref
+//!   direction for opaque sizing, scalar-pointer typing
+//!   and string-const suppression, so this is a
+//!   semi-circular restatement in detail (the escape
+//!   closure is the new part), never an independent vote.
 
 use crate::arm::{base_mnemonic, disasm_arm, Class, Insn};
 use crate::callsites::module_inputs;
@@ -148,16 +163,48 @@ impl NegCodeNote {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirKind {
+    ReadOnly { reads: i64 },
+    WriteOnly { writes: i64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirNote {
+    pub pos: usize,
+    pub kind: DirKind,
+}
+
+impl DirNote {
+    /// Header comment line (display only; see module doc for
+    /// the downgrade wording requirements).
+    pub fn comment(&self) -> String {
+        match &self.kind {
+            DirKind::ReadOnly { reads } => format!(
+                "/* OBSERVED ARG DIRECTION (read-only): body reads through arg{} ({reads} deref reads observed); no write or escape observed in body sweep -- observation only, not a const claim, aliasing or interprocedural writes are not excluded, and the declared type is unchanged. */",
+                self.pos
+            ),
+            DirKind::WriteOnly { writes } => format!(
+                "/* OBSERVED ARG DIRECTION (write-only): body writes through arg{} ({writes} deref writes observed); no read or escape observed in body sweep -- observation only, not an out-parameter claim, aliasing or interprocedural reads are not excluded, and the declared type is unchanged. */",
+                self.pos
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Annotations {
     /// (module input index, export index) -> notes, pos order.
     pub arg_notes: HashMap<(usize, usize), Vec<ArgDomainNote>>,
     pub data_notes: HashMap<(usize, usize), DataObservedNote>,
     pub negcode_notes: HashMap<(usize, usize), NegCodeNote>,
+    pub dir_notes: HashMap<(usize, usize), Vec<DirNote>>,
     pub compare_chain_slots: usize,
     pub bounds_check_slots: usize,
     pub data_declarations: usize,
     pub negcode_declarations: usize,
+    pub dir_read_slots: usize,
+    pub dir_write_slots: usize,
 }
 
 /// Run all annotation scans over the kit modules.  Pure
@@ -167,6 +214,7 @@ pub fn compute_annotations(modules: &[ModuleInput]) -> Annotations {
     scan_arg_domains(modules, &mut out);
     scan_data_observed(modules, &mut out);
     scan_return_negcode(modules, &mut out);
+    scan_arg_direction(modules, &mut out);
     out
 }
 
@@ -2248,6 +2296,534 @@ fn scan_return_negcode(modules: &[ModuleInput], out: &mut Annotations) {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Argument-direction scan (cycle 332 definition)
+// ---------------------------------------------------------------------------
+
+/// Conservative argument-origin tracking (positions 0..3)
+/// with deref read/write events through the origin base and
+/// escape events (call-arg / store-value / return / callback
+/// / unknown).  Linear sweep: mov copies, add/sub immediate
+/// derived origins, stack spill/reload with sp-delta
+/// tracking, conditional writes clear the origin, calls
+/// clear r0..r3/r12/lr, branch joins are not tracked.
+/// Cycle-332 census execution definition, ported verbatim.
+#[derive(Clone, Copy)]
+struct DirOrigin {
+    pos: u8,
+    derived: bool,
+}
+
+#[derive(Default, Clone, Copy)]
+struct DirEv {
+    read: i64,
+    write: i64,
+    read_derived: i64,
+    write_derived: i64,
+    esc_call: i64,
+    esc_store: i64,
+    esc_return: i64,
+    esc_callback: i64,
+    esc_unknown: i64,
+    scalar: i64,
+}
+
+impl DirEv {
+    fn any(&self) -> bool {
+        self.read + self.write + self.esc_call + self.esc_store
+            + self.esc_return + self.esc_callback + self.esc_unknown
+            + self.scalar
+            > 0
+    }
+}
+
+fn dir_is_load_mne(base: &str) -> Option<bool> {
+    // Some(true)=load, Some(false)=store, None=not plain ls.
+    match base {
+        "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" | "ldrd"
+        | "ldrex" | "ldrexb" | "ldrexh" | "ldrexd" => Some(true),
+        "str" | "strb" | "strh" | "strd" | "strex" | "strexb"
+        | "strexh" | "strexd" => Some(false),
+        _ => None,
+    }
+}
+
+fn dir_analyze_body(insns: &[Insn]) -> [DirEv; 4] {
+    let mut origin: [Option<DirOrigin>; 16] = [None; 16];
+    for p in 0..4u8 {
+        origin[p as usize] = Some(DirOrigin { pos: p, derived: false });
+    }
+    let mut stack: HashMap<i64, DirOrigin> = HashMap::new();
+    let mut sp_delta: i64 = 0;
+    let mut sp_known = true;
+    let mut ev: [DirEv; 4] = [DirEv::default(); 4];
+
+    let lose_sp = |stack: &mut HashMap<i64, DirOrigin>,
+                   sp_known: &mut bool,
+                   ev: &mut [DirEv; 4]| {
+        if *sp_known {
+            let mut seen: HashSet<u8> = HashSet::new();
+            for o in stack.values() {
+                if seen.insert(o.pos) {
+                    ev[o.pos as usize].esc_unknown += 1;
+                }
+            }
+            stack.clear();
+            *sp_known = false;
+        }
+    };
+
+    for ins in insns {
+        if ins.mnemonic.starts_with('.') {
+            continue; // data word
+        }
+        let base = base_mnemonic(&ins.mnemonic);
+        let cond_al = ins.cond == 14;
+        match ins.class {
+            Class::Branch => {
+                if matches!(base, "bl" | "blx") {
+                    for r in 0..4usize {
+                        if let Some(o) = origin[r] {
+                            ev[o.pos as usize].esc_call += 1;
+                        }
+                    }
+                    for r in [0usize, 1, 2, 3, 12, 14] {
+                        origin[r] = None;
+                    }
+                }
+            }
+            Class::BranchExchange => {
+                if let Some(rm) = ins.rm {
+                    if rm == 14 {
+                        if base == "bx" {
+                            if let Some(o) = origin[0] {
+                                ev[o.pos as usize].esc_return += 1;
+                            }
+                        }
+                    } else {
+                        if let Some(o) = origin[rm as usize] {
+                            ev[o.pos as usize].esc_callback += 1;
+                        }
+                        for r in 0..4usize {
+                            if r as u8 != rm {
+                                if let Some(o) = origin[r] {
+                                    ev[o.pos as usize].esc_call += 1;
+                                }
+                            }
+                        }
+                        for r in [0usize, 1, 2, 3, 12, 14] {
+                            origin[r] = None;
+                        }
+                    }
+                }
+            }
+            Class::LoadStoreMulti => {
+                let regs: Vec<u8> = (0..16u8)
+                    .filter(|r| ins.reglist & (1u16 << r) != 0)
+                    .collect();
+                let n = regs.len() as i64;
+                let rn = ins.rn.unwrap_or(15);
+                // deref through base (non-sp) / escape-store of values
+                if rn != 13 {
+                    if let Some(o) = origin[rn as usize] {
+                        if ins.is_load {
+                            ev[o.pos as usize].read += 1;
+                            if o.derived {
+                                ev[o.pos as usize].read_derived += 1;
+                            }
+                        } else {
+                            ev[o.pos as usize].write += 1;
+                            if o.derived {
+                                ev[o.pos as usize].write_derived += 1;
+                            }
+                        }
+                    }
+                    if !ins.is_load {
+                        for r in &regs {
+                            if let Some(o) = origin[*r as usize] {
+                                ev[o.pos as usize].esc_store += 1;
+                            }
+                        }
+                    }
+                }
+                if ins.is_load && regs.contains(&15) {
+                    if let Some(o) = origin[0] {
+                        ev[o.pos as usize].esc_return += 1;
+                    }
+                }
+                if rn == 13 && sp_known && cond_al {
+                    if !ins.is_load && ins.pre_index && !ins.up && ins.writeback {
+                        for (k, r) in regs.iter().enumerate() {
+                            let key = -sp_delta - 4 * n + 4 * k as i64;
+                            match origin[*r as usize] {
+                                Some(o) => {
+                                    stack.insert(key, o);
+                                }
+                                None => {
+                                    stack.remove(&key);
+                                }
+                            }
+                        }
+                        sp_delta += 4 * n;
+                    } else if ins.is_load && !ins.pre_index && ins.up && ins.writeback
+                    {
+                        for (k, r) in regs.iter().enumerate() {
+                            let key = -sp_delta + 4 * k as i64;
+                            origin[*r as usize] = stack.remove(&key);
+                        }
+                        sp_delta -= 4 * n;
+                    } else if ins.is_load {
+                        for r in &regs {
+                            origin[*r as usize] = None;
+                        }
+                        if ins.writeback {
+                            lose_sp(&mut stack, &mut sp_known, &mut ev);
+                        }
+                    } else if ins.writeback {
+                        lose_sp(&mut stack, &mut sp_known, &mut ev);
+                    }
+                } else {
+                    if ins.is_load {
+                        for r in &regs {
+                            origin[*r as usize] = None;
+                        }
+                    }
+                    if ins.writeback || !ins.pre_index {
+                        if rn == 13 {
+                            lose_sp(&mut stack, &mut sp_known, &mut ev);
+                        } else {
+                            origin[rn as usize] = None;
+                        }
+                    }
+                }
+            }
+            Class::LoadStore => {
+                let rd = ins.rd.unwrap_or(15);
+                let rn = ins.rn.unwrap_or(15);
+                if matches!(base, "swp" | "swpb") {
+                    if rn != 13 {
+                        if let Some(o) = origin[rn as usize] {
+                            ev[o.pos as usize].read += 1;
+                            ev[o.pos as usize].write += 1;
+                            if o.derived {
+                                ev[o.pos as usize].read_derived += 1;
+                                ev[o.pos as usize].write_derived += 1;
+                            }
+                        }
+                    }
+                    if let Some(rm) = ins.rm {
+                        if let Some(o) = origin[rm as usize] {
+                            ev[o.pos as usize].esc_store += 1;
+                        }
+                    }
+                    origin[rd as usize] = None;
+                    continue;
+                }
+                let load = dir_is_load_mne(base).unwrap_or(ins.is_load);
+                // deref event through base
+                if rn != 13 && rn != 15 {
+                    if let Some(o) = origin[rn as usize] {
+                        if load {
+                            ev[o.pos as usize].read += 1;
+                            if o.derived {
+                                ev[o.pos as usize].read_derived += 1;
+                            }
+                        } else {
+                            ev[o.pos as usize].write += 1;
+                            if o.derived {
+                                ev[o.pos as usize].write_derived += 1;
+                            }
+                        }
+                    }
+                }
+                // index reg origin = scalar use
+                if let Some(rm) = ins.rm {
+                    if dir_is_load_mne(base).is_some() {
+                        if let Some(o) = origin[rm as usize] {
+                            ev[o.pos as usize].scalar += 1;
+                        }
+                    }
+                }
+                if load {
+                    let mut new_origin = None;
+                    if cond_al
+                        && base == "ldr"
+                        && rn == 13
+                        && ins.pre_index
+                        && !ins.writeback
+                        && ins.rm.is_none()
+                        && sp_known
+                    {
+                        if let Some(off) = ins.imm {
+                            new_origin = stack.get(&(off - sp_delta)).copied();
+                        }
+                    }
+                    origin[rd as usize] = new_origin;
+                    if base == "ldrd" && rd < 15 {
+                        origin[(rd + 1) as usize] = None;
+                    }
+                } else {
+                    // store: value escape or spill
+                    let spill = cond_al
+                        && base == "str"
+                        && rn == 13
+                        && ins.pre_index
+                        && !ins.writeback
+                        && ins.rm.is_none()
+                        && sp_known;
+                    if spill {
+                        if let Some(off) = ins.imm {
+                            let key = off - sp_delta;
+                            match origin[rd as usize] {
+                                Some(o) => {
+                                    stack.insert(key, o);
+                                }
+                                None => {
+                                    stack.remove(&key);
+                                }
+                            }
+                        }
+                    } else if rn != 13 {
+                        if let Some(o) = origin[rd as usize] {
+                            ev[o.pos as usize].esc_store += 1;
+                        }
+                        if base == "strd" && rd < 15 {
+                            if let Some(o) = origin[(rd + 1) as usize] {
+                                ev[o.pos as usize].esc_store += 1;
+                            }
+                        }
+                    } else if let Some(o) = origin[rd as usize] {
+                        // untracked stack store of origin
+                        ev[o.pos as usize].esc_unknown += 1;
+                    }
+                }
+                if ins.writeback || !ins.pre_index {
+                    if rn == 13 {
+                        // post-index sp adjust: tracked if imm known
+                        if cond_al && ins.rm.is_none() {
+                            if let Some(off) = ins.imm {
+                                sp_delta -= if ins.up { off } else { -off };
+                            } else {
+                                lose_sp(&mut stack, &mut sp_known, &mut ev);
+                            }
+                        } else {
+                            lose_sp(&mut stack, &mut sp_known, &mut ev);
+                        }
+                    } else {
+                        origin[rn as usize] = None;
+                    }
+                }
+            }
+            Class::DataProc => {
+                let opcode = (ins.word >> 21) & 0xF;
+                let rd = ins.rd.unwrap_or(15);
+                let rn = ins.rn;
+                let rm = ins.rm;
+                // scalar use of origin inputs (descriptive)
+                for r in [rn, rm].into_iter().flatten() {
+                    if let Some(o) = origin[r as usize] {
+                        ev[o.pos as usize].scalar += 1;
+                    }
+                }
+                if matches!(opcode, 8 | 9 | 10 | 11) {
+                    // tst/teq/cmp/cmn: no dest
+                    continue;
+                }
+                let mut new_origin = None;
+                if cond_al {
+                    if opcode == 13 {
+                        // mov rd, rm (reg) propagates; mov rd,#imm clears
+                        if let Some(rmr) = rm {
+                            if ins.imm.is_none()
+                                && ins.shift_imm.unwrap_or(0) == 0
+                                && ins.shift_type.unwrap_or(0) == 0
+                                && ins.rs.is_none()
+                            {
+                                new_origin = origin[rmr as usize];
+                            }
+                        }
+                    } else if matches!(opcode, 4 | 2) {
+                        // add/sub rd, rn, #imm derived
+                        if let (Some(rnr), Some(_)) = (rn, ins.imm) {
+                            if let Some(o) = origin[rnr as usize] {
+                                new_origin = Some(DirOrigin {
+                                    pos: o.pos,
+                                    derived: true,
+                                });
+                            }
+                        }
+                    }
+                }
+                if rd == 13 {
+                    // sp adjust: add/sub sp, sp, #imm tracked
+                    if cond_al && rn == Some(13) && matches!(opcode, 4 | 2) {
+                        if let Some(imm) = ins.imm {
+                            sp_delta += if opcode == 2 { imm } else { -imm };
+                        } else {
+                            lose_sp(&mut stack, &mut sp_known, &mut ev);
+                        }
+                    } else {
+                        lose_sp(&mut stack, &mut sp_known, &mut ev);
+                    }
+                } else if rd < 15 {
+                    origin[rd as usize] = new_origin;
+                }
+            }
+            Class::Multiply => {
+                for r in [ins.rn, ins.rm, ins.rs].into_iter().flatten() {
+                    if let Some(o) = origin[r as usize] {
+                        ev[o.pos as usize].scalar += 1;
+                    }
+                }
+                if let Some(rd) = ins.rd {
+                    if rd < 15 {
+                        origin[rd as usize] = None;
+                    }
+                }
+                // long multiply second dest in rn field encoding
+                if matches!(base, "umull" | "umlal" | "smull" | "smlal") {
+                    if let Some(rn) = ins.rn {
+                        if rn < 15 {
+                            origin[rn as usize] = None;
+                        }
+                    }
+                }
+            }
+            Class::Misc => {
+                // clz etc: dest rd cleared, input scalar
+                if let Some(rm) = ins.rm {
+                    if let Some(o) = origin[rm as usize] {
+                        ev[o.pos as usize].scalar += 1;
+                    }
+                }
+                if let Some(rd) = ins.rd {
+                    if rd < 15 {
+                        origin[rd as usize] = None;
+                    }
+                }
+            }
+            Class::Coproc | Class::Svc | Class::Unknown => {
+                let mut seen: HashSet<u8> = HashSet::new();
+                for o in origin.iter().flatten() {
+                    if seen.insert(o.pos) {
+                        ev[o.pos as usize].esc_unknown += 1;
+                    }
+                }
+                origin = [None; 16];
+            }
+        }
+    }
+    ev
+}
+
+
+/// Candidate predicate for one slot summary: read-only
+/// (>=2 deref reads, no write, no escape) or write-only
+/// (>=1 deref write, no read, no escape).  The caller
+/// applies the declared-type condition.
+fn dir_note(pos: usize, e: &DirEv) -> Option<DirNote> {
+    let esc = e.esc_call
+        + e.esc_store
+        + e.esc_return
+        + e.esc_callback
+        + e.esc_unknown;
+    if esc != 0 {
+        return None;
+    }
+    if e.read >= 2 && e.write == 0 {
+        return Some(DirNote {
+            pos,
+            kind: DirKind::ReadOnly { reads: e.read },
+        });
+    }
+    if e.write >= 1 && e.read == 0 {
+        return Some(DirNote {
+            pos,
+            kind: DirKind::WriteOnly { writes: e.write },
+        });
+    }
+    None
+}
+
+fn scan_arg_direction(modules: &[ModuleInput], out: &mut Annotations) {
+    for (mi, m) in modules.iter().enumerate() {
+        let (_exports_by_rva, func_starts, _iat) =
+            module_inputs(m.pe, m.bytes);
+        let pdata = parse_pdata(m.pe, m.bytes);
+        let starts: Vec<i64> = func_starts.iter().copied().collect();
+        // Body analysis shared per start RVA within the module.
+        let mut cache: HashMap<u32, Option<[DirEv; 4]>> =
+            HashMap::new();
+        for (ei, e) in m.exports.iter().enumerate() {
+            if e.forwarder || e.is_data {
+                continue;
+            }
+            let start = (e.rva & !1) as i64;
+            let start_u = start as u32;
+            let events = match cache.get(&start_u) {
+                Some(v) => *v,
+                None => {
+                    let pos =
+                        starts.partition_point(|&s| s <= start);
+                    let next = starts
+                        .get(pos)
+                        .copied()
+                        .unwrap_or(start + 8192);
+                    let (end, is_thumb) = pdata.scan_bounds(
+                        start_u,
+                        next.max(start + 4) as u32,
+                    );
+                    let v = if is_thumb {
+                        None
+                    } else {
+                        let size = ((end as i64 - start).min(8192))
+                            .max(0) as usize;
+                        match m.pe.rva_to_offset(start_u) {
+                            Some(off) if off < m.bytes.len() => {
+                                let code = &m.bytes
+                                    [off..(off + size).min(m.bytes.len())];
+                                let base_va = m
+                                    .pe
+                                    .image_base
+                                    .wrapping_add(start_u);
+                                let insns = disasm_arm(code, base_va);
+                                Some(dir_analyze_body(&insns))
+                            }
+                            _ => None,
+                        }
+                    };
+                    cache.insert(start_u, v);
+                    v
+                }
+            };
+            let Some(events) = events else {
+                continue;
+            };
+            for p in 0..4usize {
+                let Some(t) = e.param_types.get(p) else {
+                    continue;
+                };
+                if t != "LPVOID" && !t.starts_with("WINCE_KIT_OPAQUE")
+                {
+                    continue;
+                }
+                if let Some(note) = dir_note(p, &events[p]) {
+                    match note.kind {
+                        DirKind::ReadOnly { .. } => {
+                            out.dir_read_slots += 1
+                        }
+                        DirKind::WriteOnly { .. } => {
+                            out.dir_write_slots += 1
+                        }
+                    }
+                    out.dir_notes.entry((mi, ei)).or_default().push(note);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2436,5 +3012,64 @@ mod tests {
         let note = NegCodeNote { distinct: 3 }.comment();
         assert!(note.contains("not a signed status-code type claim"));
         assert!(note.contains("declared DWORD return type is unchanged"));
+    }
+
+    #[test]
+    fn arg_direction_shapes() {
+        // ldr r1,[r0]; ldr r2,[r0,#4]; mov r0,#0; bx lr
+        // -> read-only arg0 (r0 cleared before return, so no
+        // escape-return).
+        let ev = dir_analyze_body(&insns(&[
+            0xE590_1000, 0xE590_2004, 0xE3A0_0000, 0xE12F_FF1E,
+        ]));
+        assert_eq!(
+            dir_note(0, &ev[0]),
+            Some(DirNote {
+                pos: 0,
+                kind: DirKind::ReadOnly { reads: 2 }
+            })
+        );
+        // Single read: below the >=2 threshold, no note.
+        let ev = dir_analyze_body(&insns(&[
+            0xE590_1000, 0xE3A0_0000, 0xE12F_FF1E,
+        ]));
+        assert_eq!(dir_note(0, &ev[0]), None);
+        // str r1,[r0]; mov r0,#0; bx lr -> write-only arg0.
+        let ev = dir_analyze_body(&insns(&[
+            0xE580_1000, 0xE3A0_0000, 0xE12F_FF1E,
+        ]));
+        assert_eq!(
+            dir_note(0, &ev[0]),
+            Some(DirNote {
+                pos: 0,
+                kind: DirKind::WriteOnly { writes: 1 }
+            })
+        );
+        // Read + write: RW class, no note.
+        let ev = dir_analyze_body(&insns(&[
+            0xE590_1000, 0xE590_2004, 0xE580_1008, 0xE3A0_0000,
+            0xE12F_FF1E,
+        ]));
+        assert_eq!(dir_note(0, &ev[0]), None);
+        // Escape via call-arg (r0 origin live at bl): no note.
+        let ev = dir_analyze_body(&insns(&[
+            0xE590_1000, 0xE590_2004, 0xEB00_0000, 0xE12F_FF1E,
+        ]));
+        assert_eq!(dir_note(0, &ev[0]), None);
+        // Wording is observation only.
+        let note = DirNote {
+            pos: 1,
+            kind: DirKind::ReadOnly { reads: 3 },
+        }
+        .comment();
+        assert!(note.contains("not a const claim"));
+        assert!(note.contains("declared type is unchanged"));
+        let note = DirNote {
+            pos: 1,
+            kind: DirKind::WriteOnly { writes: 1 },
+        }
+        .comment();
+        assert!(note.contains("not an out-parameter claim"));
+        assert!(note.contains("declared type is unchanged"));
     }
 }

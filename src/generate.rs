@@ -7315,7 +7315,8 @@ pub fn write_kit(
     };
     let contexts = compute_module_contexts(&ai.modules, &kit_modules);
     // Observed-only annotations (cycle 320 / AQ9 / P156,
-    // cycle 335 / AR10 / P168): detected from image bytes
+    // cycle 335 / AR10 / P168, cycle 350 / AS11 / P180):
+    // detected from image bytes
     // plus final declared facts,
     // displayed in header comments and counted in the
     // manifest.  Display only: no type, argc or ordinal
@@ -7388,6 +7389,14 @@ pub fn write_kit(
                 .observed_annotations
                 .push(note.comment());
         }
+        for ((idx, ei), notes) in &ann.dir_notes {
+            let mi = kit_modules[*idx];
+            for note in notes {
+                ai.modules[mi].exports[*ei]
+                    .observed_annotations
+                    .push(note.comment());
+            }
+        }
         Json::Obj(vec![
             (
                 "arg_domain_compare_chain_slots".into(),
@@ -7404,6 +7413,14 @@ pub fn write_kit(
             (
                 "return_negative_code_declarations".into(),
                 Json::int(ann.negcode_declarations as i64),
+            ),
+            (
+                "arg_direction_read_only_slots".into(),
+                Json::int(ann.dir_read_slots as i64),
+            ),
+            (
+                "arg_direction_write_only_slots".into(),
+                Json::int(ann.dir_write_slots as i64),
             ),
         ])
     };
