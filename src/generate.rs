@@ -7315,7 +7315,9 @@ pub fn write_kit(
     };
     let contexts = compute_module_contexts(&ai.modules, &kit_modules);
     // Observed-only annotations (cycle 320 / AQ9 / P156,
-    // cycle 335 / AR10 / P168, cycle 350 / AS11 / P180):
+    // cycle 335 / AR10 / P168, cycle 350 / AS11 / P180,
+    // cycle 363 / AT10 / P190, cycle 364 / AT11 / P191,
+    // cycle 365 / AT12 / P192):
     // detected from image bytes
     // plus final declared facts,
     // displayed in header comments and counted in the
@@ -7397,6 +7399,28 @@ pub fn write_kit(
                     .push(note.comment());
             }
         }
+        for ((idx, ei), notes) in &ann.loopcount_notes {
+            let mi = kit_modules[*idx];
+            for note in notes {
+                ai.modules[mi].exports[*ei]
+                    .observed_annotations
+                    .push(note.comment());
+            }
+        }
+        for ((idx, ei), notes) in &ann.unread_ow_notes {
+            let mi = kit_modules[*idx];
+            for note in notes {
+                ai.modules[mi].exports[*ei]
+                    .observed_annotations
+                    .push(note.comment());
+            }
+        }
+        for ((idx, ei), note) in &ann.sel_const_notes {
+            let mi = kit_modules[*idx];
+            ai.modules[mi].exports[*ei]
+                .observed_annotations
+                .push(note.comment());
+        }
         Json::Obj(vec![
             (
                 "arg_domain_compare_chain_slots".into(),
@@ -7421,6 +7445,18 @@ pub fn write_kit(
             (
                 "arg_direction_write_only_slots".into(),
                 Json::int(ann.dir_write_slots as i64),
+            ),
+            (
+                "arg_loop_count_slots".into(),
+                Json::int(ann.loopcount_slots as i64),
+            ),
+            (
+                "arg_unread_overwrite_declarations".into(),
+                Json::int(ann.unread_ow_declarations as i64),
+            ),
+            (
+                "return_constant_selection_declarations".into(),
+                Json::int(ann.sel_const_declarations as i64),
             ),
         ])
     };

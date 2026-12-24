@@ -353,8 +353,39 @@ write or escape observed in the body sweep) or writing
 through (no read or escape observed): an observation
 only, not a const or out-parameter claim, with aliasing
 or interprocedural accesses not excluded and the declared
-type unchanged.  All four are counted
-in manifest.json counts.observed_annotations.  The .def files carry
+type unchanged.  OBSERVED ARG LOOP-COUNT marks a generic
+DWORD argument whose origin register is decremented by 1
+in place (subs rn,rn,#1 shape) with a conditional backward
+branch within the next two instructions in the function
+body: an observation only, not a count/length type claim,
+with element-count vs byte-count/remaining-amount uses not
+separated, an intervening instruction possibly overwriting
+the flags, and the declared DWORD type unchanged.
+OBSERVED ARG UNREAD-OVERWRITE marks a function whose last
+declared argument is overwritten before it is read in the
+entry straight-line prefix (unconditional instructions from
+the entry, up to 128, stopping at the first conditional,
+branch, call, return or unknown instruction): an observation
+only, not showing the argument is unused or absent in the
+calling contract, with reserved/compatibility arguments not
+separated, entry through another entry point that bypasses
+the overwrite not covered, and the declared signature
+unchanged.  OBSERVED RETURN SELECTION (constant-pair)
+marks a DWORD-return function whose body contains a
+return-deciding complementary conditional
+constant-selection pair (two consecutive conditional
+mov/mvn instructions to r0 with complementary conditions,
+distinct constant values in [-64,64] with at least one
+outside {0,1}, followed within four instructions by an
+unconditional return with no intervening r0 write, branch,
+call or unknown instruction): an observation only, not an
+enum, status-code or error-code type claim, with the
+meaning of each value not claimed, other return paths and
+selection shapes (branch, single conditional move, table)
+not covered, the pair possibly belonging to an internal
+function within the analyzed body extent, and the declared
+DWORD return type unchanged.  All seven are counted in
+manifest.json counts.observed_annotations.  The .def files carry
 names and ordinals only; signature and confidence
 annotation lives in the module headers and manifest.json.
 

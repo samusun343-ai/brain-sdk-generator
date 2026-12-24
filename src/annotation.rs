@@ -1,7 +1,9 @@
 //! Observed-only header annotations (cycle 320 / AQ9 / P156,
-//! cycle 335 / AR10 / P168, cycle 350 / AS11 / P180).
+//! cycle 335 / AR10 / P168, cycle 350 / AS11 / P180,
+//! cycle 363 / AT10 / P190, cycle 364 / AT11 / P191,
+//! cycle 365 / AT12 / P192).
 //!
-//! Four display-only annotation families, detected by general
+//! Seven display-only annotation families, detected by general
 //! shape mechanisms over the image bytes (no function- or
 //! module-name dependence) and connected only to header
 //! comments and manifest counts.  Nothing here feeds type,
@@ -63,6 +65,50 @@
 //!   and string-const suppression, so this is a
 //!   semi-circular restatement in detail (the escape
 //!   closure is the new part), never an independent vote.
+//! - Argument loop-count (cycle 344 census definition): a
+//!   generic DWORD argument (positions 0..3, non-variadic)
+//!   whose origin register is decremented in place by one
+//!   (`subs rn,rn,#1`) with a conditional backward branch
+//!   within the next two instructions, under conservative
+//!   origin tracking (mov copy only; stack/arithmetic routes
+//!   untracked, linear sweep).  The claim is the observation
+//!   only: not a count/length type claim, element-count vs
+//!   byte-count/remaining-amount uses are not separated, and
+//!   an intervening instruction may overwrite the flags.
+//!   The census contrast (negative/pointer layers at zero)
+//!   is a scan-consistency record, never an independent
+//!   vote.
+//! - Return constant-selection (cycle 348 census definition):
+//!   a DWORD-return function whose body contains a
+//!   return-deciding complementary conditional
+//!   constant-selection pair (two consecutive conditional
+//!   mov/mvn instructions to r0 with complementary
+//!   conditions, distinct constant values in [-64,64] with
+//!   at least one outside {0,1}, followed within four
+//!   instructions by an unconditional return with no
+//!   intervening r0 write, branch, call or unknown
+//!   instruction).  The claim is the observation only: not
+//!   an enum, status-code or error-code type claim, the
+//!   meaning of each value is not claimed, other return
+//!   paths and selection shapes (branch, single conditional
+//!   move, table) are not covered, and the pair may belong
+//!   to an internal function within the analyzed body
+//!   extent.  The census contrast (negative pool and
+//!   non-complementary placebo at zero) is a
+//!   scan-consistency record, never an independent vote.
+//! - Argument unread-overwrite (cycle 340 census definition):
+//!   the last declared argument (argc 1..4, non-variadic) is
+//!   overwritten before it is read in the entry straight-line
+//!   prefix (unconditional instructions from the entry, up to
+//!   128, stopping at the first conditional / branch / call /
+//!   return / unknown instruction; conservative read/write
+//!   sets per instruction class).  The claim is the
+//!   observation only: not an unused-argument or argc claim,
+//!   reserved/compatibility arguments are not separated, and
+//!   entry through another entry point that bypasses the
+//!   overwrite is not covered.  The census contrast (known-use
+//!   slots rarely overwritten unread, scratch slots often) is
+//!   a scan-consistency record, never an independent vote.
 
 use crate::arm::{base_mnemonic, disasm_arm, Class, Insn};
 use crate::callsites::module_inputs;
@@ -192,6 +238,58 @@ impl DirNote {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopCountNote {
+    pub pos: usize,
+    /// Primary loop-count events observed for this slot.
+    pub events: i64,
+}
+
+impl LoopCountNote {
+    /// Header comment line (display only; see module doc for
+    /// the downgrade wording requirements).
+    pub fn comment(&self) -> String {
+        format!(
+            "/* OBSERVED ARG LOOP-COUNT: arg{} is decremented by 1 in place (subs rn,rn,#1 shape, {} event(s) observed) with a conditional backward branch within the next two instructions in the function body; observation only -- this is not a count/length type claim, element-count vs byte-count/remaining-amount uses are not separated, an intervening instruction may overwrite the flags, and the declared DWORD type is unchanged. */",
+            self.pos, self.events
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadOwNote {
+    pub pos: usize,
+}
+
+impl UnreadOwNote {
+    /// Header comment line (display only; see module doc for
+    /// the downgrade wording requirements).
+    pub fn comment(&self) -> String {
+        format!(
+            "/* OBSERVED ARG UNREAD-OVERWRITE: arg{} (the last declared argument) is overwritten before it is read in the entry straight-line prefix (unconditional instructions from the entry, up to 128, stopping at the first conditional, branch, call, return or unknown instruction); observation only -- this does not show the argument is unused or absent in the calling contract, reserved/compatibility arguments are not separated, entry through another entry point that bypasses the overwrite is not covered, and the declared signature is unchanged. */",
+            self.pos
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelConstNote {
+    /// Return-deciding constant-selection pair events
+    /// observed in the analyzed body.
+    pub events: i64,
+}
+
+impl SelConstNote {
+    /// Header comment line (display only; see module doc for
+    /// the downgrade wording requirements).
+    pub fn comment(&self) -> String {
+        format!(
+            "/* OBSERVED RETURN SELECTION (constant-pair): the function body contains {} return-deciding complementary conditional constant-selection pair(s) (two consecutive conditional mov/mvn instructions to r0 with complementary conditions, distinct constant values in [-64,64] with at least one outside {{0,1}}, followed within four instructions by an unconditional return with no intervening r0 write, branch, call or unknown instruction); observation only -- this is not an enum, status-code or error-code type claim, the meaning of each value is not claimed, other return paths and selection shapes (branch, single conditional move, table) are not covered, the pair may belong to an internal function within the analyzed body extent, and the declared DWORD return type is unchanged. */",
+            self.events
+        )
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Annotations {
     /// (module input index, export index) -> notes, pos order.
@@ -199,12 +297,18 @@ pub struct Annotations {
     pub data_notes: HashMap<(usize, usize), DataObservedNote>,
     pub negcode_notes: HashMap<(usize, usize), NegCodeNote>,
     pub dir_notes: HashMap<(usize, usize), Vec<DirNote>>,
+    pub loopcount_notes: HashMap<(usize, usize), Vec<LoopCountNote>>,
+    pub unread_ow_notes: HashMap<(usize, usize), Vec<UnreadOwNote>>,
+    pub sel_const_notes: HashMap<(usize, usize), SelConstNote>,
     pub compare_chain_slots: usize,
     pub bounds_check_slots: usize,
     pub data_declarations: usize,
     pub negcode_declarations: usize,
     pub dir_read_slots: usize,
     pub dir_write_slots: usize,
+    pub loopcount_slots: usize,
+    pub unread_ow_declarations: usize,
+    pub sel_const_declarations: usize,
 }
 
 /// Run all annotation scans over the kit modules.  Pure
@@ -215,6 +319,9 @@ pub fn compute_annotations(modules: &[ModuleInput]) -> Annotations {
     scan_data_observed(modules, &mut out);
     scan_return_negcode(modules, &mut out);
     scan_arg_direction(modules, &mut out);
+    scan_arg_loopcount(modules, &mut out);
+    scan_arg_unread_ow(modules, &mut out);
+    scan_return_sel_const(modules, &mut out);
     out
 }
 
@@ -2824,6 +2931,876 @@ fn scan_arg_direction(modules: &[ModuleInput], out: &mut Annotations) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Argument loop-count scan (cycle 344 definition)
+// ---------------------------------------------------------------------------
+
+fn loopcount_opcode(ins: &Insn) -> u32 {
+    (ins.word >> 21) & 0xF
+}
+
+/// Conservative destination regs. None = unknown, clear all
+/// origins (cycle 344 census definition).
+fn loopcount_dests(ins: &Insn) -> Option<Vec<u8>> {
+    if ins.mnemonic.starts_with('.') {
+        return None;
+    }
+    let base = base_mnemonic(&ins.mnemonic);
+    let mut out: Vec<u8> = Vec::new();
+    match ins.class {
+        Class::DataProc => {
+            if !matches!(loopcount_opcode(ins), 8 | 9 | 10 | 11) {
+                if let Some(r) = ins.rd {
+                    out.push(r);
+                }
+            }
+        }
+        Class::Multiply => {
+            if let Some(r) = ins.rd {
+                out.push(r);
+            }
+            if let Some(r) = ins.rn {
+                out.push(r);
+            }
+        }
+        Class::LoadStore => {
+            let load = matches!(
+                base,
+                "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh"
+                    | "ldrd" | "ldrex" | "ldrexb" | "ldrexh"
+                    | "ldrexd"
+            );
+            if matches!(base, "swp" | "swpb") || load {
+                if let Some(r) = ins.rd {
+                    out.push(r);
+                    if base == "ldrd" && r < 15 {
+                        out.push(r + 1);
+                    }
+                }
+            }
+            if ins.writeback || !ins.pre_index {
+                if let Some(r) = ins.rn {
+                    out.push(r);
+                }
+            }
+        }
+        Class::LoadStoreMulti => {
+            if ins.is_load {
+                for r in 0..16u8 {
+                    if ins.reglist & (1u16 << r) != 0 {
+                        out.push(r);
+                    }
+                }
+            }
+            if ins.writeback || !ins.pre_index {
+                if let Some(r) = ins.rn {
+                    out.push(r);
+                }
+            }
+        }
+        Class::Branch | Class::BranchExchange => {
+            if matches!(base, "bl" | "blx") {
+                out.push(14);
+            }
+        }
+        Class::Coproc | Class::Svc | Class::Misc | Class::Unknown => {
+            return None
+        }
+    }
+    Some(out)
+}
+
+/// Conditional branch within next 2 insns: (dist, cond, target).
+fn loopcount_cond_branch_after(
+    insns: &[Insn],
+    i: usize,
+) -> Option<(usize, u8, u32)> {
+    for d in 1..=2usize {
+        let j = i + d;
+        if j >= insns.len() {
+            break;
+        }
+        let b = &insns[j];
+        if b.class == Class::Branch
+            && base_mnemonic(&b.mnemonic) == "b"
+            && b.cond != 14
+        {
+            if let Some(t) = b.branch_target {
+                return Some((d, b.cond, t));
+            }
+        }
+    }
+    None
+}
+
+/// Primary loop-count events per argument position (cycle 344
+/// definition): `subs rn,rn,#1` on an argument-origin register
+/// plus a conditional backward branch within the next two
+/// instructions.  Conservative origin tracking: unconditional
+/// register mov copy only; writes clear the destination
+/// origin, calls clear r0-r3/lr, unknown/coproc/SVC/misc and
+/// data words clear all origins; stack and arithmetic routes
+/// are not tracked (linear sweep).
+fn loopcount_analyze_body(insns: &[Insn], base_va: u32) -> [i64; 4] {
+    let mut origin: [i8; 16] = [-1; 16];
+    for r in 0..4 {
+        origin[r] = r as i8;
+    }
+    let mut ev = [0i64; 4];
+    for i in 0..insns.len() {
+        let ins = &insns[i];
+        if ins.class == Class::DataProc
+            && loopcount_opcode(ins) == 2
+            && ins.cond == 14
+            && !ins.mnemonic.starts_with('.')
+        {
+            if let (Some(rd), Some(rn), Some(imm)) =
+                (ins.rd, ins.rn, ins.imm)
+            {
+                let pos = origin[rn as usize];
+                if pos >= 0
+                    && imm == 1
+                    && ins.sets_flags
+                    && rd == rn
+                {
+                    if let Some((_dist, _bcond, target)) =
+                        loopcount_cond_branch_after(insns, i)
+                    {
+                        if target >= base_va && target <= ins.addr {
+                            ev[pos as usize] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // Origin update.
+        let base = base_mnemonic(&ins.mnemonic);
+        if matches!(base, "bl" | "blx")
+            && matches!(
+                ins.class,
+                Class::Branch | Class::BranchExchange
+            )
+        {
+            for r in 0..4 {
+                origin[r] = -1;
+            }
+            origin[14] = -1;
+            continue;
+        }
+        let mut propagated: Option<(u8, i8)> = None;
+        if ins.class == Class::DataProc
+            && loopcount_opcode(ins) == 13
+            && ins.cond == 14
+            && !ins.sets_flags
+            && ins.imm.is_none()
+        {
+            let shifted = matches!(ins.shift_imm, Some(s) if s != 0)
+                || ins.rs.is_some();
+            if !shifted {
+                if let (Some(dst), Some(src)) = (ins.rd, ins.rm) {
+                    if origin[src as usize] >= 0 {
+                        propagated =
+                            Some((dst, origin[src as usize]));
+                    }
+                }
+            }
+        }
+        match loopcount_dests(ins) {
+            Some(ds) => {
+                for d in ds {
+                    origin[d as usize] = -1;
+                }
+            }
+            None => origin = [-1; 16],
+        }
+        if let Some((dst, pos)) = propagated {
+            origin[dst as usize] = pos;
+        }
+    }
+    ev
+}
+
+fn scan_arg_loopcount(modules: &[ModuleInput], out: &mut Annotations) {
+    for (mi, m) in modules.iter().enumerate() {
+        let (_exports_by_rva, func_starts, _iat) =
+            module_inputs(m.pe, m.bytes);
+        let pdata = parse_pdata(m.pe, m.bytes);
+        let starts: Vec<i64> = func_starts.iter().copied().collect();
+        // Body analysis shared per start RVA within the module.
+        let mut cache: HashMap<u32, Option<[i64; 4]>> =
+            HashMap::new();
+        for (ei, e) in m.exports.iter().enumerate() {
+            if e.forwarder || e.is_data {
+                continue;
+            }
+            if e.param_types.iter().any(|t| t == "...") {
+                continue;
+            }
+            let start = (e.rva & !1) as i64;
+            let start_u = start as u32;
+            let events = match cache.get(&start_u) {
+                Some(v) => *v,
+                None => {
+                    let pos =
+                        starts.partition_point(|&s| s <= start);
+                    let next = starts
+                        .get(pos)
+                        .copied()
+                        .unwrap_or(start + 8192);
+                    let (end, is_thumb) = pdata.scan_bounds(
+                        start_u,
+                        next.max(start + 4) as u32,
+                    );
+                    let v = if is_thumb {
+                        None
+                    } else {
+                        let size = ((end as i64 - start).min(8192))
+                            .max(0) as usize;
+                        match m.pe.rva_to_offset(start_u) {
+                            Some(off) if off < m.bytes.len() => {
+                                let code = &m.bytes
+                                    [off..(off + size).min(m.bytes.len())];
+                                let base_va = m
+                                    .pe
+                                    .image_base
+                                    .wrapping_add(start_u);
+                                let insns = disasm_arm(code, base_va);
+                                Some(loopcount_analyze_body(
+                                    &insns, base_va,
+                                ))
+                            }
+                            _ => None,
+                        }
+                    };
+                    cache.insert(start_u, v);
+                    v
+                }
+            };
+            let Some(events) = events else {
+                continue;
+            };
+            for p in 0..4usize {
+                let Some(t) = e.param_types.get(p) else {
+                    continue;
+                };
+                if t != "DWORD" || events[p] < 1 {
+                    continue;
+                }
+                out.loopcount_slots += 1;
+                out.loopcount_notes
+                    .entry((mi, ei))
+                    .or_default()
+                    .push(LoopCountNote {
+                        pos: p,
+                        events: events[p],
+                    });
+            }
+        }
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Argument unread-overwrite scan (cycle 340 definition)
+// ---------------------------------------------------------------------------
+
+/// Entry straight-line prefix state per argument position
+/// (cycle 340 definition): 0=unresolved, 1=read-first,
+/// 2=overwritten-unread, 3=return-unread (r1-r3 only).
+/// Unconditional instructions from the entry, cap 128, stop
+/// at the first conditional / branch / call / return /
+/// unknown / coproc / SVC / misc / data word.  Read/write
+/// sets are conservative per instruction class; a slot is
+/// overwritten-unread only when an unconditional write hits
+/// it while it is not in the same instruction's read set.
+/// Returns (states, prefix length, stop kind).
+fn unread_ow_analyze_body(insns: &[Insn]) -> ([u8; 4], usize, u8) {
+    let mut st = [0u8; 4];
+    let mut len = 0usize;
+    let mut stop = 0u8;
+    for ins in insns.iter().take(128) {
+        if ins.mnemonic.starts_with('.') {
+            stop = 5;
+            break;
+        }
+        if ins.cond != 14 {
+            stop = 1;
+            break;
+        }
+        let base = base_mnemonic(&ins.mnemonic);
+        // Return forms: bx lr, mov pc, lr.
+        let is_return = (base == "bx" && ins.rm == Some(14))
+            || (ins.class == Class::DataProc
+                && ((ins.word >> 21) & 0xF) == 13
+                && ins.rd == Some(15)
+                && ins.rm == Some(14));
+        if is_return {
+            if st[0] == 0 {
+                st[0] = 1;
+            }
+            for p in 1..4 {
+                if st[p] == 0 {
+                    st[p] = 3;
+                }
+            }
+            stop = 3;
+            len += 1;
+            break;
+        }
+        let mut reads = [false; 16];
+        let mut writes = [false; 16];
+        match ins.class {
+            Class::DataProc => {
+                let opcode = (ins.word >> 21) & 0xF;
+                if matches!(opcode, 13 | 15) {
+                    if let Some(r) = ins.rm {
+                        reads[r as usize] = true;
+                    }
+                } else {
+                    if let Some(r) = ins.rn {
+                        reads[r as usize] = true;
+                    }
+                    if let Some(r) = ins.rm {
+                        reads[r as usize] = true;
+                    }
+                }
+                if let Some(r) = ins.rs {
+                    reads[r as usize] = true;
+                }
+                if !matches!(opcode, 8 | 9 | 10 | 11) {
+                    if let Some(r) = ins.rd {
+                        writes[r as usize] = true;
+                    }
+                }
+                if ins.rd == Some(15)
+                    && !matches!(opcode, 8 | 9 | 10 | 11)
+                {
+                    // pc write: control flow, apply reads, stop.
+                    stop = 2;
+                    for p in 0..4 {
+                        if st[p] == 0 && reads[p] {
+                            st[p] = 1;
+                        }
+                    }
+                    len += 1;
+                    break;
+                }
+            }
+            Class::Multiply => {
+                for r in [ins.rn, ins.rm, ins.rs]
+                    .into_iter()
+                    .flatten()
+                {
+                    reads[r as usize] = true;
+                }
+                if let Some(r) = ins.rd {
+                    writes[r as usize] = true;
+                }
+            }
+            Class::LoadStore => {
+                if let Some(r) = ins.rn {
+                    reads[r as usize] = true;
+                }
+                if let Some(r) = ins.rm {
+                    reads[r as usize] = true;
+                }
+                let load = matches!(
+                    base,
+                    "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh"
+                        | "ldrd" | "ldrex" | "ldrexb" | "ldrexh"
+                        | "ldrexd"
+                );
+                if matches!(base, "swp" | "swpb") {
+                    if let Some(r) = ins.rd {
+                        writes[r as usize] = true;
+                    }
+                } else if load {
+                    if let Some(r) = ins.rd {
+                        writes[r as usize] = true;
+                        if base == "ldrd" && r < 15 {
+                            writes[(r + 1) as usize] = true;
+                        }
+                    }
+                } else if let Some(r) = ins.rd {
+                    reads[r as usize] = true;
+                    if base == "strd" && r < 15 {
+                        reads[(r + 1) as usize] = true;
+                    }
+                }
+                if ins.writeback || !ins.pre_index {
+                    if let Some(r) = ins.rn {
+                        // Read before writeback.
+                        reads[r as usize] = true;
+                        writes[r as usize] = true;
+                    }
+                }
+                if load && ins.rd == Some(15) {
+                    stop = 2;
+                    for p in 0..4 {
+                        if st[p] == 0 && reads[p] {
+                            st[p] = 1;
+                        }
+                    }
+                    len += 1;
+                    break;
+                }
+            }
+            Class::LoadStoreMulti => {
+                if let Some(r) = ins.rn {
+                    reads[r as usize] = true;
+                }
+                if ins.is_load && (ins.reglist & (1u16 << 15)) != 0
+                {
+                    stop = 6;
+                    break;
+                }
+                for r in 0..16u8 {
+                    if ins.reglist & (1u16 << r) != 0 {
+                        if ins.is_load {
+                            writes[r as usize] = true;
+                        } else {
+                            reads[r as usize] = true;
+                        }
+                    }
+                }
+                if ins.writeback || !ins.pre_index {
+                    if let Some(r) = ins.rn {
+                        reads[r as usize] = true;
+                        writes[r as usize] = true;
+                    }
+                }
+            }
+            Class::Branch | Class::BranchExchange => {
+                stop = 2;
+                break;
+            }
+            Class::Coproc | Class::Svc | Class::Misc
+            | Class::Unknown => {
+                stop = 4;
+                break;
+            }
+        }
+        for p in 0..4 {
+            if st[p] == 0 {
+                if reads[p] {
+                    st[p] = 1;
+                } else if writes[p] {
+                    st[p] = 2;
+                }
+            }
+        }
+        len += 1;
+        if st.iter().all(|s| *s != 0) {
+            break;
+        }
+    }
+    (st, len, stop)
+}
+
+fn scan_arg_unread_ow(modules: &[ModuleInput], out: &mut Annotations) {
+    for (mi, m) in modules.iter().enumerate() {
+        let (_exports_by_rva, func_starts, _iat) =
+            module_inputs(m.pe, m.bytes);
+        let pdata = parse_pdata(m.pe, m.bytes);
+        let starts: Vec<i64> = func_starts.iter().copied().collect();
+        // Body analysis shared per start RVA within the module.
+        let mut cache: HashMap<u32, Option<[u8; 4]>> =
+            HashMap::new();
+        for (ei, e) in m.exports.iter().enumerate() {
+            if e.forwarder || e.is_data {
+                continue;
+            }
+            if e.param_types.iter().any(|t| t == "...") {
+                continue;
+            }
+            let argc = e.param_types.len();
+            if !(1..=4).contains(&argc) {
+                continue;
+            }
+            let start = (e.rva & !1) as i64;
+            let start_u = start as u32;
+            let states = match cache.get(&start_u) {
+                Some(v) => *v,
+                None => {
+                    let pos =
+                        starts.partition_point(|&s| s <= start);
+                    let next = starts
+                        .get(pos)
+                        .copied()
+                        .unwrap_or(start + 8192);
+                    let (end, is_thumb) = pdata.scan_bounds(
+                        start_u,
+                        next.max(start + 4) as u32,
+                    );
+                    let v = if is_thumb {
+                        None
+                    } else {
+                        let size = ((end as i64 - start).min(8192))
+                            .max(0) as usize;
+                        match m.pe.rva_to_offset(start_u) {
+                            Some(off) if off < m.bytes.len() => {
+                                let code = &m.bytes
+                                    [off..(off + size).min(m.bytes.len())];
+                                let base_va = m
+                                    .pe
+                                    .image_base
+                                    .wrapping_add(start_u);
+                                let insns = disasm_arm(code, base_va);
+                                Some(
+                                    unread_ow_analyze_body(&insns).0,
+                                )
+                            }
+                            _ => None,
+                        }
+                    };
+                    cache.insert(start_u, v);
+                    v
+                }
+            };
+            let Some(states) = states else {
+                continue;
+            };
+            // Candidate M-UNREAD-OW-T: trailing argument
+            // overwritten unread in the entry prefix.
+            if states[argc - 1] == 2 {
+                out.unread_ow_declarations += 1;
+                out.unread_ow_notes
+                    .entry((mi, ei))
+                    .or_default()
+                    .push(UnreadOwNote { pos: argc - 1 });
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Return constant-selection scan (cycle 348 definition)
+// ---------------------------------------------------------------------------
+
+/// Argument-origin update (cycle 348 census definition):
+/// unconditional register mov copy propagates the origin;
+/// writes clear the destination origin (conditional writes
+/// too), calls clear r0-r3/lr, unknown/coproc/SVC/misc and
+/// data words clear all origins.  Stack and arithmetic routes
+/// are not tracked (linear sweep).  Destination sets are the
+/// same conservative definition as the loop-count scan.
+fn sel_apply_origin(ins: &Insn, origin: &mut [i8; 16]) {
+    let base = base_mnemonic(&ins.mnemonic);
+    if matches!(base, "bl" | "blx")
+        && matches!(
+            ins.class,
+            Class::Branch | Class::BranchExchange
+        )
+    {
+        for r in 0..4 {
+            origin[r] = -1;
+        }
+        origin[14] = -1;
+        return;
+    }
+    let mut prop: Option<(u8, i8)> = None;
+    if ins.class == Class::DataProc
+        && ins.cond == 14
+        && !ins.sets_flags
+        && loopcount_opcode(ins) == 13
+    {
+        let shifted = matches!(ins.shift_imm, Some(s) if s != 0)
+            || ins.rs.is_some();
+        if ins.imm.is_none() && !shifted {
+            if let (Some(dst), Some(src)) = (ins.rd, ins.rm) {
+                if origin[src as usize] >= 0 {
+                    prop = Some((dst, origin[src as usize]));
+                }
+            }
+        }
+    }
+    match loopcount_dests(ins) {
+        Some(ds) => {
+            for d in ds {
+                origin[d as usize] = -1;
+            }
+        }
+        None => {
+            *origin = [-1; 16];
+            return;
+        }
+    }
+    if let Some((dst, pos)) = prop {
+        origin[dst as usize] = pos;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SelOperand {
+    Const(i32),
+    Arg(i8),
+    Other,
+}
+
+/// Operand of a conditional mov/mvn to r0 (cond 0..13, no S),
+/// cycle 348 definition.  `second` = second insn of a pair
+/// (arg source r0 disallowed: it receives the first insn's
+/// conditional overwrite).
+fn sel_condmov_operand(
+    ins: &Insn,
+    origin: &[i8; 16],
+    second: bool,
+) -> Option<SelOperand> {
+    if ins.class != Class::DataProc
+        || ins.cond > 13
+        || ins.sets_flags
+        || ins.rd != Some(0)
+        || ins.mnemonic.starts_with('.')
+    {
+        return None;
+    }
+    match loopcount_opcode(ins) {
+        13 => {
+            if let Some(imm) = ins.imm {
+                if ins.rm.is_none() {
+                    return Some(SelOperand::Const(
+                        imm as u32 as i32,
+                    ));
+                }
+                return Some(SelOperand::Other);
+            }
+            let shifted =
+                matches!(ins.shift_imm, Some(s) if s != 0)
+                    || ins.rs.is_some();
+            if shifted {
+                return Some(SelOperand::Other);
+            }
+            match ins.rm {
+                Some(src) => {
+                    if second && src == 0 {
+                        return Some(SelOperand::Other);
+                    }
+                    let pos = origin[src as usize];
+                    if pos >= 0 {
+                        Some(SelOperand::Arg(pos))
+                    } else {
+                        Some(SelOperand::Other)
+                    }
+                }
+                None => Some(SelOperand::Other),
+            }
+        }
+        15 => match ins.imm {
+            Some(imm) if ins.rm.is_none() => Some(
+                SelOperand::Const(!(imm as u32) as i32),
+            ),
+            _ => Some(SelOperand::Other),
+        },
+        _ => None,
+    }
+}
+
+fn sel_is_return(ins: &Insn) -> bool {
+    if ins.cond != 14 || ins.mnemonic.starts_with('.') {
+        return false;
+    }
+    let base = base_mnemonic(&ins.mnemonic);
+    match ins.class {
+        Class::BranchExchange => {
+            base == "bx" && ins.rm == Some(14)
+        }
+        Class::DataProc => {
+            loopcount_opcode(ins) == 13
+                && ins.rd == Some(15)
+                && ins.rm == Some(14)
+                && ins.imm.is_none()
+        }
+        Class::LoadStoreMulti => {
+            ins.is_load && (ins.reglist & (1u16 << 15)) != 0
+        }
+        _ => false,
+    }
+}
+
+/// Return-deciding check for a pair ending at index `end`
+/// (inclusive): an unconditional return within the next 4
+/// insns with no r0/pc write, branch, call or unknown insn
+/// in between (cycle 348 definition).
+fn sel_deciding_return(insns: &[Insn], end: usize) -> bool {
+    for j in (end + 1)..=(end + 4).min(insns.len().saturating_sub(1))
+    {
+        let ins = &insns[j];
+        if sel_is_return(ins) {
+            return true;
+        }
+        if matches!(
+            ins.class,
+            Class::Branch
+                | Class::BranchExchange
+                | Class::Coproc
+                | Class::Svc
+                | Class::Misc
+                | Class::Unknown
+        ) || ins.mnemonic.starts_with('.')
+        {
+            return false;
+        }
+        match loopcount_dests(ins) {
+            Some(ds) => {
+                if ds.contains(&0) || ds.contains(&15) {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Return-deciding constant/constant complementary selection
+/// pair events in one body (cycle 348 M-SEL-CONST
+/// definition): two consecutive conditional mov/mvn to r0
+/// with complementary conds, distinct constant values in
+/// [-64,64] with at least one outside {0,1}.  Pair
+/// classification and consumption follow the census exactly
+/// ({0,1} pairs, out-of-band pairs and arg/const pairs are
+/// classified for consumption but never counted or shown).
+fn sel_const_analyze_body(insns: &[Insn]) -> i64 {
+    let mut events = 0i64;
+    let mut origin: [i8; 16] = [-1; 16];
+    for r in 0..4 {
+        origin[r] = r as i8;
+    }
+    let mut i = 0usize;
+    while i < insns.len() {
+        let ins = &insns[i];
+        let mut consumed_pair = false;
+        if i + 1 < insns.len() {
+            let a = sel_condmov_operand(ins, &origin, false);
+            let b =
+                sel_condmov_operand(&insns[i + 1], &origin, true);
+            if let (Some(oa), Some(ob)) = (a, b) {
+                let comp = insns[i + 1].cond == (ins.cond ^ 1);
+                // classify (cycle 348): Const = primary
+                // constant/constant, Const01 / ConstBig /
+                // Arg consume the pair without counting.
+                enum Kind {
+                    Const,
+                    Other,
+                    None,
+                }
+                let in_band = |v: i32| (-64..=64).contains(&v);
+                let kind = match (oa, ob) {
+                    (SelOperand::Const(x), SelOperand::Const(y)) => {
+                        if x == y {
+                            Kind::None
+                        } else if in_band(x) && in_band(y) {
+                            if (x == 0 || x == 1)
+                                && (y == 0 || y == 1)
+                            {
+                                Kind::Other
+                            } else {
+                                Kind::Const
+                            }
+                        } else {
+                            Kind::Other
+                        }
+                    }
+                    (SelOperand::Arg(_), SelOperand::Const(c))
+                    | (SelOperand::Const(c), SelOperand::Arg(_)) => {
+                        if in_band(c) {
+                            Kind::Other
+                        } else {
+                            Kind::None
+                        }
+                    }
+                    _ => Kind::None,
+                };
+                if comp
+                    && matches!(kind, Kind::Const)
+                    && sel_deciding_return(insns, i + 1)
+                {
+                    events += 1;
+                }
+                if !matches!(kind, Kind::None) {
+                    consumed_pair = true;
+                }
+            }
+        }
+        sel_apply_origin(ins, &mut origin);
+        if consumed_pair {
+            sel_apply_origin(&insns[i + 1], &mut origin);
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    events
+}
+
+fn scan_return_sel_const(
+    modules: &[ModuleInput],
+    out: &mut Annotations,
+) {
+    for (mi, m) in modules.iter().enumerate() {
+        let (_exports_by_rva, func_starts, _iat) =
+            module_inputs(m.pe, m.bytes);
+        let pdata = parse_pdata(m.pe, m.bytes);
+        let starts: Vec<i64> = func_starts.iter().copied().collect();
+        // Body analysis shared per start RVA within the module.
+        let mut cache: HashMap<u32, Option<i64>> = HashMap::new();
+        for (ei, e) in m.exports.iter().enumerate() {
+            if e.forwarder || e.is_data || e.return_type != "DWORD"
+            {
+                continue;
+            }
+            let start = (e.rva & !1) as i64;
+            let start_u = start as u32;
+            let events = match cache.get(&start_u) {
+                Some(v) => *v,
+                None => {
+                    let pos =
+                        starts.partition_point(|&s| s <= start);
+                    let next = starts
+                        .get(pos)
+                        .copied()
+                        .unwrap_or(start + 8192);
+                    let (end, is_thumb) = pdata.scan_bounds(
+                        start_u,
+                        next.max(start + 4) as u32,
+                    );
+                    let v = if is_thumb {
+                        None
+                    } else {
+                        let size = ((end as i64 - start).min(8192))
+                            .max(0) as usize;
+                        match m.pe.rva_to_offset(start_u) {
+                            Some(off) if off < m.bytes.len() => {
+                                let code = &m.bytes
+                                    [off..(off + size).min(m.bytes.len())];
+                                let base_va = m
+                                    .pe
+                                    .image_base
+                                    .wrapping_add(start_u);
+                                let insns = disasm_arm(code, base_va);
+                                Some(sel_const_analyze_body(&insns))
+                            }
+                            _ => None,
+                        }
+                    };
+                    cache.insert(start_u, v);
+                    v
+                }
+            };
+            // Candidate M-SEL-CONST: at least one
+            // return-deciding constant-selection pair.
+            if let Some(events) = events {
+                if events >= 1 {
+                    out.sel_const_declarations += 1;
+                    out.sel_const_notes
+                        .insert((mi, ei), SelConstNote { events });
+                }
+            }
+        }
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3071,5 +4048,156 @@ mod tests {
         .comment();
         assert!(note.contains("not an out-parameter claim"));
         assert!(note.contains("declared type is unchanged"));
+    }
+
+    #[test]
+    fn arg_loopcount_shapes() {
+        // subs r2,r2,#1; bne back to subs; bx lr -> arg2 event.
+        let ev = loopcount_analyze_body(
+            &insns(&[0xE252_2001, 0x1AFF_FFFD, 0xE12F_FF1E]),
+            0x1000,
+        );
+        assert_eq!(ev, [0, 0, 1, 0]);
+        // mov r4,r1; subs r4,r4,#1; bne back -> arg1 event
+        // through the mov copy.
+        let ev = loopcount_analyze_body(
+            &insns(&[
+                0xE1A0_4001, 0xE254_4001, 0x1AFF_FFFD, 0xE12F_FF1E,
+            ]),
+            0x1000,
+        );
+        assert_eq!(ev, [0, 1, 0, 0]);
+        // Forward conditional branch: not a loop, no event.
+        let ev = loopcount_analyze_body(
+            &insns(&[0xE252_2001, 0x1A00_0000, 0xE12F_FF1E]),
+            0x1000,
+        );
+        assert_eq!(ev, [0, 0, 0, 0]);
+        // No S flag / imm != 1: descriptive variants, no event.
+        let ev = loopcount_analyze_body(
+            &insns(&[0xE242_2001, 0x1AFF_FFFD, 0xE12F_FF1E]),
+            0x1000,
+        );
+        assert_eq!(ev, [0, 0, 0, 0]);
+        let ev = loopcount_analyze_body(
+            &insns(&[0xE252_2002, 0x1AFF_FFFD, 0xE12F_FF1E]),
+            0x1000,
+        );
+        assert_eq!(ev, [0, 0, 0, 0]);
+        // Call clears r0-r3 origins: subs after bl, no event.
+        let ev = loopcount_analyze_body(
+            &insns(&[
+                0xEB00_0000, 0xE250_0001, 0x1AFF_FFFD, 0xE12F_FF1E,
+            ]),
+            0x1000,
+        );
+        assert_eq!(ev, [0, 0, 0, 0]);
+        // Wording is observation only.
+        let note = LoopCountNote { pos: 2, events: 1 }.comment();
+        assert!(note.contains("not a count/length type claim"));
+        assert!(note.contains("not separated"));
+        assert!(note.contains("declared DWORD type is unchanged"));
+    }
+
+    #[test]
+    fn arg_unread_ow_shapes() {
+        // mov r0, #1; bx lr -> arg0 overwritten unread,
+        // arg1-arg3 return-unread (not OW).
+        let (st, _, stop) = unread_ow_analyze_body(&insns(&[
+            0xE3A0_0001, 0xE12F_FF1E,
+        ]));
+        assert_eq!(st, [2, 3, 3, 3]);
+        assert_eq!(stop, 3);
+        // cmp r1, #0; mov r1, #1; bx lr -> arg1 read first.
+        let (st, _, _) = unread_ow_analyze_body(&insns(&[
+            0xE351_0000, 0xE3A0_1001, 0xE12F_FF1E,
+        ]));
+        assert_eq!(st[1], 1);
+        // add r1, r1, #1 reads r1 in the same instruction:
+        // not overwritten-unread.
+        let (st, _, _) = unread_ow_analyze_body(&insns(&[
+            0xE281_1001, 0xE12F_FF1E,
+        ]));
+        assert_eq!(st[1], 1);
+        // Conditional overwrite does not count: prefix stops
+        // at the conditional instruction, arg0 unresolved.
+        let (st, _, stop) = unread_ow_analyze_body(&insns(&[
+            0x03A0_0001, 0xE12F_FF1E,
+        ]));
+        assert_eq!(st[0], 0);
+        assert_eq!(stop, 1);
+        // push {r1} (stmdb sp!, {r1}) reads the argument.
+        let (st, _, _) = unread_ow_analyze_body(&insns(&[
+            0xE92D_0002, 0xE3A0_1001, 0xE12F_FF1E,
+        ]));
+        assert_eq!(st[1], 1);
+        // Wording is observation only.
+        let note = UnreadOwNote { pos: 1 }.comment();
+        assert!(note.contains("does not show the argument is unused"));
+        assert!(note.contains("not separated"));
+        assert!(note.contains("declared signature is unchanged"));
+    }
+    #[test]
+    fn return_sel_const_shapes() {
+        // cmp r0,#0; moveq r0,#2; movne r0,#3; bx lr
+        // -> one return-deciding constant-selection pair.
+        assert_eq!(
+            sel_const_analyze_body(&insns(&[
+                0xE350_0000, 0x03A0_0002, 0x13A0_0003, 0xE12F_FF1E,
+            ])),
+            1
+        );
+        // {0,1} pair: production boolish coverage, no event.
+        assert_eq!(
+            sel_const_analyze_body(&insns(&[
+                0xE350_0000, 0x03A0_0000, 0x13A0_0001, 0xE12F_FF1E,
+            ])),
+            0
+        );
+        // Non-complementary pair (eq/eq): placebo, no event.
+        assert_eq!(
+            sel_const_analyze_body(&insns(&[
+                0xE350_0000, 0x03A0_0002, 0x03A0_0003, 0xE12F_FF1E,
+            ])),
+            0
+        );
+        // Equal constants: no event.
+        assert_eq!(
+            sel_const_analyze_body(&insns(&[
+                0xE350_0000, 0x03A0_0002, 0x13A0_0002, 0xE12F_FF1E,
+            ])),
+            0
+        );
+        // Out-of-band constant (100): no event.
+        assert_eq!(
+            sel_const_analyze_body(&insns(&[
+                0xE350_0000, 0x03A0_0064, 0x13A0_0003, 0xE12F_FF1E,
+            ])),
+            0
+        );
+        // r0 write between pair and return: not deciding.
+        assert_eq!(
+            sel_const_analyze_body(&insns(&[
+                0xE350_0000, 0x03A0_0002, 0x13A0_0003, 0xE3A0_0000,
+                0xE12F_FF1E,
+            ])),
+            0
+        );
+        // mvn form: moveq r0,#2; mvnne r0,#1 (=-2); bx lr.
+        assert_eq!(
+            sel_const_analyze_body(&insns(&[
+                0xE350_0000, 0x03A0_0002, 0x13E0_0001, 0xE12F_FF1E,
+            ])),
+            1
+        );
+        // Wording is observation only.
+        let note = SelConstNote { events: 1 }.comment();
+        assert!(note.contains(
+            "not an enum, status-code or error-code type claim"
+        ));
+        assert!(note.contains("not claimed"));
+        assert!(note.contains(
+            "declared DWORD return type is unchanged"
+        ));
     }
 }

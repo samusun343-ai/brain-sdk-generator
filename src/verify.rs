@@ -378,9 +378,14 @@ fn naming_arrow(line: &str) -> Option<bool> {
 
 /// Observed-annotation line (cycle 320 / P156 display surface,
 /// cycle 335 / P168 negative-code, cycle 350 / P180 argument
-/// direction): returns (kind, arg position) with kind
-/// "compare-chain" / "bounds-check" / "data" / "negcode" /
-/// "dir-read" / "dir-write".  Placement is checked against
+/// direction, cycle 363 / P190 argument loop-count,
+/// cycle 364 / P191 argument unread-overwrite, cycle 365 /
+/// P192 return constant-selection): returns
+/// (kind, arg position) with kind "compare-chain" /
+/// "bounds-check" / "data" / "negcode" / "dir-read" /
+/// "dir-write" / "loop-count" / "unread-ow" / "sel-const".
+/// Placement is
+/// checked against
 /// the declaration the line precedes (cycle 321 / P157).
 fn annotation_mark(line: &str) -> Option<(&'static str, Option<i64>)> {
     let line = line.trim();
@@ -419,11 +424,30 @@ fn annotation_mark(line: &str) -> Option<(&'static str, Option<i64>)> {
             return Some((kind, pos));
         }
     }
+    if let Some(rest) =
+        line.strip_prefix("/* OBSERVED ARG LOOP-COUNT: arg")
+    {
+        let digits: String =
+            rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        return Some(("loop-count", digits.parse().ok()));
+    }
+    if let Some(rest) =
+        line.strip_prefix("/* OBSERVED ARG UNREAD-OVERWRITE: arg")
+    {
+        let digits: String =
+            rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        return Some(("unread-ow", digits.parse().ok()));
+    }
     if line.starts_with("/* DATA OBSERVED:") {
         return Some(("data", None));
     }
     if line.starts_with("/* OBSERVED RETURN DOMAIN (negative-code):") {
         return Some(("negcode", None));
+    }
+    if line.starts_with(
+        "/* OBSERVED RETURN SELECTION (constant-pair):",
+    ) {
+        return Some(("sel-const", None));
     }
     None
 }
@@ -717,6 +741,9 @@ pub fn verify_kit(
     let mut total_return_negcode = 0usize;
     let mut total_arg_dir_read = 0usize;
     let mut total_arg_dir_write = 0usize;
+    let mut total_arg_loop_count = 0usize;
+    let mut total_arg_unread_ow = 0usize;
+    let mut total_return_sel_const = 0usize;
     // Residual-surface totals (cycle 321 / P157): naming-comment
     // forms, renamed-parameter arrows, GHIDRA/RETIRED lines,
     // callsite/dup-normalized sig-mark tags, annotation block
@@ -994,6 +1021,17 @@ pub fn verify_kit(
                 .starts_with("/* OBSERVED ARG DIRECTION (write-only)")
             {
                 total_arg_dir_write += 1;
+            } else if line.starts_with("/* OBSERVED ARG LOOP-COUNT:")
+            {
+                total_arg_loop_count += 1;
+            } else if line
+                .starts_with("/* OBSERVED ARG UNREAD-OVERWRITE:")
+            {
+                total_arg_unread_ow += 1;
+            } else if line.starts_with(
+                "/* OBSERVED RETURN SELECTION (constant-pair):",
+            ) {
+                total_return_sel_const += 1;
             }
         }
         // Residual header-surface scan (cycle 321 / P157).
@@ -1204,7 +1242,9 @@ pub fn verify_kit(
         }
     }
     // Observed-annotation totals (cycle 320 / AQ9 / P156,
-    // cycle 335 / AR10 / P168, cycle 350 / AS11 / P180):
+    // cycle 335 / AR10 / P168, cycle 350 / AS11 / P180,
+    // cycle 363 / AT10 / P190, cycle 364 / AT11 / P191,
+    // cycle 365 / AT12 / P192):
     // kits carrying counts.observed_annotations must carry
     // exactly that many annotation lines; older kits without
     // the counts object (or without the later fields) skip
@@ -1222,6 +1262,15 @@ pub fn verify_kit(
             (
                 "arg_direction_write_only_slots",
                 total_arg_dir_write,
+            ),
+            ("arg_loop_count_slots", total_arg_loop_count),
+            (
+                "arg_unread_overwrite_declarations",
+                total_arg_unread_ow,
+            ),
+            (
+                "return_constant_selection_declarations",
+                total_return_sel_const,
             ),
         ] {
             if let Some(want) = oa.get(key).and_then(|v| v.as_i64()) {
@@ -1367,8 +1416,13 @@ pub fn verify_kit(
         }
         // Observed-annotation counts carry exactly the three
         // cycle-320 mechanism keys, those plus the cycle-335
-        // negative-code key, or those plus the cycle-350
-        // argument-direction keys, and a kit carrying them
+        // negative-code key, those plus the cycle-350
+        // argument-direction keys, those plus the cycle-363
+        // argument loop-count key, those plus the cycle-364
+        // argument unread-overwrite key, or those plus the
+        // cycle-365 return constant-selection key, and a kit
+        // carrying
+        // them
         // explains the annotations in its README.
         if let Some(oa) = counts.get("observed_annotations") {
             let mut keys: Vec<&str> =
@@ -1393,7 +1447,42 @@ pub fn verify_kit(
                 "data_observed_declarations",
                 "return_negative_code_declarations",
             ];
-            if keys != keys_320 && keys != keys_335 && keys != keys_350
+            let keys_363 = [
+                "arg_direction_read_only_slots",
+                "arg_direction_write_only_slots",
+                "arg_domain_bounds_check_slots",
+                "arg_domain_compare_chain_slots",
+                "arg_loop_count_slots",
+                "data_observed_declarations",
+                "return_negative_code_declarations",
+            ];
+            let keys_364 = [
+                "arg_direction_read_only_slots",
+                "arg_direction_write_only_slots",
+                "arg_domain_bounds_check_slots",
+                "arg_domain_compare_chain_slots",
+                "arg_loop_count_slots",
+                "arg_unread_overwrite_declarations",
+                "data_observed_declarations",
+                "return_negative_code_declarations",
+            ];
+            let keys_365 = [
+                "arg_direction_read_only_slots",
+                "arg_direction_write_only_slots",
+                "arg_domain_bounds_check_slots",
+                "arg_domain_compare_chain_slots",
+                "arg_loop_count_slots",
+                "arg_unread_overwrite_declarations",
+                "data_observed_declarations",
+                "return_constant_selection_declarations",
+                "return_negative_code_declarations",
+            ];
+            if keys != keys_320
+                && keys != keys_335
+                && keys != keys_350
+                && keys != keys_363
+                && keys != keys_364
+                && keys != keys_365
             {
                 failures.push(format!(
                     "manifest counts.observed_annotations keys unexpected: {keys:?}"
@@ -1402,10 +1491,27 @@ pub fn verify_kit(
             let readme = read_text_lossy(&kit.join("README.txt"));
             if !readme.contains("OBSERVED ARG DOMAIN")
                 || !readme.contains("DATA OBSERVED")
-                || ((keys == keys_335 || keys == keys_350)
+                || ((keys == keys_335
+                    || keys == keys_350
+                    || keys == keys_363
+                    || keys == keys_364
+                    || keys == keys_365)
                     && !readme.contains("OBSERVED RETURN DOMAIN"))
-                || (keys == keys_350
+                || ((keys == keys_350
+                    || keys == keys_363
+                    || keys == keys_364
+                    || keys == keys_365)
                     && !readme.contains("OBSERVED ARG DIRECTION"))
+                || ((keys == keys_363
+                    || keys == keys_364
+                    || keys == keys_365)
+                    && !readme.contains("OBSERVED ARG LOOP-COUNT"))
+                || ((keys == keys_364 || keys == keys_365)
+                    && !readme
+                        .contains("OBSERVED ARG UNREAD-OVERWRITE"))
+                || (keys == keys_365
+                    && !readme
+                        .contains("OBSERVED RETURN SELECTION"))
             {
                 failures.push(
                     "README.txt lacks the observed-annotation explanation the manifest counts require"
@@ -1811,17 +1917,25 @@ pub fn verify_kit(
                 }
             }
             // Observed-annotation placement (cycle 321 / P157,
-            // cycle 335 / P168, cycle 350 / P180): an
-            // arg-domain note must sit on a function whose
+            // cycle 335 / P168, cycle 350 / P180, cycle 363 /
+            // P190, cycle 364 / P191, cycle 365 / P192): an
+            // arg-domain or
+            // loop-count note must sit on a function whose
             // declared parameter at the stated position is
-            // DWORD (the 320 candidate condition), a data note
-            // on a data declaration, a negative-code note on a
-            // DWORD-return function (the 313/335 candidate
+            // DWORD (the 320 / 344 candidate condition), a data
+            // note on a data declaration, a negative-code note
+            // on a DWORD-return function (the 313/335 candidate
             // condition), an argument-direction note on a
             // function whose declared parameter at the stated
             // position is LPVOID/opaque (the 332/350 candidate
-            // condition).  The observed values themselves are
-            // image-derived and not rechecked here.
+            // condition), an unread-overwrite note on a
+            // non-variadic function whose stated position is
+            // the last declared argument at position <=3 (the
+            // 340 candidate condition), a constant-selection
+            // note on a DWORD-return function (the 348
+            // candidate condition).
+            // The observed values themselves are image-derived
+            // and not rechecked here.
             if let Some(marks) = annotation_maps
                 .get(&module)
                 .and_then(|m| m.get(&decl_name))
@@ -1829,7 +1943,9 @@ pub fn verify_kit(
                 for (kind, argpos) in marks {
                     let ok = if *kind == "data" {
                         data
-                    } else if *kind == "negcode" {
+                    } else if *kind == "negcode"
+                        || *kind == "sel-const"
+                    {
                         !data
                             && json_str(row.get("return_type"))
                                 == "DWORD"
@@ -1848,21 +1964,32 @@ pub fn verify_kit(
                             })
                             .unwrap_or_default();
                         match argpos {
-                            Some(pos) if *pos >= 0 => types
-                                .get(*pos as usize)
-                                .map(|t| {
-                                    if *kind == "dir-read"
-                                        || *kind == "dir-write"
-                                    {
-                                        t == "LPVOID"
-                                            || t.starts_with(
-                                                "WINCE_KIT_OPAQUE",
-                                            )
-                                    } else {
-                                        t == "DWORD"
-                                    }
-                                })
-                                .unwrap_or(false),
+                            Some(pos) if *pos >= 0 => {
+                                if *kind == "unread-ow" {
+                                    *pos <= 3
+                                        && *pos as usize + 1
+                                            == types.len()
+                                        && !types
+                                            .iter()
+                                            .any(|t| t == "...")
+                                } else {
+                                    types
+                                        .get(*pos as usize)
+                                        .map(|t| {
+                                            if *kind == "dir-read"
+                                                || *kind == "dir-write"
+                                            {
+                                                t == "LPVOID"
+                                                    || t.starts_with(
+                                                        "WINCE_KIT_OPAQUE",
+                                                    )
+                                            } else {
+                                                t == "DWORD"
+                                            }
+                                        })
+                                        .unwrap_or(false)
+                                }
+                            }
                             _ => false,
                         }
                     };
@@ -4404,6 +4531,18 @@ mod tests {
         assert_eq!(
             annotation_mark("/* OBSERVED ARG DIRECTION (write-only): body writes through arg0 (1 deref writes observed); x */"),
             Some(("dir-write", Some(0)))
+        );
+        assert_eq!(
+            annotation_mark("/* OBSERVED ARG LOOP-COUNT: arg2 is decremented by 1 in place (subs rn,rn,#1 shape, 1 event(s) observed) with a conditional backward branch; x */"),
+            Some(("loop-count", Some(2)))
+        );
+        assert_eq!(
+            annotation_mark("/* OBSERVED ARG UNREAD-OVERWRITE: arg1 (the last declared argument) is overwritten before it is read in the entry straight-line prefix; x */"),
+            Some(("unread-ow", Some(1)))
+        );
+        assert_eq!(
+            annotation_mark("/* OBSERVED RETURN SELECTION (constant-pair): the function body contains 1 return-deciding pair(s); x */"),
+            Some(("sel-const", None))
         );
         assert_eq!(annotation_mark("/* INTERVAL: x */"), None);
         assert_eq!(stated_int_after("MODULES 185 ROM", "MODULES "), Some(185));
