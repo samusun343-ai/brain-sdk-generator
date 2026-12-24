@@ -254,8 +254,9 @@ fn parse_sig_mark(line: &str) -> Option<(&'static str, Option<String>)> {
 
 /// Parsed head of a header INTERVAL line (display only; see
 /// generate::interval_comment).  The type-class sets after the
-/// head are not parsed here; their slot arithmetic is checked
-/// against the manifest in the axes consistency check.
+/// head are captured verbatim (cycle 321 / P157) and compared
+/// with the rendering of the manifest type_class_sets; their
+/// slot arithmetic is checked in the axes consistency check.
 #[derive(Debug, PartialEq)]
 struct IntervalMark {
     data: bool,
@@ -265,6 +266,7 @@ struct IntervalMark {
     upper: String,
     variadic: bool,
     powerless: bool,
+    type_classes: String,
 }
 
 fn parse_interval_mark(line: &str) -> Option<IntervalMark> {
@@ -279,6 +281,7 @@ fn parse_interval_mark(line: &str) -> Option<IntervalMark> {
             upper: String::new(),
             variadic: false,
             powerless: false,
+            type_classes: String::new(),
         });
     }
     let num_after = |key: &str| -> Option<i64> {
@@ -297,6 +300,14 @@ fn parse_interval_mark(line: &str) -> Option<IntervalMark> {
             .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
             .collect::<String>()
     };
+    let type_classes = match rest.find("type-classes ") {
+        Some(idx) => {
+            let tail = &rest[idx + "type-classes ".len()..];
+            let end = tail.find(" (see README").unwrap_or(tail.len());
+            tail[..end].trim().to_string()
+        }
+        None => String::new(),
+    };
     Some(IntervalMark {
         data: false,
         lower: num_after("body-use>=")?,
@@ -305,9 +316,103 @@ fn parse_interval_mark(line: &str) -> Option<IntervalMark> {
         upper,
         variadic: rest.contains("; variadic: declared is the fixed part"),
         powerless: rest.contains("; powerless: unknown placeholder"),
+        type_classes,
     })
 }
 
+
+/// Naming-comment form classification (cycle 321 / P157): the
+/// header NAMING block's first line encodes the naming status
+/// the manifest counts aggregate (named / pending-v3 / unknown /
+/// unparseable / data), so the counts are recomputable from the
+/// header surface.  Unknown-status exports carry one of four
+/// comment forms (placeholder, trusted-unknown, split-adjudicated,
+/// duplicate-name canonical).  Unrecognized forms return "other"
+/// and disable the counts check (older comment vocabulary).
+fn naming_form(line: &str) -> Option<&'static str> {
+    let line = line.trim();
+    if line.starts_with("/* NAMING-PENDING") {
+        return Some("pending");
+    }
+    if !line.starts_with("/* NAMING-GENERATED") {
+        return None;
+    }
+    if line.contains("names are evidence-derived") {
+        Some("evidence")
+    } else if line.contains("placeholder prototype kept as-is") {
+        Some("none")
+    } else if line.contains("could not be parsed") {
+        Some("unparseable")
+    } else if line.contains("-- data export") {
+        Some("data")
+    } else if line.contains("trusted-unknown rule") {
+        Some("trusted")
+    } else if line.contains("split-adjudication rule") {
+        Some("split")
+    } else if line.contains("duplicate-name canonical form") {
+        Some("dupcanon")
+    } else {
+        Some("other")
+    }
+}
+
+/// A NAMING block parameter line `a<i> -> <name> [<kind>, ...]`.
+/// Returns Some(is_varargs) for such lines.  counts.
+/// naming_params_renamed is the arrow total minus varargs arrows
+/// (generate counts renamed params excluding unknown/varargs/
+/// pending kinds; unknown/pending params carry no arrow line).
+fn naming_arrow(line: &str) -> Option<bool> {
+    let line = line.trim();
+    let rest = line.strip_prefix('a')?;
+    let digits: usize = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits == 0 || !rest[digits..].starts_with(" -> ") {
+        return None;
+    }
+    let tail = &rest[digits + 4..];
+    let bracket = tail.find(" [")?;
+    if tail[..bracket].contains(char::is_whitespace) {
+        return None;
+    }
+    Some(tail[bracket + 2..].starts_with("varargs,"))
+}
+
+/// Observed-annotation line (cycle 320 / P156 display surface):
+/// returns (kind, arg position) with kind "compare-chain" /
+/// "bounds-check" / "data".  Placement is checked against the
+/// declaration the line precedes (cycle 321 / P157).
+fn annotation_mark(line: &str) -> Option<(&'static str, Option<i64>)> {
+    let line = line.trim();
+    for kind in ["compare-chain", "bounds-check"] {
+        let prefix = format!("/* OBSERVED ARG DOMAIN ({kind}): arg");
+        if let Some(rest) = line.strip_prefix(&prefix) {
+            let digits: String =
+                rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            return Some((
+                if kind == "compare-chain" {
+                    "compare-chain"
+                } else {
+                    "bounds-check"
+                },
+                digits.parse().ok(),
+            ));
+        }
+    }
+    if line.starts_with("/* DATA OBSERVED:") {
+        return Some(("data", None));
+    }
+    None
+}
+
+/// First integer stated after `label` in `text`, if any.
+fn stated_int_after(text: &str, label: &str) -> Option<i64> {
+    let idx = text.find(label)?;
+    let tail = text[idx + label.len()..].trim_start();
+    let digits: String = tail
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    digits.parse().ok()
+}
 fn split_top_level_commas(s: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut cur = String::new();
@@ -584,6 +689,22 @@ pub fn verify_kit(
     let mut total_arg_domain_cc = 0usize;
     let mut total_arg_domain_bnd = 0usize;
     let mut total_data_observed = 0usize;
+    // Residual-surface totals (cycle 321 / P157): naming-comment
+    // forms, renamed-parameter arrows, GHIDRA/RETIRED lines,
+    // callsite/dup-normalized sig-mark tags, annotation block
+    // order, and DATA SIZE notes per module.  All are compared
+    // with manifest counts/rows after the module loop; none of
+    // them feeds a type/argc/ordinal decision.
+    let mut naming_forms: HashMap<&'static str, usize> = HashMap::new();
+    let mut total_naming_arrows = 0usize;
+    let mut total_naming_varargs_arrows = 0usize;
+    let mut total_ghidra_notes = 0usize;
+    let mut total_retired_notes = 0usize;
+    let mut total_callsite_marks = 0usize;
+    let mut total_dup_normalized_marks = 0usize;
+    let mut annotation_order_violations = 0usize;
+    let mut data_size_notes: HashMap<String, Vec<(String, i64, i64)>> =
+        HashMap::new();
     let mut new_names: HashMap<String, HashSet<String>> = HashMap::new();
     for module in &modules {
         let name = json_str(module.get("name"));
@@ -646,7 +767,67 @@ pub fn verify_kit(
             .or_default()
             .extend(defs.iter().map(|(n, _, _, _)| n.clone()));
         total_def += defs.len();
-        total_noname += defs.iter().filter(|(_, _, nn, _)| *nn).count();
+        let module_noname =
+            defs.iter().filter(|(_, _, nn, _)| *nn).count();
+        total_noname += module_noname;
+        // Manifest module-row arithmetic vs the def surface
+        // (cycle 321 / P157): named + ordinal-only = exports and
+        // the per-module NONAME total is exports_ordinal_only.
+        if let (Some(named), Some(ordonly)) = (
+            module.get("exports_named").and_then(|v| v.as_i64()),
+            module.get("exports_ordinal_only").and_then(|v| v.as_i64()),
+        ) {
+            if named + ordonly != expected as i64 {
+                failures.push(format!(
+                    "{name}: manifest exports_named {named} + exports_ordinal_only {ordonly} != exports {expected}"
+                ));
+            }
+            if ordonly != module_noname as i64 {
+                failures.push(format!(
+                    "{name}: manifest exports_ordinal_only {ordonly} != def NONAME count {module_noname}"
+                ));
+            }
+        }
+        // Def header comment vs manifest module row: the stated
+        // exports/named/ordinal-only/forwarders/size/sha256 are
+        // duplicated surface, so a single-surface edit shows.
+        {
+            let def_text = read_text_lossy(&def_path);
+            let stated = |label: &str| stated_int_after(&def_text, label);
+            let comment_ok = stated("; Exports:") == Some(expected as i64)
+                && stated("(named")
+                    == module.get("exports_named").and_then(|v| v.as_i64())
+                && stated("ordinal-only")
+                    == module
+                        .get("exports_ordinal_only")
+                        .and_then(|v| v.as_i64())
+                && stated("forwarders")
+                    == module
+                        .get("exports_forwarders")
+                        .and_then(|v| v.as_i64());
+            let size_sha_ok = match (
+                def_text.find("; Size: 0x"),
+                module.get("size").and_then(|v| v.as_i64()),
+                module.get("sha256").and_then(|v| v.as_str()),
+            ) {
+                (Some(idx), Some(size), Some(sha)) => {
+                    let tail = &def_text[idx + "; Size: 0x".len()..];
+                    let hex: String = tail
+                        .chars()
+                        .take_while(|c| c.is_ascii_hexdigit())
+                        .collect();
+                    i64::from_str_radix(&hex, 16).ok() == Some(size)
+                        && tail.contains(&format!("SHA256: {sha}"))
+                }
+                _ => true,
+            };
+            if def_text.contains("; Exports:") && !(comment_ok && size_sha_ok)
+            {
+                failures.push(format!(
+                    "{name}: def header comment disagrees with manifest module row"
+                ));
+            }
+        }
         let hdr_text = read_text_lossy(&hdr_path);
         let decls = header_declarations(&hdr_text);
         if decls.len() != expected {
@@ -773,6 +954,79 @@ pub fn verify_kit(
                 total_arg_domain_bnd += 1;
             } else if line.starts_with("/* DATA OBSERVED:") {
                 total_data_observed += 1;
+            }
+        }
+        // Residual header-surface scan (cycle 321 / P157).
+        {
+            let mut seen_axes_or_naming = false;
+            for line in hdr_text.lines() {
+                let line = line.trim();
+                if let Some(form) = naming_form(line) {
+                    *naming_forms.entry(form).or_insert(0) += 1;
+                }
+                if let Some(is_varargs) = naming_arrow(line) {
+                    total_naming_arrows += 1;
+                    if is_varargs {
+                        total_naming_varargs_arrows += 1;
+                    }
+                }
+                if line.starts_with("/* GHIDRA") {
+                    total_ghidra_notes += 1;
+                } else if line.starts_with("/* RETIRED") {
+                    total_retired_notes += 1;
+                }
+                if line.starts_with("/* INFERRED")
+                    || line.starts_with("/* UNKNOWN SIGNATURE")
+                {
+                    if line.contains("callsites:") {
+                        total_callsite_marks += 1;
+                    }
+                    if line.contains("dup-normalized-from:unknown") {
+                        total_dup_normalized_marks += 1;
+                    }
+                }
+                // DATA SIZE notes, kept as a per-module multiset
+                // (data names can repeat within a module).
+                if let Some(rest) =
+                    line.strip_prefix("/* DATA SIZE: at most ")
+                {
+                    if let Some(ub) = stated_int_after(rest, "") {
+                        data_size_notes
+                            .entry(name.clone())
+                            .or_default()
+                            .push(("ub".into(), ub, 0));
+                    }
+                } else if let Some(rest) =
+                    line.strip_prefix("/* DATA SIZE: exact ")
+                {
+                    let exact = stated_int_after(rest, "");
+                    let entries = rest
+                        .find(" bytes (")
+                        .and_then(|i| stated_int_after(&rest[i + 8..], ""));
+                    if let (Some(exact), Some(entries)) = (exact, entries) {
+                        data_size_notes
+                            .entry(name.clone())
+                            .or_default()
+                            .push(("exact".into(), exact, entries));
+                    }
+                }
+                // Annotation block order: generated blocks place
+                // observed annotations inside header_comment,
+                // before CONFIDENCE AXES / INTERVAL / NAMING.
+                if annotation_mark(line).is_some() && seen_axes_or_naming {
+                    annotation_order_violations += 1;
+                }
+                if line.starts_with("/* CONFIDENCE AXES:")
+                    || line.starts_with("/* INTERVAL:")
+                    || naming_form(line).is_some()
+                {
+                    seen_axes_or_naming = true;
+                }
+                if line.starts_with("extern ")
+                    && !line.starts_with("extern \"")
+                {
+                    seen_axes_or_naming = false;
+                }
             }
         }
         let naming_blocks = hdr_text.matches("/* NAMING-GENERATED").count()
@@ -938,6 +1192,157 @@ pub fn verify_kit(
             ));
         }
     }
+    // Residual counts recomputation (cycle 321 / P157): counts
+    // fields 305 left unchecked because their derivation surface
+    // was overlooked.  Each relation below holds exactly on the
+    // current, 195 and run-r7 kits; fields absent from counts
+    // (older kits) skip, and the naming-form check additionally
+    // requires every naming block to classify into a known form.
+    {
+        let form = |k: &str| naming_forms.get(k).copied().unwrap_or(0);
+        let classified: usize = naming_forms.values().sum();
+        let check = |label: &str, want: Option<i64>, got: i64,
+                         failures: &mut Vec<String>| {
+            if let Some(want) = want {
+                if want != got {
+                    failures.push(format!(
+                        "manifest counts.{label} {want} != recomputed {got}"
+                    ));
+                }
+            }
+        };
+        let field = |key: &str| counts.get(key).and_then(|v| v.as_i64());
+        if total_hdr != 0 && classified == total_hdr && form("other") == 0 {
+            check("naming_named", field("naming_named"),
+                  form("evidence") as i64, &mut failures);
+            check("naming_pending_v3", field("naming_pending_v3"),
+                  form("pending") as i64, &mut failures);
+            check("naming_unknown", field("naming_unknown"),
+                  (form("none") + form("trusted") + form("split")
+                   + form("dupcanon")) as i64, &mut failures);
+            check("naming_unparseable", field("naming_unparseable"),
+                  form("unparseable") as i64, &mut failures);
+            check("naming_params_renamed",
+                  field("naming_params_renamed"),
+                  (total_naming_arrows - total_naming_varargs_arrows)
+                      as i64,
+                  &mut failures);
+        }
+        check("ghidra_second_opinions", field("ghidra_second_opinions"),
+              total_ghidra_notes as i64, &mut failures);
+        check("retired_conflicts_restored",
+              field("retired_conflicts_restored"),
+              total_retired_notes as i64, &mut failures);
+        check("callsites_exports", field("callsites_exports"),
+              total_callsite_marks as i64, &mut failures);
+        check("sig_unknown_dup_normalized",
+              field("sig_unknown_dup_normalized"),
+              total_dup_normalized_marks as i64, &mut failures);
+        if let (Some(inf), Some(unk), Some(dup)) = (
+            field("sig_unknown_inference"),
+            field("sig_unknown"),
+            field("sig_unknown_dup_normalized"),
+        ) {
+            if inf != unk + dup {
+                failures.push(format!(
+                    "manifest counts.sig_unknown_inference {inf} != sig_unknown {unk} + sig_unknown_dup_normalized {dup}"
+                ));
+            }
+        }
+        // Duplicate-normalization counts are the rewritten-row
+        // totals of the manifest normalization records.
+        for (rows_key, count_key) in [
+            ("dup_normalization", "dup_normalized"),
+            ("named_dup_normalization", "naming_normalized"),
+        ] {
+            if let Some(rows) =
+                manifest.get(rows_key).and_then(|v| v.as_arr())
+            {
+                let rewritten: i64 = rows
+                    .iter()
+                    .map(|r| {
+                        r.get("rewritten")
+                            .and_then(|v| v.as_arr())
+                            .map(|a| a.len() as i64)
+                            .unwrap_or(0)
+                    })
+                    .sum();
+                check(count_key, field(count_key), rewritten,
+                      &mut failures);
+            }
+        }
+        // Context prerequisites distribution from module rows.
+        if let Some(dist) = counts.get("context_prerequisites") {
+            let mut recomputed: HashMap<String, i64> = HashMap::new();
+            let mut have_context = true;
+            for module in &modules {
+                match module
+                    .get("context")
+                    .and_then(|c| c.get("prerequisites"))
+                    .and_then(|v| v.as_str())
+                {
+                    Some(p) => {
+                        *recomputed.entry(p.to_string()).or_insert(0) += 1
+                    }
+                    None => have_context = false,
+                }
+            }
+            if have_context {
+                for (key, _) in dist.fields() {
+                    check(
+                        &format!("context_prerequisites.{key}"),
+                        dist.get(key).and_then(|v| v.as_i64()),
+                        recomputed.get(key).copied().unwrap_or(0),
+                        &mut failures,
+                    );
+                }
+                let stated_sum: i64 = dist
+                    .fields()
+                    .iter()
+                    .filter_map(|(_, v)| v.as_i64())
+                    .sum();
+                if stated_sum != modules.len() as i64 {
+                    failures.push(format!(
+                        "manifest counts.context_prerequisites sums to {stated_sum} != {} modules",
+                        modules.len()
+                    ));
+                }
+            }
+        }
+        if annotation_order_violations != 0 {
+            failures.push(format!(
+                "{annotation_order_violations} observed-annotation lines outside the generated comment-block position (before CONFIDENCE AXES)"
+            ));
+        }
+        // Observed-annotation counts carry exactly the three
+        // mechanism keys, and a kit carrying them explains the
+        // annotations in its README (cycle 320 surface).
+        if let Some(oa) = counts.get("observed_annotations") {
+            let mut keys: Vec<&str> =
+                oa.fields().iter().map(|(k, _)| k.as_str()).collect();
+            keys.sort();
+            if keys
+                != [
+                    "arg_domain_bounds_check_slots",
+                    "arg_domain_compare_chain_slots",
+                    "data_observed_declarations",
+                ]
+            {
+                failures.push(format!(
+                    "manifest counts.observed_annotations keys unexpected: {keys:?}"
+                ));
+            }
+            let readme = read_text_lossy(&kit.join("README.txt"));
+            if !readme.contains("OBSERVED ARG DOMAIN")
+                || !readme.contains("DATA OBSERVED")
+            {
+                failures.push(
+                    "README.txt lacks the observed-annotation explanation the manifest counts require"
+                        .into(),
+                );
+            }
+        }
+    }
     // Export-prototype summary cross-check: the manifest
     // records every export's def name, ordinal, DATA flag,
     // declared name, return/parameter types and a hash of the
@@ -982,12 +1387,26 @@ pub fn verify_kit(
             String,
             HashMap<String, IntervalMark>,
         > = HashMap::new();
+        // Observed-annotation lines per declared name and def
+        // export order per module (cycle 321 / P157): totals
+        // alone let an annotation move to a wrong declaration
+        // or def entries swap order undetected.
+        let mut annotation_maps: HashMap<
+            String,
+            HashMap<String, Vec<(&'static str, Option<i64>)>>,
+        > = HashMap::new();
+        let mut def_order_maps: HashMap<String, Vec<(String, u32)>> =
+            HashMap::new();
         for module in &modules {
             let name = json_str(module.get("name"));
             let def_name = json_str(module.get("def"));
             let header_name = json_str(module.get("header"));
             let (_, defs) =
                 parse_def(&read_text_lossy(&kit.join("def").join(&def_name)));
+            def_order_maps.insert(
+                name.clone(),
+                defs.iter().map(|(n, o, _, _)| (n.clone(), *o)).collect(),
+            );
             def_maps.insert(
                 name.clone(),
                 defs.into_iter()
@@ -1012,6 +1431,12 @@ pub fn verify_kit(
             let mut pending_sig: Option<(&'static str, Option<String>)> =
                 None;
             let mut pending_interval: Option<IntervalMark> = None;
+            let mut annotation_map: HashMap<
+                String,
+                Vec<(&'static str, Option<i64>)>,
+            > = HashMap::new();
+            let mut pending_annotations: Vec<(&'static str, Option<i64>)> =
+                Vec::new();
             for line in hdr_text.lines() {
                 let line = line.trim();
                 if let Some(mark) = parse_sig_mark(line) {
@@ -1034,6 +1459,8 @@ pub fn verify_kit(
                         field("type="),
                         field("proof="),
                     ));
+                } else if let Some(mark) = annotation_mark(line) {
+                    pending_annotations.push(mark);
                 } else if line.starts_with("extern ")
                     && !line.starts_with("extern \"")
                 {
@@ -1045,18 +1472,52 @@ pub fn verify_kit(
                             sig_map.insert(decl_name.clone(), mark);
                         }
                         if let Some(mark) = pending_interval.take() {
-                            interval_map.insert(decl_name, mark);
+                            interval_map.insert(decl_name.clone(), mark);
+                        }
+                        if !pending_annotations.is_empty() {
+                            annotation_map.insert(
+                                decl_name,
+                                std::mem::take(&mut pending_annotations),
+                            );
                         }
                     } else {
                         pending_axes = None;
                         pending_sig = None;
                         pending_interval = None;
+                        pending_annotations.clear();
                     }
                 }
             }
             axes_maps.insert(name.clone(), axes_map);
             sig_maps.insert(name.clone(), sig_map);
-            interval_maps.insert(name, interval_map);
+            interval_maps.insert(name.clone(), interval_map);
+            annotation_maps.insert(name, annotation_map);
+        }
+        // Def export order is the manifest summary order per
+        // module (generated from the same export list); a swap
+        // is harmless to linkers but breaks the canonical form
+        // every kit generation carries.
+        {
+            let mut summary_order: HashMap<String, Vec<(String, u32)>> =
+                HashMap::new();
+            for row in summary {
+                summary_order
+                    .entry(json_str(row.get("module")))
+                    .or_default()
+                    .push((
+                        json_str(row.get("def_name")),
+                        json_i64(row.get("ordinal")) as u32,
+                    ));
+            }
+            for (module, want) in &summary_order {
+                if let Some(got) = def_order_maps.get(module) {
+                    if got != want {
+                        failures.push(format!(
+                            "{module}: def export order differs from manifest summary order"
+                        ));
+                    }
+                }
+            }
         }
         let mut mismatches: Vec<String> = Vec::new();
         for row in summary {
@@ -1275,6 +1736,105 @@ pub fn verify_kit(
                         None => mismatches.push(format!(
                             "{module}:{decl_name} header INTERVAL comment is missing"
                         )),
+                    }
+                }
+            }
+            // Observed-annotation placement (cycle 321 / P157):
+            // an arg-domain note must sit on a function whose
+            // declared parameter at the stated position is DWORD
+            // (the 320 candidate condition), a data note on a
+            // data declaration.  The observed values themselves
+            // are image-derived and not rechecked here.
+            if let Some(marks) = annotation_maps
+                .get(&module)
+                .and_then(|m| m.get(&decl_name))
+            {
+                for (kind, argpos) in marks {
+                    let ok = if *kind == "data" {
+                        data
+                    } else if data {
+                        false
+                    } else {
+                        let types: Vec<String> = row
+                            .get("param_types")
+                            .and_then(|v| v.as_arr())
+                            .map(|a| {
+                                a.iter()
+                                    .map(|t| {
+                                        t.as_str().unwrap_or("").to_string()
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        match argpos {
+                            Some(pos) if *pos >= 0 => types
+                                .get(*pos as usize)
+                                .map(|t| t == "DWORD")
+                                .unwrap_or(false),
+                            _ => false,
+                        }
+                    };
+                    if !ok {
+                        mismatches.push(format!(
+                            "{module}:{decl_name} observed annotation {kind} arg{argpos:?} does not fit the declaration"
+                        ));
+                    }
+                }
+            }
+            // INTERVAL type-class sets vs manifest type_class_sets
+            // rendering (cycle 321 / P157).
+            if total_interval_marks != 0 && !data {
+                if let (Some(mark), Some(sets)) = (
+                    interval_maps.get(&module).and_then(|m| m.get(&decl_name)),
+                    row.get("confidence_axes")
+                        .and_then(|a| a.get("type_class_sets"))
+                        .and_then(|v| v.as_arr()),
+                ) {
+                    if !mark.type_classes.is_empty() {
+                        let rendered: Vec<String> = sets
+                            .iter()
+                            .map(|set| {
+                                let slot = json_str(set.get("slot"));
+                                let label = if slot == "return" {
+                                    "ret".to_string()
+                                } else {
+                                    slot
+                                };
+                                let classes: Vec<String> = set
+                                    .get("classes")
+                                    .and_then(|v| v.as_arr())
+                                    .map(|a| {
+                                        a.iter()
+                                            .map(|c| {
+                                                c.as_str()
+                                                    .unwrap_or("")
+                                                    .to_string()
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                if set
+                                    .get("powerless")
+                                    .map(|v| v.truthy())
+                                    .unwrap_or(false)
+                                {
+                                    format!(
+                                        "{label}={{{}:powerless}}",
+                                        classes.join("|")
+                                    )
+                                } else {
+                                    format!(
+                                        "{label}={{{}}}",
+                                        classes.join("|")
+                                    )
+                                }
+                            })
+                            .collect();
+                        if mark.type_classes != rendered.join(" ") {
+                            mismatches.push(format!(
+                                "{module}:{decl_name} header INTERVAL type-classes differ from manifest type_class_sets"
+                            ));
+                        }
                     }
                 }
             }
@@ -1548,6 +2108,58 @@ pub fn verify_kit(
                     json_i64(counts.get("exports_forwarders"))
                 ));
             }
+            // Forwarder row name and per-module forwarder counts
+            // vs the summary / module rows (cycle 321 / P157).
+            {
+                let mut summary_names: HashMap<(String, i64), String> =
+                    HashMap::new();
+                for row in summary {
+                    summary_names.insert(
+                        (
+                            json_str(row.get("module")),
+                            json_i64(row.get("ordinal")),
+                        ),
+                        json_str(row.get("def_name")),
+                    );
+                }
+                for row in rows {
+                    let key = (
+                        json_str(row.get("module")),
+                        json_i64(row.get("ordinal")),
+                    );
+                    if summary_names.get(&key)
+                        != Some(&json_str(row.get("name")))
+                    {
+                        failures.push(format!(
+                            "manifest forwarder {}:{} name disagrees with summary def_name",
+                            key.0, key.1
+                        ));
+                        break;
+                    }
+                }
+                let mut fwd_by_module: HashMap<String, i64> =
+                    HashMap::new();
+                for row in rows {
+                    *fwd_by_module
+                        .entry(json_str(row.get("module")))
+                        .or_insert(0) += 1;
+                }
+                for module in &modules {
+                    let name = json_str(module.get("name"));
+                    if let Some(want) = module
+                        .get("exports_forwarders")
+                        .and_then(|v| v.as_i64())
+                    {
+                        let got =
+                            fwd_by_module.get(&name).copied().unwrap_or(0);
+                        if want != got {
+                            failures.push(format!(
+                                "{name}: manifest exports_forwarders {want} != forwarder rows {got}"
+                            ));
+                        }
+                    }
+                }
+            }
             for row in rows {
                 let key = (json_str(row.get("module")), json_i64(row.get("ordinal")));
                 if !export_keys.contains(&key) {
@@ -1639,6 +2251,44 @@ pub fn verify_kit(
                 .count() as i64
         };
         check_count("sig_inferred", field(&counts, "sig_inferred"), n_source("inferred"));
+        // Opaque positions (cycle 321 / P157): generate counts
+        // WINCE_KIT_OPAQUE_MIN occurrences in the named
+        // declarations, which the summary param/return types
+        // reproduce exactly.
+        check_count(
+            "opaque_arg_positions",
+            field(&counts, "opaque_arg_positions"),
+            summary
+                .iter()
+                .map(|r| {
+                    let params = r
+                        .get("param_types")
+                        .and_then(|v| v.as_arr())
+                        .map(|a| {
+                            a.iter()
+                                .filter(|t| {
+                                    t.as_str()
+                                        .map(|t| {
+                                            t.starts_with(
+                                                "WINCE_KIT_OPAQUE_MIN",
+                                            )
+                                        })
+                                        .unwrap_or(false)
+                                })
+                                .count() as i64
+                        })
+                        .unwrap_or(0);
+                    let ret = if json_str(r.get("return_type"))
+                        .starts_with("WINCE_KIT_OPAQUE_MIN")
+                    {
+                        1
+                    } else {
+                        0
+                    };
+                    params + ret
+                })
+                .sum(),
+        );
         check_count("sig_unknown", field(&counts, "sig_unknown"), n_source("unknown"));
         if let Some(dist) = counts.get("sig_confidence") {
             for (tier, _) in dist.fields() {
@@ -1873,6 +2523,47 @@ pub fn verify_kit(
             }
         }
     }
+    // DATA SIZE notes vs data_exports rows as a per-module
+    // multiset (cycle 321 / P157): exact notes carry the vtable
+    // entry count, upper-bound notes the size_ub.  Kits whose
+    // headers carry no DATA SIZE notes skip (older surface).
+    if let Some(rows) = manifest.get("data_exports").and_then(|v| v.as_arr())
+    {
+        let total_notes: usize =
+            data_size_notes.values().map(|v| v.len()).sum();
+        if total_notes != 0 {
+            let mut want_by_module: HashMap<
+                String,
+                Vec<(String, i64, i64)>,
+            > = HashMap::new();
+            for row in rows {
+                let exact = json_i64(row.get("size_exact"));
+                let entries = json_i64(row.get("vtable_entries"));
+                let key = if exact > 0 && entries > 0 {
+                    ("exact".to_string(), exact, entries)
+                } else {
+                    ("ub".to_string(), json_i64(row.get("size_ub")), 0)
+                };
+                want_by_module
+                    .entry(json_str(row.get("module")))
+                    .or_default()
+                    .push(key);
+            }
+            for (module, want) in &mut want_by_module {
+                let mut got = data_size_notes
+                    .get(module)
+                    .cloned()
+                    .unwrap_or_default();
+                want.sort();
+                got.sort();
+                if *want != got {
+                    failures.push(format!(
+                        "{module}: DATA SIZE notes disagree with manifest data_exports size records"
+                    ));
+                }
+            }
+        }
+    }
     // Type-vocabulary check: every type token used in a module
     // header declaration must be defined by wince_types.h (or
     // be a builtin).  Inference can introduce a new type name
@@ -1993,6 +2684,47 @@ pub fn verify_kit(
                 &extra[..extra.len().min(5)]
             ));
         }
+        // ALL.def row values and order vs manifest modules
+        // (cycle 321 / P157): EXPORTS/SIZE/SHA256 are duplicated
+        // surface, and rows follow manifest module order.  This
+        // also makes a manifest-only sha256 edit detectable.
+        let rows: Vec<Vec<String>> = read_text_lossy(&all_def)
+            .lines()
+            .filter(|l| l.starts_with("MODULE "))
+            .map(|l| {
+                l.split_whitespace().map(|t| t.to_string()).collect()
+            })
+            .collect();
+        if rows.len() == modules.len() {
+            for (row, module) in rows.iter().zip(modules.iter()) {
+                let field = |key: &str| {
+                    row.iter()
+                        .position(|t| t == key)
+                        .and_then(|i| row.get(i + 1))
+                        .cloned()
+                };
+                let ok = row.get(1).map(|s| s.as_str())
+                    == module.get("def").and_then(|v| v.as_str())
+                    && field("EXPORTS").and_then(|v| v.parse::<i64>().ok())
+                        == module.get("exports").and_then(|v| v.as_i64())
+                    && field("SIZE").and_then(|v| {
+                        i64::from_str_radix(
+                            v.trim_start_matches("0x"),
+                            16,
+                        )
+                        .ok()
+                    }) == module.get("size").and_then(|v| v.as_i64())
+                    && field("SHA256").as_deref()
+                        == module.get("sha256").and_then(|v| v.as_str());
+                if !ok {
+                    failures.push(format!(
+                        "ALL.def row for {} disagrees with manifest module row (order/exports/size/sha256)",
+                        json_str(module.get("name"))
+                    ));
+                    break;
+                }
+            }
+        }
     }
     // Umbrella split (SDK/WDK practice): wince.h/windows.h is
     // the user-mode surface, wince_kernel.h the kernel-space
@@ -2014,13 +2746,39 @@ pub fn verify_kit(
     };
     let check_umbrella = |file: &str,
                           want: HashSet<String>,
+                          want_order: Vec<String>,
                           failures: &mut Vec<String>| {
         let path = kit.join("include").join(file);
         if !path.exists() {
             failures.push(format!("include/{file} missing"));
             return;
         }
-        let included = find_includes(&read_text_lossy(&path));
+        let text = read_text_lossy(&path);
+        let included = find_includes(&text);
+        // Canonical include order and no duplicates (cycle 321 /
+        // P157): wince_types.h first, then module headers in
+        // manifest order (wince.h carries winsock.h first under
+        // its LEAN conditional).  Harmless to compilers, exact
+        // on every kit generation measured.
+        let included_list: Vec<String> = text
+            .lines()
+            .filter_map(|l| {
+                l.trim()
+                    .strip_prefix("#include \"")
+                    .and_then(|r| r.strip_suffix("\""))
+                    .map(|s| s.to_string())
+            })
+            .collect();
+        if included_list.len() != included.len() {
+            failures.push(format!(
+                "{file} includes a header more than once"
+            ));
+        }
+        if included == want && included_list != want_order {
+            failures.push(format!(
+                "{file} include order differs from the generated canonical order"
+            ));
+        }
         if included != want {
             let mut missing: Vec<String> =
                 want.difference(&included).cloned().collect();
@@ -2043,14 +2801,44 @@ pub fn verify_kit(
         .map(|m| json_str(m.get("header")))
         .collect();
     want_user.insert("wince_types.h".into());
-    check_umbrella("wince.h", want_user, &mut failures);
+    let user_order: Vec<String> = {
+        let headers: Vec<String> = modules
+            .iter()
+            .filter(|m| module_space(m) == "user")
+            .map(|m| json_str(m.get("header")))
+            .collect();
+        let mut order = vec!["wince_types.h".to_string()];
+        if headers.iter().any(|h| h == "winsock.h") {
+            order.push("winsock.h".to_string());
+        }
+        order.extend(
+            headers.into_iter().filter(|h| h != "winsock.h"),
+        );
+        order
+    };
+    check_umbrella("wince.h", want_user, user_order, &mut failures);
     let mut want_kernel: HashSet<String> = modules
         .iter()
         .filter(|m| module_space(m) == "kernel")
         .map(|m| json_str(m.get("header")))
         .collect();
     want_kernel.insert("wince_types.h".into());
-    check_umbrella("wince_kernel.h", want_kernel, &mut failures);
+    let kernel_order: Vec<String> = std::iter::once(
+        "wince_types.h".to_string(),
+    )
+    .chain(
+        modules
+            .iter()
+            .filter(|m| module_space(m) == "kernel")
+            .map(|m| json_str(m.get("header"))),
+    )
+    .collect();
+    check_umbrella(
+        "wince_kernel.h",
+        want_kernel,
+        kernel_order,
+        &mut failures,
+    );
     if modules.iter().any(|m| m.get("context").is_some()) {
         let mut want_driver: HashSet<String> = modules
             .iter()
@@ -2062,7 +2850,30 @@ pub fn verify_kit(
             .map(|m| json_str(m.get("header")))
             .collect();
         want_driver.insert("wince_types.h".into());
-        check_umbrella("wince_driver.h", want_driver, &mut failures);
+        let driver_order: Vec<String> =
+            std::iter::once("wince_types.h".to_string())
+                .chain(
+                    modules
+                        .iter()
+                        .filter(|m| {
+                            let ctx = m
+                                .get("context")
+                                .cloned()
+                                .unwrap_or(Json::Obj(Vec::new()));
+                            !matches!(
+                                ctx.get("stream_driver"),
+                                None | Some(Json::Null)
+                            )
+                        })
+                        .map(|m| json_str(m.get("header"))),
+                )
+                .collect();
+        check_umbrella(
+            "wince_driver.h",
+            want_driver,
+            driver_order,
+            &mut failures,
+        );
     }
     if !kit.join("include").join("wince_types.h").exists() {
         failures.push("include/wince_types.h missing".into());
@@ -2131,6 +2942,34 @@ pub fn verify_kit(
                 "include/windows.h does not include \"wince.h\"".into(),
             );
         }
+        // windows.h is a fixed template (cycle 321 / P157): its
+        // only define is the include guard and its only include
+        // is wince.h, so an added define/include is surface
+        // drift even when harmless.
+        let defines: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("#define "))
+            .map(|r| r.split_whitespace().next().unwrap_or(""))
+            .collect();
+        if defines != ["WINCE_WINDOWS_H"] {
+            failures.push(format!(
+                "include/windows.h defines {defines:?}, expected only the WINCE_WINDOWS_H guard"
+            ));
+        }
+        let includes: Vec<String> = text
+            .lines()
+            .filter_map(|l| {
+                l.trim()
+                    .strip_prefix("#include \"")
+                    .and_then(|r| r.strip_suffix("\""))
+                    .map(|s| s.to_string())
+            })
+            .collect();
+        if includes != ["wince.h"] {
+            failures.push(format!(
+                "include/windows.h includes {includes:?}, expected only wince.h"
+            ));
+        }
     }
     for gone in ["ws2.h", "shlwapi.h"] {
         if kit.join("include").join(gone).exists() {
@@ -2191,6 +3030,134 @@ pub fn verify_kit(
             failures.push(format!("{fname} missing"));
         }
     }
+    // Bundled-text numeric surface (cycle 321 / P157):
+    // modules.txt / profile.txt restate manifest module rows
+    // and counts; existence alone (305) let value edits pass.
+    {
+        let mtxt_path = kit.join("modules.txt");
+        if mtxt_path.exists() {
+            let mtxt = read_text_lossy(&mtxt_path);
+            let rows: Vec<&str> = mtxt
+                .lines()
+                .filter(|l| l.starts_with("MODULE "))
+                .collect();
+            if rows.len() != modules.len() {
+                failures.push(format!(
+                    "modules.txt has {} MODULE rows, manifest has {} modules",
+                    rows.len(),
+                    modules.len()
+                ));
+            } else {
+                for (row, module) in rows.iter().zip(modules.iter()) {
+                    let kv = |key: &str| {
+                        stated_int_after(row, &format!("{key} "))
+                    };
+                    let sha_ok = module
+                        .get("sha256")
+                        .and_then(|v| v.as_str())
+                        .map(|sha| {
+                            row.contains(&format!("SHA256 {sha}"))
+                        })
+                        .unwrap_or(true);
+                    let size_ok = module
+                        .get("size")
+                        .and_then(|v| v.as_i64())
+                        .map(|size| {
+                            row.contains(&format!("SIZE 0x{size:08X}"))
+                        })
+                        .unwrap_or(true);
+                    let ok = kv("EXPORTS")
+                        == module.get("exports").and_then(|v| v.as_i64())
+                        && kv("NAMED")
+                            == module
+                                .get("exports_named")
+                                .and_then(|v| v.as_i64())
+                        && kv("ORDINALONLY")
+                            == module
+                                .get("exports_ordinal_only")
+                                .and_then(|v| v.as_i64())
+                        && kv("FORWARDERS")
+                            == module
+                                .get("exports_forwarders")
+                                .and_then(|v| v.as_i64())
+                        && sha_ok
+                        && size_ok;
+                    if !ok {
+                        failures.push(format!(
+                            "modules.txt row for {} disagrees with manifest module row",
+                            json_str(module.get("name"))
+                        ));
+                        break;
+                    }
+                }
+            }
+            let section_lines = mtxt
+                .lines()
+                .filter(|l| l.starts_with("  SECTION "))
+                .count() as i64;
+            let import_lines = mtxt
+                .lines()
+                .filter(|l| l.starts_with("  IMPORT "))
+                .count() as i64;
+            let sections_sum: i64 = modules
+                .iter()
+                .map(|m| json_i64(m.get("sections")))
+                .sum();
+            let imports_sum: i64 = modules
+                .iter()
+                .map(|m| json_i64(m.get("imports")))
+                .sum();
+            if section_lines != 0 && section_lines != sections_sum {
+                failures.push(format!(
+                    "modules.txt has {section_lines} SECTION lines, manifest sections sum to {sections_sum}"
+                ));
+            }
+            if import_lines != 0 && import_lines != imports_sum {
+                failures.push(format!(
+                    "modules.txt has {import_lines} IMPORT lines, manifest imports sum to {imports_sum}"
+                ));
+            }
+        }
+        let profile_path = kit.join("profile.txt");
+        if profile_path.exists() {
+            let profile = read_text_lossy(&profile_path);
+            let mut check_profile = |label: &str, want: Option<i64>| {
+                if let (Some(stated), Some(want)) =
+                    (stated_int_after(&profile, label), want)
+                {
+                    if stated != want {
+                        failures.push(format!(
+                            "profile.txt stated {label}{stated} != manifest {want}"
+                        ));
+                    }
+                }
+            };
+            check_profile(
+                "MODULES ",
+                counts.get("modules").and_then(|v| v.as_i64()),
+            );
+            check_profile(
+                "ROM_FILES ",
+                counts.get("rom_files").and_then(|v| v.as_i64()),
+            );
+            check_profile(
+                "FAT_FILES ",
+                counts.get("fat_files").and_then(|v| v.as_i64()),
+            );
+            if let Some(load_base) =
+                manifest.get("load_base").and_then(|v| v.as_i64())
+            {
+                if !profile
+                    .contains(&format!("LOAD_BASE 0x{load_base:08X}"))
+                {
+                    failures.push(
+                        "profile.txt LOAD_BASE disagrees with manifest load_base"
+                            .into(),
+                    );
+                }
+            }
+        }
+    }
     let cov_path = kit.join("COVERAGE.txt");
     if !cov_path.exists() {
         failures.push("COVERAGE.txt missing".into());
@@ -2235,6 +3202,101 @@ pub fn verify_kit(
                 }
             }
         }
+        // Remaining COVERAGE stated numbers vs manifest counts,
+        // line-scoped so labels cannot cross-match (cycle 321 /
+        // P157).  Lines or counts absent in older kits skip.
+        {
+            let cov_line = |prefix: &str| -> &str {
+                cov.lines()
+                    .find(|l| l.starts_with(prefix))
+                    .unwrap_or("")
+            };
+            let field = |key: &str| {
+                counts.get(key).and_then(|v| v.as_i64())
+            };
+            let prov_field = |key: &str| {
+                counts
+                    .get("provenance")
+                    .and_then(|p| p.get(key))
+                    .and_then(|v| v.as_i64())
+            };
+            let reg_field = |key: &str| {
+                counts
+                    .get("registry")
+                    .and_then(|p| p.get(key))
+                    .and_then(|v| v.as_i64())
+            };
+            let checks: &[(&str, &str, Option<i64>)] = &[
+                ("inventory:", "rom_files ", field("rom_files")),
+                ("inventory:", "fat_files ", field("fat_files")),
+                ("inventory:", "modules ", field("modules")),
+                ("pe:", "modules_parsed ", field("modules")),
+                ("pe:", "exports ", field("exports_total")),
+                ("def:", "defs_written ",
+                 field("modules").map(|m| m + 1)),
+                ("def:", "modules ", field("modules")),
+                ("header:", "headers_written ", field("modules")),
+                ("provenance:", "shipped ", prov_field("shipped")),
+                ("provenance:", "user_added ", prov_field("user_added")),
+                ("provenance:", "runtime_generated ",
+                 prov_field("runtime_generated")),
+                ("provenance:", "unknown ", prov_field("unknown")),
+                ("provenance:", "shipped_content ",
+                 prov_field("shipped_content")),
+                ("provenance:", "excluded ", prov_field("excluded")),
+                ("sig:", "data_exports ", field("data_exports")),
+                ("transparency:", "ghidra_second_opinions ",
+                 field("ghidra_second_opinions")),
+                ("transparency:", "retired_conflicts_restored ",
+                 field("retired_conflicts_restored")),
+                ("naming:", "named ", field("naming_named")),
+                ("naming:", "pending-v3 ", field("naming_pending_v3")),
+                ("naming:", "unknown ", field("naming_unknown")),
+                ("naming:", "unparseable ", field("naming_unparseable")),
+                ("naming:", "params_renamed ",
+                 field("naming_params_renamed")),
+                ("naming:", "named_normalized ",
+                 field("naming_normalized")),
+                ("callsites:", "exports_with_callsite_evidence ",
+                 field("callsites_exports")),
+                ("callsites:", "total_exports ", field("exports_total")),
+                ("registry:", "keys ", reg_field("keys")),
+                ("registry:", "values ", reg_field("values")),
+                ("registry:", "files ", reg_field("default_registry_files")),
+                ("registry:", "registrations ", reg_field("registrations")),
+                ("registry:", "prefix_registrations ",
+                 reg_field("prefix_registrations")),
+                ("registry:", "dll_registrations ",
+                 reg_field("dll_registrations")),
+            ];
+            for (prefix, label, want) in checks {
+                if let (Some(stated), Some(want)) = (
+                    stated_int_after(cov_line(prefix), label),
+                    *want,
+                ) {
+                    if stated != want {
+                        failures.push(format!(
+                            "COVERAGE.txt {prefix} stated {label}{stated} != manifest {want}"
+                        ));
+                    }
+                }
+            }
+            // Registry hive statement vs counts.registry.
+            if let Some(hives) = reg_field("hives_found") {
+                let line = cov_line("registry:");
+                let ok = if hives == 0 {
+                    line.contains("hives none found")
+                        || !line.contains("hives")
+                } else {
+                    line.contains(&format!("hives {hives} found"))
+                };
+                if !line.is_empty() && !ok {
+                    failures.push(format!(
+                        "COVERAGE.txt registry hive statement disagrees with counts.registry.hives_found {hives}"
+                    ));
+                }
+            }
+        }
     }
     let inv_path = kit.join("inventory.txt");
     if !inv_path.exists() {
@@ -2251,6 +3313,63 @@ pub fn verify_kit(
             failures.push(format!(
                 "inventory.txt has {inv_lines} FILE lines, expected {expect_inv} (modules + rom_files + fat_files)"
             ));
+        }
+        // Inventory header counts and per-module FILE size/sha
+        // vs manifest (cycle 321 / P157).
+        let inv_text = read_text_lossy(&inv_path);
+        for (label, key) in [
+            ("ROM files ", "rom_files"),
+            ("FAT files ", "fat_files"),
+        ] {
+            if let (Some(stated), Some(want)) = (
+                stated_int_after(&inv_text, label),
+                counts.get(key).and_then(|v| v.as_i64()),
+            ) {
+                if stated != want {
+                    failures.push(format!(
+                        "inventory.txt stated {label}{stated} != manifest counts.{key} {want}"
+                    ));
+                }
+            }
+        }
+        let mut inv_by_sha: HashMap<String, i64> = HashMap::new();
+        for line in inv_text.lines().filter(|l| l.starts_with("FILE ")) {
+            if let (Some(sha_idx), Some(size)) = (
+                line.find("SHA256 "),
+                line.find("SIZE 0x").and_then(|i| {
+                    let tail = &line[i + "SIZE 0x".len()..];
+                    let hex: String = tail
+                        .chars()
+                        .take_while(|c| c.is_ascii_hexdigit())
+                        .collect();
+                    i64::from_str_radix(&hex, 16).ok()
+                }),
+            ) {
+                let sha: String = line[sha_idx + "SHA256 ".len()..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_hexdigit())
+                    .collect();
+                if sha.len() == 64 {
+                    inv_by_sha.insert(sha, size);
+                }
+            }
+        }
+        for module in &modules {
+            if let (Some(sha), Some(size)) = (
+                module.get("sha256").and_then(|v| v.as_str()),
+                module.get("size").and_then(|v| v.as_i64()),
+            ) {
+                match inv_by_sha.get(sha) {
+                    Some(stated) if *stated == size => {}
+                    _ => {
+                        failures.push(format!(
+                            "inventory.txt module FILE line for {} disagrees with manifest size/sha256",
+                            json_str(module.get("name"))
+                        ));
+                        break;
+                    }
+                }
+            }
         }
     }
     let reg_path = kit.join("registry.txt");
@@ -2286,6 +3405,7 @@ pub fn verify_kit(
         }
         if let Some(reg_counts) = counts.get("registry") {
             for (label, field) in [
+                ("files", "default_registry_files"),
                 ("keys", "keys"),
                 ("values", "values"),
                 ("registrations", "registrations"),
@@ -2297,6 +3417,23 @@ pub fn verify_kit(
                     failures.push(format!(
                         "registry.txt stated {label} {:?} != manifest counts.registry.{field} {expect}",
                         stated(label)
+                    ));
+                }
+            }
+            if let Some(hives) =
+                reg_counts.get("hives_found").and_then(|v| v.as_i64())
+            {
+                let ok = if hives == 0 {
+                    reg.contains("No registry hives")
+                        || !reg.contains("registry hive file(s) found")
+                } else {
+                    reg.contains(&format!(
+                        "{hives} registry hive file(s) found"
+                    ))
+                };
+                if !ok {
+                    failures.push(format!(
+                        "registry.txt hive statement disagrees with counts.registry.hives_found {hives}"
                     ));
                 }
             }
@@ -2496,6 +3633,68 @@ pub fn verify_kit(
                     "manifest provenance counts != provenance.json counts"
                         .into(),
                 );
+            }
+            // Provenance counts recomputed from its own rows
+            // (cycle 321 / P157): class counts are the file-row
+            // class totals, excluded is the excluded-row total,
+            // and counts.modules_excluded is the module rows not
+            // in the kit.
+            if let Some(file_rows) =
+                prov.get("files").and_then(|v| v.as_arr())
+            {
+                for (count_key, class) in [
+                    ("shipped", "SHIPPED"),
+                    ("user_added", "USER_ADDED"),
+                    ("runtime_generated", "RUNTIME_GENERATED"),
+                    ("unknown", "UNKNOWN"),
+                    ("shipped_content", "SHIPPED_CONTENT"),
+                ] {
+                    if let Some(want) =
+                        pc.get(count_key).and_then(|v| v.as_i64())
+                    {
+                        let got = file_rows
+                            .iter()
+                            .filter(|r| {
+                                r.get("class").and_then(|v| v.as_str())
+                                    == Some(class)
+                            })
+                            .count() as i64;
+                        if want != got {
+                            failures.push(format!(
+                                "provenance counts.{count_key} {want} != file rows of class {class} {got}"
+                            ));
+                        }
+                    }
+                }
+            }
+            if let (Some(want), Some(rows)) = (
+                pc.get("excluded").and_then(|v| v.as_i64()),
+                prov.get("excluded").and_then(|v| v.as_arr()),
+            ) {
+                if want != rows.len() as i64 {
+                    failures.push(format!(
+                        "provenance counts.excluded {want} != excluded rows {}",
+                        rows.len()
+                    ));
+                }
+            }
+            if let (Some(want), Some(rows)) = (
+                counts.get("modules_excluded").and_then(|v| v.as_i64()),
+                prov.get("modules").and_then(|v| v.as_arr()),
+            ) {
+                let got = rows
+                    .iter()
+                    .filter(|r| {
+                        !r.get("in_kit")
+                            .map(|v| v.truthy())
+                            .unwrap_or(false)
+                    })
+                    .count() as i64;
+                if want != got {
+                    failures.push(format!(
+                        "manifest counts.modules_excluded {want} != provenance module rows not in kit {got}"
+                    ));
+                }
             }
         }
     }
@@ -3042,6 +4241,7 @@ mod tests {
                 upper: "unproven".to_string(),
                 variadic: false,
                 powerless: false,
+                type_classes: "ret={scalar:powerless}".to_string(),
             }
         );
         let m = parse_interval_mark(
@@ -3056,5 +4256,53 @@ mod tests {
         .unwrap();
         assert!(m.data);
         assert_eq!(parse_interval_mark("/* INFERRED (high, x) */"), None);
+    }
+
+    #[test]
+    fn residual_surface_parsers() {
+        // Cycle 321 / P157 naming forms.
+        assert_eq!(
+            naming_form("/* NAMING-GENERATED (high): F -- names are evidence-derived, NOT documented names."),
+            Some("evidence")
+        );
+        assert_eq!(
+            naming_form("/* NAMING-GENERATED (none): F -- placeholder prototype kept as-is; x */"),
+            Some("none")
+        );
+        assert_eq!(
+            naming_form("/* NAMING-PENDING (v3:dict-confirmed): F -- x */"),
+            Some("pending")
+        );
+        assert_eq!(
+            naming_form("/* NAMING-GENERATED: F -- input prototype could not be parsed; kept as-is. */"),
+            Some("unparseable")
+        );
+        assert_eq!(naming_form("extern DWORD F(void);"), None);
+        // Renamed-parameter arrows, varargs distinguished.
+        assert_eq!(
+            naming_arrow("   a0 -> dwCount [count, high: tag]"),
+            Some(false)
+        );
+        assert_eq!(
+            naming_arrow("   a2 -> ... [varargs, none: no direct tag]"),
+            Some(true)
+        );
+        assert_eq!(naming_arrow("   a1 kept as placeholder (x)."), None);
+        // Observed-annotation marks.
+        assert_eq!(
+            annotation_mark("/* OBSERVED ARG DOMAIN (compare-chain): arg1 is compared against 3 distinct small values (span 4) in the function body; x */"),
+            Some(("compare-chain", Some(1)))
+        );
+        assert_eq!(
+            annotation_mark("/* OBSERVED ARG DOMAIN (bounds-check): arg0 is unsigned bounds-checked against 9 in the function body; x */"),
+            Some(("bounds-check", Some(0)))
+        );
+        assert_eq!(
+            annotation_mark("/* DATA OBSERVED: head initial-value class zero head; x */"),
+            Some(("data", None))
+        );
+        assert_eq!(annotation_mark("/* INTERVAL: x */"), None);
+        assert_eq!(stated_int_after("MODULES 185 ROM", "MODULES "), Some(185));
+        assert_eq!(stated_int_after("185 bytes", ""), Some(185));
     }
 }
