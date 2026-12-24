@@ -376,9 +376,10 @@ fn naming_arrow(line: &str) -> Option<bool> {
     Some(tail[bracket + 2..].starts_with("varargs,"))
 }
 
-/// Observed-annotation line (cycle 320 / P156 display surface):
-/// returns (kind, arg position) with kind "compare-chain" /
-/// "bounds-check" / "data".  Placement is checked against the
+/// Observed-annotation line (cycle 320 / P156 display surface,
+/// cycle 335 / P168 negative-code): returns (kind, arg
+/// position) with kind "compare-chain" / "bounds-check" /
+/// "data" / "negcode".  Placement is checked against the
 /// declaration the line precedes (cycle 321 / P157).
 fn annotation_mark(line: &str) -> Option<(&'static str, Option<i64>)> {
     let line = line.trim();
@@ -399,6 +400,9 @@ fn annotation_mark(line: &str) -> Option<(&'static str, Option<i64>)> {
     }
     if line.starts_with("/* DATA OBSERVED:") {
         return Some(("data", None));
+    }
+    if line.starts_with("/* OBSERVED RETURN DOMAIN (negative-code):") {
+        return Some(("negcode", None));
     }
     None
 }
@@ -689,6 +693,7 @@ pub fn verify_kit(
     let mut total_arg_domain_cc = 0usize;
     let mut total_arg_domain_bnd = 0usize;
     let mut total_data_observed = 0usize;
+    let mut total_return_negcode = 0usize;
     // Residual-surface totals (cycle 321 / P157): naming-comment
     // forms, renamed-parameter arrows, GHIDRA/RETIRED lines,
     // callsite/dup-normalized sig-mark tags, annotation block
@@ -954,6 +959,10 @@ pub fn verify_kit(
                 total_arg_domain_bnd += 1;
             } else if line.starts_with("/* DATA OBSERVED:") {
                 total_data_observed += 1;
+            } else if line
+                .starts_with("/* OBSERVED RETURN DOMAIN (negative-code)")
+            {
+                total_return_negcode += 1;
             }
         }
         // Residual header-surface scan (cycle 321 / P157).
@@ -1163,15 +1172,21 @@ pub fn verify_kit(
             ));
         }
     }
-    // Observed-annotation totals (cycle 320 / AQ9 / P156):
-    // kits carrying counts.observed_annotations must carry
-    // exactly that many annotation lines; older kits without
-    // the counts object skip the check.
+    // Observed-annotation totals (cycle 320 / AQ9 / P156,
+    // cycle 335 / AR10 / P168): kits carrying
+    // counts.observed_annotations must carry exactly that
+    // many annotation lines; older kits without the counts
+    // object (or without the negative-code field) skip that
+    // part of the check.
     if let Some(oa) = counts.get("observed_annotations") {
         for (key, total) in [
             ("arg_domain_compare_chain_slots", total_arg_domain_cc),
             ("arg_domain_bounds_check_slots", total_arg_domain_bnd),
             ("data_observed_declarations", total_data_observed),
+            (
+                "return_negative_code_declarations",
+                total_return_negcode,
+            ),
         ] {
             if let Some(want) = oa.get(key).and_then(|v| v.as_i64()) {
                 if want != total as i64 {
@@ -1315,19 +1330,25 @@ pub fn verify_kit(
             ));
         }
         // Observed-annotation counts carry exactly the three
-        // mechanism keys, and a kit carrying them explains the
-        // annotations in its README (cycle 320 surface).
+        // cycle-320 mechanism keys, or those plus the
+        // cycle-335 negative-code key, and a kit carrying them
+        // explains the annotations in its README.
         if let Some(oa) = counts.get("observed_annotations") {
             let mut keys: Vec<&str> =
                 oa.fields().iter().map(|(k, _)| k.as_str()).collect();
             keys.sort();
-            if keys
-                != [
-                    "arg_domain_bounds_check_slots",
-                    "arg_domain_compare_chain_slots",
-                    "data_observed_declarations",
-                ]
-            {
+            let keys_320 = [
+                "arg_domain_bounds_check_slots",
+                "arg_domain_compare_chain_slots",
+                "data_observed_declarations",
+            ];
+            let keys_335 = [
+                "arg_domain_bounds_check_slots",
+                "arg_domain_compare_chain_slots",
+                "data_observed_declarations",
+                "return_negative_code_declarations",
+            ];
+            if keys != keys_320 && keys != keys_335 {
                 failures.push(format!(
                     "manifest counts.observed_annotations keys unexpected: {keys:?}"
                 ));
@@ -1335,6 +1356,8 @@ pub fn verify_kit(
             let readme = read_text_lossy(&kit.join("README.txt"));
             if !readme.contains("OBSERVED ARG DOMAIN")
                 || !readme.contains("DATA OBSERVED")
+                || (keys == keys_335
+                    && !readme.contains("OBSERVED RETURN DOMAIN"))
             {
                 failures.push(
                     "README.txt lacks the observed-annotation explanation the manifest counts require"
@@ -1739,12 +1762,15 @@ pub fn verify_kit(
                     }
                 }
             }
-            // Observed-annotation placement (cycle 321 / P157):
-            // an arg-domain note must sit on a function whose
-            // declared parameter at the stated position is DWORD
-            // (the 320 candidate condition), a data note on a
-            // data declaration.  The observed values themselves
-            // are image-derived and not rechecked here.
+            // Observed-annotation placement (cycle 321 / P157,
+            // cycle 335 / P168): an arg-domain note must sit on
+            // a function whose declared parameter at the stated
+            // position is DWORD (the 320 candidate condition),
+            // a data note on a data declaration, a negative-code
+            // note on a DWORD-return function (the 313/335
+            // candidate condition).  The observed values
+            // themselves are image-derived and not rechecked
+            // here.
             if let Some(marks) = annotation_maps
                 .get(&module)
                 .and_then(|m| m.get(&decl_name))
@@ -1752,6 +1778,10 @@ pub fn verify_kit(
                 for (kind, argpos) in marks {
                     let ok = if *kind == "data" {
                         data
+                    } else if *kind == "negcode" {
+                        !data
+                            && json_str(row.get("return_type"))
+                                == "DWORD"
                     } else if data {
                         false
                     } else {
@@ -4300,6 +4330,10 @@ mod tests {
         assert_eq!(
             annotation_mark("/* DATA OBSERVED: head initial-value class zero head; x */"),
             Some(("data", None))
+        );
+        assert_eq!(
+            annotation_mark("/* OBSERVED RETURN DOMAIN (negative-code): every return point x */"),
+            Some(("negcode", None))
         );
         assert_eq!(annotation_mark("/* INTERVAL: x */"), None);
         assert_eq!(stated_int_after("MODULES 185 ROM", "MODULES "), Some(185));

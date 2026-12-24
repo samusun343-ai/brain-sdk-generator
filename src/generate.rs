@@ -986,7 +986,8 @@ pub struct ResolvedExport {
     pub split_adjudicated: bool,
     pub split_sibling_guards: Vec<String>,
     /// Display-only observed-annotation comment lines
-    /// (cycle 320 / AQ9 / P156; see annotation.rs).  Filled
+    /// (cycle 320 / AQ9 / P156, cycle 335 / AR10 / P168;
+    /// see annotation.rs).  Filled
     /// by write_kit after naming/contexts; never read by any
     /// type, argc or ordinal decision.
     pub observed_annotations: Vec<String>,
@@ -7313,8 +7314,9 @@ pub fn write_kit(
             .unwrap_or(0)
     };
     let contexts = compute_module_contexts(&ai.modules, &kit_modules);
-    // Observed-only annotations (cycle 320 / AQ9 / P156):
-    // detected from image bytes plus final declared facts,
+    // Observed-only annotations (cycle 320 / AQ9 / P156,
+    // cycle 335 / AR10 / P168): detected from image bytes
+    // plus final declared facts,
     // displayed in header comments and counted in the
     // manifest.  Display only: no type, argc or ordinal
     // decision reads them (see annotation.rs).
@@ -7333,7 +7335,7 @@ pub fn write_kit(
                         .exports
                         .iter()
                         .map(|r| {
-                            let (_, _, types) =
+                            let (_, return_type, types) =
                                 crate::verify::decl_summary(
                                     &r.named_declaration,
                                 )
@@ -7355,6 +7357,7 @@ pub fn write_kit(
                                 rva: r.export.rva,
                                 forwarder: r.export.forwarder.is_some(),
                                 is_data: r.export_kind == "data",
+                                return_type,
                                 param_types: types,
                                 const_shape_pos,
                                 data_size_ub: r.data_size_ub,
@@ -7379,6 +7382,12 @@ pub fn write_kit(
                 .observed_annotations
                 .push(note.comment());
         }
+        for ((idx, ei), note) in &ann.negcode_notes {
+            let mi = kit_modules[*idx];
+            ai.modules[mi].exports[*ei]
+                .observed_annotations
+                .push(note.comment());
+        }
         Json::Obj(vec![
             (
                 "arg_domain_compare_chain_slots".into(),
@@ -7391,6 +7400,10 @@ pub fn write_kit(
             (
                 "data_observed_declarations".into(),
                 Json::int(ann.data_declarations as i64),
+            ),
+            (
+                "return_negative_code_declarations".into(),
+                Json::int(ann.negcode_declarations as i64),
             ),
         ])
     };

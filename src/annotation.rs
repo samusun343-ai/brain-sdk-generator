@@ -1,6 +1,7 @@
-//! Observed-only header annotations (cycle 320 / AQ9 / P156).
+//! Observed-only header annotations (cycle 320 / AQ9 / P156,
+//! cycle 335 / AR10 / P168).
 //!
-//! Two display-only annotation families, detected by general
+//! Three display-only annotation families, detected by general
 //! shape mechanisms over the image bytes (no function- or
 //! module-name dependence) and connected only to header
 //! comments and manifest counts.  Nothing here feeds type,
@@ -33,12 +34,28 @@
 //!   struct type is claimed.  The reference-width side is the
 //!   same evidence family as the earlier data reference
 //!   census, restated, not an independent vote.
+//! - Return negative-code (cycle 313 census definition): a
+//!   DWORD-return function whose body, under conservative CFG
+//!   constant-set abstract interpretation, returns one of a
+//!   few distinct constant values at every reachable return
+//!   point, all zero or negative with a value below -1, and
+//!   no literal-sourced return constant.  The claim is the
+//!   observation only: not a signed status-code type, no
+//!   per-value meaning, no closure over unexercised or
+//!   indirectly reached paths.  {0,1} closed sets (production
+//!   boolish coverage) and the small-enum class are not
+//!   annotated.  The return-constant shape family overlaps
+//!   production return-point tracking, so this is a
+//!   semi-circular restatement in detail, never an
+//!   independent vote.
 
 use crate::arm::{base_mnemonic, disasm_arm, Class, Insn};
 use crate::callsites::module_inputs;
 use crate::pdata::parse_pdata;
 use crate::pe::PEFile;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{
+    BTreeMap, BTreeSet, HashMap, HashSet, VecDeque,
+};
 
 /// One export as the annotation scan sees it.  All fields are
 /// final kit facts (declared parameter types after naming and
@@ -51,6 +68,8 @@ pub struct ExportInput {
     pub rva: u32,
     pub forwarder: bool,
     pub is_data: bool,
+    /// Final declared return type (named declaration).
+    pub return_type: String,
     pub param_types: Vec<String>,
     /// Positions carrying a const-shape evidence tag.
     pub const_shape_pos: HashSet<usize>,
@@ -114,22 +133,40 @@ impl DataObservedNote {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NegCodeNote {
+    /// Distinct constant values observed at return points.
+    pub distinct: usize,
+}
+
+impl NegCodeNote {
+    pub fn comment(&self) -> String {
+        format!(
+            "/* OBSERVED RETURN DOMAIN (negative-code): every return point of the analyzed function body returns one of {} distinct constant values, all zero or negative (including a value below -1), under a conservative constant-set analysis of the body; observation only -- this is not a signed status-code type claim, the meaning of each value is not claimed, unexercised or indirectly reached paths are not covered, literal-pool-sourced constants are excluded, and the declared DWORD return type is unchanged. */",
+            self.distinct
+        )
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Annotations {
     /// (module input index, export index) -> notes, pos order.
     pub arg_notes: HashMap<(usize, usize), Vec<ArgDomainNote>>,
     pub data_notes: HashMap<(usize, usize), DataObservedNote>,
+    pub negcode_notes: HashMap<(usize, usize), NegCodeNote>,
     pub compare_chain_slots: usize,
     pub bounds_check_slots: usize,
     pub data_declarations: usize,
+    pub negcode_declarations: usize,
 }
 
-/// Run both annotation scans over the kit modules.  Pure
+/// Run all annotation scans over the kit modules.  Pure
 /// function of the module bytes and the supplied final facts.
 pub fn compute_annotations(modules: &[ModuleInput]) -> Annotations {
     let mut out = Annotations::default();
     scan_arg_domains(modules, &mut out);
     scan_data_observed(modules, &mut out);
+    scan_return_negcode(modules, &mut out);
     out
 }
 
@@ -1394,6 +1431,823 @@ fn scan_data_observed(modules: &[ModuleInput], out: &mut Annotations) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Return negative-code scan (cycle 313 definition, cycle 335 /
+// AR10 / P168 connection)
+//
+// The abstract interpretation below is the cycle-313 census
+// definition ported unchanged as a general mechanism (only
+// identifier prefixes differ): per-register constant sets
+// (cap 16, literal-provenance flag), conditional writes with
+// flag-epoch complement completion, conservative exit
+// exclusion.  The annotation target is the 313 primary
+// candidate: a DWORD-return function whose body is closed
+// (every reachable return point constant, no tail/indirect/
+// falloff exit), classified negative-code (maximum <= 0,
+// minimum <= -2, after the single/{0,1}/small-enum classes
+// take priority), with no literal-sourced return constant.
+// {0,1} closed sets and the small-enum class are not
+// annotated here.  Observation only: not a signed
+// status-code type claim, no per-value meaning, no closure
+// claim over unexercised or indirectly reached paths, and
+// the declared DWORD return type is unchanged.
+// ---------------------------------------------------------------------------
+
+const NEG_CAP: usize = 16;
+
+#[derive(Clone, PartialEq, Debug)]
+enum NegAbs {
+    Bottom,
+    Set(BTreeSet<i32>, bool), // values, literal-sourced
+    Cond(BTreeSet<i32>, bool, u8, u32), // values, literal, cond, flag epoch
+    Unknown,
+}
+
+fn neg_complement(c: u8) -> Option<u8> {
+    Some(match c {
+        0 => 1,
+        1 => 0,
+        2 => 3,
+        3 => 2,
+        4 => 5,
+        5 => 4,
+        6 => 7,
+        7 => 6,
+        8 => 9,
+        9 => 8,
+        10 => 11,
+        11 => 10,
+        12 => 13,
+        13 => 12,
+        _ => return None,
+    })
+}
+
+fn neg_union_cap(a: &BTreeSet<i32>, b: &BTreeSet<i32>) -> Option<BTreeSet<i32>> {
+    let u: BTreeSet<i32> = a.union(b).copied().collect();
+    if u.len() > NEG_CAP {
+        None
+    } else {
+        Some(u)
+    }
+}
+
+fn neg_join(a: &NegAbs, b: &NegAbs) -> NegAbs {
+    use NegAbs::*;
+    match (a, b) {
+        (Bottom, x) | (x, Bottom) => x.clone(),
+        (Unknown, _) | (_, Unknown) => Unknown,
+        (Set(s1, l1), Set(s2, l2)) => match neg_union_cap(s1, s2) {
+            Some(u) => Set(u, *l1 || *l2),
+            None => Unknown,
+        },
+        (Cond(s1, l1, c1, e1), Cond(s2, l2, c2, e2)) => {
+            if c1 == c2 && e1 == e2 {
+                match neg_union_cap(s1, s2) {
+                    Some(u) => Cond(u, *l1 || *l2, *c1, *e1),
+                    None => Unknown,
+                }
+            } else {
+                Unknown
+            }
+        }
+        _ => Unknown,
+    }
+}
+
+/// Conditional write of `val` over `old` under cond/epoch.
+fn neg_cond_write(old: &NegAbs, val: &NegAbs, cond: u8, epoch: Option<u32>) -> NegAbs {
+    use NegAbs::*;
+    match (old, val) {
+        (_, Unknown) => Unknown,
+        (Set(..), Set(..)) => neg_join(old, val),
+        (Unknown, Set(v, l)) | (Bottom, Set(v, l)) => match epoch {
+            Some(e) => Cond(v.clone(), *l, cond, e),
+            None => Unknown,
+        },
+        (Cond(s1, l1, c1, e1), Set(v, l)) => {
+            if Some(*e1) != epoch {
+                Unknown
+            } else if *c1 == cond {
+                match neg_union_cap(s1, v) {
+                    Some(u) => Cond(u, *l1 || *l, cond, *e1),
+                    None => Unknown,
+                }
+            } else if neg_complement(cond) == Some(*c1) {
+                match neg_union_cap(s1, v) {
+                    Some(u) => Set(u, *l1 || *l),
+                    None => Unknown,
+                }
+            } else {
+                Unknown
+            }
+        }
+        _ => Unknown,
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct NegState {
+    regs: [NegAbs; 16],
+    epoch: Option<u32>,
+}
+
+impl NegState {
+    fn entry() -> NegState {
+        NegState {
+            regs: std::array::from_fn(|_| NegAbs::Unknown),
+            epoch: Some(0),
+        }
+    }
+    fn neg_join(&self, other: &NegState) -> NegState {
+        NegState {
+            regs: std::array::from_fn(|i| neg_join(&self.regs[i], &other.regs[i])),
+            epoch: if self.epoch == other.epoch {
+                self.epoch
+            } else {
+                None
+            },
+        }
+    }
+    fn write(&mut self, rd: u8, val: NegAbs, cond: u8) {
+        if rd >= 16 {
+            return;
+        }
+        if cond == 14 {
+            self.regs[rd as usize] = val;
+        } else {
+            let old = self.regs[rd as usize].clone();
+            self.regs[rd as usize] = neg_cond_write(&old, &val, cond, self.epoch);
+        }
+    }
+    fn clobber_call(&mut self, cond: u8) {
+        for r in [0u8, 1, 2, 3, 12, 14] {
+            self.write(r, NegAbs::Unknown, cond);
+        }
+        self.bump_epoch();
+    }
+    fn bump_epoch(&mut self) {
+        if let Some(e) = self.epoch {
+            self.epoch = if e > 100_000 { None } else { Some(e + 1) };
+        }
+    }
+}
+
+fn neg_map_set(a: &NegAbs, f: impl Fn(i32) -> i32) -> NegAbs {
+    match a {
+        NegAbs::Set(s, l) => NegAbs::Set(s.iter().map(|v| f(*v)).collect(), *l),
+        NegAbs::Cond(s, l, c, e) => {
+            NegAbs::Cond(s.iter().map(|v| f(*v)).collect(), *l, *c, *e)
+        }
+        _ => NegAbs::Unknown,
+    }
+}
+
+fn neg_shift_val(v: i32, ty: u8, amt: u8) -> Option<i32> {
+    let u = v as u32;
+    Some(match (ty, amt) {
+        (0, a) => (u << a) as i32,
+        (1, 0) => 0,
+        (1, a) => (u >> a) as i32,
+        (2, 0) => if v < 0 { -1 } else { 0 },
+        (2, a) => v >> a,
+        (3, 0) => return None, // rrx: carry unknown
+        (3, a) => u.rotate_right(a as u32) as i32,
+        _ => return None,
+    })
+}
+
+/// Operand2 register value with immediate shift applied.
+fn neg_shifted(state: &NegState, ins: &Insn) -> NegAbs {
+    let rm = match ins.rm {
+        Some(r) => r,
+        None => return NegAbs::Unknown,
+    };
+    if ins.rs.is_some() {
+        return NegAbs::Unknown;
+    }
+    let ty = ins.shift_type.unwrap_or(0);
+    let amt = ins.shift_imm.unwrap_or(0);
+    if ty == 0 && amt == 0 {
+        return state.regs[rm as usize].clone();
+    }
+    let src = &state.regs[rm as usize];
+    match src {
+        NegAbs::Set(s, l) => {
+            let mut out = BTreeSet::new();
+            for v in s {
+                match neg_shift_val(*v, ty, amt) {
+                    Some(x) => {
+                        out.insert(x);
+                    }
+                    None => return NegAbs::Unknown,
+                }
+            }
+            NegAbs::Set(out, *l)
+        }
+        NegAbs::Cond(s, l, c, e) => {
+            let mut out = BTreeSet::new();
+            for v in s {
+                match neg_shift_val(*v, ty, amt) {
+                    Some(x) => {
+                        out.insert(x);
+                    }
+                    None => return NegAbs::Unknown,
+                }
+            }
+            NegAbs::Cond(out, *l, *c, *e)
+        }
+        _ => NegAbs::Unknown,
+    }
+}
+
+fn neg_dp_result(state: &NegState, ins: &Insn) -> NegAbs {
+    let opcode = (ins.word >> 21) & 0xF;
+    let base = base_mnemonic(&ins.mnemonic);
+    if ins.mnemonic.starts_with("movw") {
+        return match ins.imm {
+            Some(i) => NegAbs::Set([i as i32].into_iter().collect(), false),
+            None => NegAbs::Unknown,
+        };
+    }
+    if ins.mnemonic.starts_with("movt") {
+        let rd = ins.rd.unwrap_or(15);
+        let hi = match ins.imm {
+            Some(i) => (i as u32) << 16,
+            None => return NegAbs::Unknown,
+        };
+        return neg_map_set(&state.regs[rd as usize], |v| {
+            ((v as u32 & 0xFFFF) | hi) as i32
+        });
+    }
+    let _ = base;
+    if let Some(imm) = ins.imm {
+        let k = imm as u32 as i32;
+        match opcode {
+            13 => return NegAbs::Set([k].into_iter().collect(), false), // mov
+            15 => return NegAbs::Set([!k].into_iter().collect(), false), // mvn
+            _ => {}
+        }
+        let rn = ins.rn.unwrap_or(15);
+        if rn == 15 {
+            // adr-like: pc-relative address constant, literal-flagged
+            let pc = ins.addr.wrapping_add(8) as i32;
+            let v = match opcode {
+                4 => pc.wrapping_add(k),
+                2 => pc.wrapping_sub(k),
+                _ => return NegAbs::Unknown,
+            };
+            return NegAbs::Set([v].into_iter().collect(), true);
+        }
+        if matches!(opcode, 5 | 6 | 7) {
+            return NegAbs::Unknown; // adc/sbc/rsc: carry unknown
+        }
+        let src = state.regs[rn as usize].clone();
+        return neg_map_set(&src, |v| match opcode {
+            0 => v & k,
+            1 => v ^ k,
+            2 => v.wrapping_sub(k),
+            3 => k.wrapping_sub(v),
+            4 => v.wrapping_add(k),
+            12 => v | k,
+            14 => v & !k,
+            _ => v,
+        });
+    }
+    // register operand2
+    let op2 = neg_shifted(state, ins);
+    match opcode {
+        13 => op2,
+        15 => neg_map_set(&op2, |v| !v),
+        0 | 1 | 2 | 3 | 4 | 12 | 14 => {
+            let rn = ins.rn.unwrap_or(15);
+            if rn == 15 {
+                return NegAbs::Unknown;
+            }
+            let a = &state.regs[rn as usize];
+            match (a, &op2) {
+                (NegAbs::Set(s1, l1), NegAbs::Set(s2, l2)) => {
+                    if s1.len() * s2.len() > NEG_CAP * NEG_CAP {
+                        return NegAbs::Unknown;
+                    }
+                    let mut out = BTreeSet::new();
+                    for x in s1 {
+                        for y in s2 {
+                            out.insert(match opcode {
+                                0 => x & y,
+                                1 => x ^ y,
+                                2 => x.wrapping_sub(*y),
+                                3 => y.wrapping_sub(*x),
+                                4 => x.wrapping_add(*y),
+                                12 => x | y,
+                                _ => x & !y,
+                            });
+                            if out.len() > NEG_CAP {
+                                return NegAbs::Unknown;
+                            }
+                        }
+                    }
+                    NegAbs::Set(out, *l1 || *l2)
+                }
+                _ => NegAbs::Unknown,
+            }
+        }
+        _ => NegAbs::Unknown,
+    }
+}
+
+#[allow(dead_code)]
+struct NegBodyResult {
+    returns: Vec<NegAbs>, // resolved r0 at each reachable return point
+    tail_exit: bool,
+    indirect_exit: bool,
+    falloff_exit: bool,
+    reachable: usize,
+}
+
+fn neg_analyze_body(
+    insns: &[Insn],
+    base_va: u32,
+    read_word: &dyn Fn(u32) -> Option<u32>,
+) -> NegBodyResult {
+    let n = insns.len();
+    let mut states: Vec<Option<NegState>> = vec![None; n];
+    if n == 0 {
+        return NegBodyResult {
+            returns: vec![],
+            tail_exit: false,
+            indirect_exit: false,
+            falloff_exit: true,
+            reachable: 0,
+        };
+    }
+    states[0] = Some(NegState::entry());
+    let mut work: VecDeque<usize> = VecDeque::from([0]);
+    let mut inq = vec![false; n];
+    inq[0] = true;
+    let end_va = base_va.wrapping_add((n * 4) as u32);
+    let target_idx = |va: u32| -> Option<usize> {
+        if va >= base_va && va < end_va && (va - base_va) % 4 == 0 {
+            Some(((va - base_va) / 4) as usize)
+        } else {
+            None
+        }
+    };
+    let mut iters = 0usize;
+    while let Some(i) = work.pop_front() {
+        inq[i] = false;
+        iters += 1;
+        if iters > 2_000_000 {
+            break;
+        }
+        let st = match &states[i] {
+            Some(s) => s.clone(),
+            None => continue,
+        };
+        let ins = &insns[i];
+        let base = base_mnemonic(&ins.mnemonic);
+        let cond = ins.cond;
+        let mut succ: Vec<(usize, NegState)> = Vec::new();
+        let fall = |succ: &mut Vec<(usize, NegState)>, s: NegState| {
+            if i + 1 < n {
+                succ.push((i + 1, s));
+            }
+        };
+        match ins.class {
+            Class::Branch => {
+                if base == "b" {
+                    if let Some(t) = ins.branch_target.and_then(target_idx) {
+                        succ.push((t, st.clone()));
+                    }
+                    if cond != 14 {
+                        fall(&mut succ, st.clone());
+                    }
+                } else {
+                    // bl / blx immediate: call
+                    let mut s = st.clone();
+                    s.clobber_call(cond);
+                    fall(&mut succ, s);
+                }
+            }
+            Class::BranchExchange => {
+                if base == "blx" {
+                    let mut s = st.clone();
+                    s.clobber_call(cond);
+                    fall(&mut succ, s);
+                } else if ins.rm == Some(14) {
+                    // bx lr: return
+                    if cond != 14 {
+                        fall(&mut succ, st.clone());
+                    }
+                } else {
+                    // bx reg: indirect exit
+                    if cond != 14 {
+                        fall(&mut succ, st.clone());
+                    }
+                }
+            }
+            Class::DataProc => {
+                let opcode = (ins.word >> 21) & 0xF;
+                let test_op = (8..=11).contains(&opcode)
+                    && !ins.mnemonic.starts_with("movw")
+                    && !ins.mnemonic.starts_with("movt");
+                let rd = ins.rd.unwrap_or(15);
+                if test_op {
+                    let mut s = st.clone();
+                    s.bump_epoch();
+                    fall(&mut succ, s);
+                } else if rd == 15 {
+                    // pc write: return (mov pc,lr) or indirect
+                    if cond != 14 {
+                        fall(&mut succ, st.clone());
+                    }
+                } else {
+                    let val = neg_dp_result(&st, ins);
+                    let mut s = st.clone();
+                    s.write(rd, val, cond);
+                    if ins.sets_flags {
+                        s.bump_epoch();
+                    }
+                    fall(&mut succ, s);
+                }
+            }
+            Class::LoadStore => {
+                let rd = ins.rd.unwrap_or(15);
+                let rn = ins.rn.unwrap_or(15);
+                if ins.is_load && rd == 15 {
+                    // ldr pc,...: return or indirect exit
+                    if cond != 14 {
+                        fall(&mut succ, st.clone());
+                    }
+                } else {
+                    let mut s = st.clone();
+                    if base.starts_with("swp")
+                        || ins.mnemonic.starts_with("strex")
+                    {
+                        s.write(rd, NegAbs::Unknown, cond);
+                    }
+                    if ins.is_load {
+                        let val = if base == "ldr"
+                            && rn == 15
+                            && ins.pre_index
+                            && !ins.byte
+                            && ins.rm.is_none()
+                        {
+                            match ins.imm.and_then(|off| {
+                                read_word(
+                                    ins.addr
+                                        .wrapping_add(8)
+                                        .wrapping_add(off as u32),
+                                )
+                            }) {
+                                Some(w) => NegAbs::Set(
+                                    [w as i32].into_iter().collect(),
+                                    true,
+                                ),
+                                None => NegAbs::Unknown,
+                            }
+                        } else {
+                            NegAbs::Unknown
+                        };
+                        s.write(rd, val, cond);
+                        if (ins.mnemonic.starts_with("ldrd")
+                            || ins.mnemonic.starts_with("ldrexd"))
+                            && rd < 15
+                        {
+                            s.write(rd + 1, NegAbs::Unknown, cond);
+                        }
+                    }
+                    if (ins.writeback || !ins.pre_index) && rn != 15 {
+                        if !(ins.is_load && rn == rd) {
+                            s.write(rn, NegAbs::Unknown, cond);
+                        }
+                    }
+                    fall(&mut succ, s);
+                }
+            }
+            Class::LoadStoreMulti => {
+                if ins.is_load && ins.reglist & (1 << 15) != 0 {
+                    if cond != 14 {
+                        fall(&mut succ, st.clone());
+                    }
+                } else {
+                    let mut s = st.clone();
+                    if ins.is_load {
+                        for r in 0..15u8 {
+                            if ins.reglist & (1 << r) != 0 {
+                                s.write(r, NegAbs::Unknown, cond);
+                            }
+                        }
+                    }
+                    if ins.writeback {
+                        if let Some(rn) = ins.rn {
+                            if rn != 15 {
+                                s.write(rn, NegAbs::Unknown, cond);
+                            }
+                        }
+                    }
+                    fall(&mut succ, s);
+                }
+            }
+            Class::Multiply => {
+                let mut s = st.clone();
+                if let Some(rd) = ins.rd {
+                    if rd != 15 {
+                        s.write(rd, NegAbs::Unknown, cond);
+                    }
+                }
+                if ["umull", "smull", "umlal", "smlal"]
+                    .iter()
+                    .any(|p| ins.mnemonic.starts_with(p))
+                {
+                    if let Some(rn) = ins.rn {
+                        if rn != 15 {
+                            s.write(rn, NegAbs::Unknown, cond);
+                        }
+                    }
+                }
+                if ins.sets_flags {
+                    s.bump_epoch();
+                }
+                fall(&mut succ, s);
+            }
+            Class::Svc => {
+                let mut s = st.clone();
+                s.clobber_call(cond);
+                fall(&mut succ, s);
+            }
+            Class::Misc | Class::Coproc => {
+                let mut s = st.clone();
+                if let Some(rd) = ins.rd {
+                    if rd != 15 {
+                        s.write(rd, NegAbs::Unknown, cond);
+                    }
+                }
+                if ins.mnemonic.starts_with("msr") || ins.rd == Some(15) {
+                    s.bump_epoch(); // may write APSR flags
+                }
+                fall(&mut succ, s);
+            }
+            Class::Unknown => {
+                // reachable data/unknown word: conservative
+                let mut s = st.clone();
+                for r in 0..15u8 {
+                    s.write(r, NegAbs::Unknown, cond);
+                }
+                s.bump_epoch();
+                fall(&mut succ, s);
+            }
+        }
+        for (j, s) in succ {
+            let merged = match &states[j] {
+                None => s,
+                Some(old) => old.neg_join(&s),
+            };
+            if states[j].as_ref() != Some(&merged) {
+                states[j] = Some(merged);
+                if !inq[j] {
+                    work.push_back(j);
+                    inq[j] = true;
+                }
+            }
+        }
+    }
+
+    // classify exits / returns from final reachable states
+    let mut res = NegBodyResult {
+        returns: vec![],
+        tail_exit: false,
+        indirect_exit: false,
+        falloff_exit: false,
+        reachable: 0,
+    };
+    for (i, ins) in insns.iter().enumerate() {
+        let st = match &states[i] {
+            Some(s) => s,
+            None => continue,
+        };
+        res.reachable += 1;
+        let base = base_mnemonic(&ins.mnemonic);
+        let cond = ins.cond;
+        let resolve_r0 = |st: &NegState, cond: u8, r0_loaded: bool| -> NegAbs {
+            if r0_loaded {
+                return NegAbs::Unknown;
+            }
+            match &st.regs[0] {
+                NegAbs::Set(..) => st.regs[0].clone(),
+                NegAbs::Cond(v, l, c, e) => {
+                    if cond == *c && st.epoch == Some(*e) {
+                        NegAbs::Set(v.clone(), *l)
+                    } else {
+                        NegAbs::Unknown
+                    }
+                }
+                _ => NegAbs::Unknown,
+            }
+        };
+        let falls_off = i + 1 >= n;
+        match ins.class {
+            Class::Branch => {
+                if base == "b" {
+                    let inside = ins.branch_target.and_then(target_idx).is_some();
+                    if !inside {
+                        res.tail_exit = true;
+                    }
+                    if cond != 14 && falls_off {
+                        res.falloff_exit = true;
+                    }
+                } else if falls_off {
+                    res.falloff_exit = true;
+                }
+            }
+            Class::BranchExchange => {
+                if base == "blx" {
+                    if falls_off {
+                        res.falloff_exit = true;
+                    }
+                } else if ins.rm == Some(14) {
+                    res.returns.push(resolve_r0(st, cond, false));
+                    if cond != 14 && falls_off {
+                        res.falloff_exit = true;
+                    }
+                } else {
+                    res.indirect_exit = true;
+                    if cond != 14 && falls_off {
+                        res.falloff_exit = true;
+                    }
+                }
+            }
+            Class::DataProc => {
+                let opcode = (ins.word >> 21) & 0xF;
+                let test_op = (8..=11).contains(&opcode);
+                if !test_op && ins.rd == Some(15) {
+                    if opcode == 13 && ins.rm == Some(14) && ins.imm.is_none() {
+                        res.returns.push(resolve_r0(st, cond, false));
+                    } else {
+                        res.indirect_exit = true;
+                    }
+                    if cond != 14 && falls_off {
+                        res.falloff_exit = true;
+                    }
+                } else if falls_off {
+                    res.falloff_exit = true;
+                }
+            }
+            Class::LoadStore => {
+                if ins.is_load && ins.rd == Some(15) {
+                    if ins.rn == Some(13) {
+                        res.returns.push(resolve_r0(st, cond, false));
+                    } else {
+                        res.indirect_exit = true;
+                    }
+                    if cond != 14 && falls_off {
+                        res.falloff_exit = true;
+                    }
+                } else if falls_off {
+                    res.falloff_exit = true;
+                }
+            }
+            Class::LoadStoreMulti => {
+                if ins.is_load && ins.reglist & (1 << 15) != 0 {
+                    let r0_loaded = ins.reglist & 1 != 0;
+                    res.returns.push(resolve_r0(st, cond, r0_loaded));
+                    if cond != 14 && falls_off {
+                        res.falloff_exit = true;
+                    }
+                } else if falls_off {
+                    res.falloff_exit = true;
+                }
+            }
+            _ => {
+                if falls_off {
+                    res.falloff_exit = true;
+                }
+            }
+        }
+    }
+    res
+}
+
+/// Distinct constant count when the body is a primary
+/// negative-code candidate (closed, negative-code class,
+/// no literal provenance), else None.  Classification order
+/// is the cycle-313 definition: single, {0,1}, small-enum
+/// (3+ values in [-1, 64]) take priority over negative-code.
+fn negcode_distinct(
+    insns: &[Insn],
+    base_va: u32,
+    read_word: &dyn Fn(u32) -> Option<u32>,
+) -> Option<usize> {
+    let res = neg_analyze_body(insns, base_va, read_word);
+    let exit_incomplete =
+        res.tail_exit || res.indirect_exit || res.falloff_exit;
+    let nret = res.returns.len();
+    let mut all_vals: BTreeSet<i32> = BTreeSet::new();
+    let mut literal = false;
+    let mut nconst = 0usize;
+    for r in &res.returns {
+        if let NegAbs::Set(s, l) = r {
+            nconst += 1;
+            literal = literal || *l;
+            all_vals.extend(s.iter().copied());
+        }
+    }
+    let closed = nret >= 1 && nconst == nret && !exit_incomplete;
+    if !closed || literal {
+        return None;
+    }
+    let sz = all_vals.len();
+    let mn = *all_vals.iter().next()?;
+    let mx = *all_vals.iter().next_back()?;
+    if sz == 1 {
+        return None; // single constant
+    }
+    if all_vals.iter().all(|v| *v == 0 || *v == 1) {
+        return None; // {0,1}: production boolish coverage
+    }
+    if sz >= 3 && mn >= -1 && mx <= 64 {
+        return None; // small-enum class (313 gate unmet)
+    }
+    if mx <= 0 && mn <= -2 {
+        return Some(sz);
+    }
+    None
+}
+
+fn scan_return_negcode(modules: &[ModuleInput], out: &mut Annotations) {
+    for (mi, m) in modules.iter().enumerate() {
+        let (_exports_by_rva, func_starts, _iat) =
+            module_inputs(m.pe, m.bytes);
+        let pdata = parse_pdata(m.pe, m.bytes);
+        let starts: Vec<i64> = func_starts.iter().copied().collect();
+        // Body analysis shared per start RVA within the module.
+        let mut cache: HashMap<u32, Option<usize>> = HashMap::new();
+        for (ei, e) in m.exports.iter().enumerate() {
+            if e.forwarder || e.is_data || e.return_type != "DWORD" {
+                continue;
+            }
+            let start = (e.rva & !1) as i64;
+            let start_u = start as u32;
+            let distinct = match cache.get(&start_u) {
+                Some(d) => *d,
+                None => {
+                    let pos =
+                        starts.partition_point(|&s| s <= start);
+                    let next = starts
+                        .get(pos)
+                        .copied()
+                        .unwrap_or(start + 8192);
+                    let (end, is_thumb) = pdata.scan_bounds(
+                        start_u,
+                        next.max(start + 4) as u32,
+                    );
+                    let d = if is_thumb {
+                        None
+                    } else {
+                        let size = ((end as i64 - start).min(8192))
+                            .max(0) as usize;
+                        match m.pe.rva_to_offset(start_u) {
+                            Some(off) if off < m.bytes.len() => {
+                                let code = &m.bytes
+                                    [off..(off + size).min(m.bytes.len())];
+                                let base_va = m
+                                    .pe
+                                    .image_base
+                                    .wrapping_add(start_u);
+                                let insns = disasm_arm(code, base_va);
+                                let image_base = m.pe.image_base;
+                                let pe = m.pe;
+                                let bytes = m.bytes;
+                                let read_word =
+                                    |va: u32| -> Option<u32> {
+                                        let rva = va
+                                            .wrapping_sub(image_base);
+                                        let o = pe.rva_to_offset(rva)?;
+                                        let b = bytes.get(o..o + 4)?;
+                                        Some(u32::from_le_bytes([
+                                            b[0], b[1], b[2], b[3],
+                                        ]))
+                                    };
+                                negcode_distinct(
+                                    &insns, base_va, &read_word,
+                                )
+                            }
+                            _ => None,
+                        }
+                    };
+                    cache.insert(start_u, d);
+                    d
+                }
+            };
+            if let Some(distinct) = distinct {
+                out.negcode_notes
+                    .insert((mi, ei), NegCodeNote { distinct });
+                out.negcode_declarations += 1;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1546,5 +2400,41 @@ mod tests {
         .comment();
         assert!(dn.contains("region property"));
         assert!(dn.contains("no scalar/array/struct type is claimed"));
+    }
+
+    #[test]
+    fn return_negcode_shapes() {
+        let no_word = |_va: u32| -> Option<u32> { None };
+        // cmp r0,#0; moveq r0,#0; movne r0,#-2 (mvn #1); bx lr
+        let body = insns(&[
+            0xE350_0000, 0x03A0_0000, 0x13E0_0001, 0xE12F_FF1E,
+        ]);
+        assert_eq!(negcode_distinct(&body, 0x1000, &no_word), Some(2));
+        // {0,1} closed set: production boolish coverage, no note.
+        let body = insns(&[
+            0xE350_0000, 0x03A0_0000, 0x13A0_0001, 0xE12F_FF1E,
+        ]);
+        assert_eq!(negcode_distinct(&body, 0x1000, &no_word), None);
+        // Single constant return: no note.
+        let body = insns(&[0xE3E0_0001, 0xE12F_FF1E]);
+        assert_eq!(negcode_distinct(&body, 0x1000, &no_word), None);
+        // Literal-pool-sourced negative value: excluded.
+        // cmp r0,#0; moveq r0,#0; ldrne r0,[pc,#0]; bx lr
+        let body = insns(&[
+            0xE350_0000, 0x03A0_0000, 0x159F_0000, 0xE12F_FF1E,
+        ]);
+        let neg_word = |_va: u32| -> Option<u32> {
+            Some((-5i32) as u32)
+        };
+        assert_eq!(negcode_distinct(&body, 0x1000, &neg_word), None);
+        // Indirect exit (bx r1): not closed, no note.
+        let body = insns(&[
+            0xE350_0000, 0x03A0_0000, 0x13E0_0001, 0xE12F_FF11,
+        ]);
+        assert_eq!(negcode_distinct(&body, 0x1000, &no_word), None);
+        // Wording is observation only.
+        let note = NegCodeNote { distinct: 3 }.comment();
+        assert!(note.contains("not a signed status-code type claim"));
+        assert!(note.contains("declared DWORD return type is unchanged"));
     }
 }

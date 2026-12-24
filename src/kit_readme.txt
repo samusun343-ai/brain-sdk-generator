@@ -335,7 +335,17 @@ small-number head word, pointer/string head shapes) and
 its observed reference shape in this image: the initial
 bytes are a region property (a zero/small-value area),
 runtime writes may change the value, and no
-scalar/array/struct type is claimed.  Both are counted
+scalar/array/struct type is claimed.
+OBSERVED RETURN DOMAIN (negative-code) marks a
+DWORD-return function
+whose body returns one of a few distinct constant values
+at every analyzed return point, all zero or negative
+(including a value below -1), under a conservative
+constant-set analysis: an observation only, not a signed
+status-code type claim, with no per-value meaning, no
+coverage of unexercised or indirectly reached paths,
+literal-pool-sourced constants excluded, and the declared
+DWORD return type unchanged.  All three are counted
 in manifest.json counts.observed_annotations.  The .def files carry
 names and ordinals only; signature and confidence
 annotation lives in the module headers and manifest.json.
