@@ -60,6 +60,7 @@ pub mod naming;
 pub mod provenance;
 pub mod detect;
 pub mod generate;
+pub mod annotation;
 pub mod verify;
 pub mod pelink;
 pub mod sha256;

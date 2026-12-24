@@ -581,6 +581,9 @@ pub fn verify_kit(
     let mut total_data_size_notes = 0usize;
     let mut total_forwarder_notes = 0usize;
     let mut total_interval_marks = 0usize;
+    let mut total_arg_domain_cc = 0usize;
+    let mut total_arg_domain_bnd = 0usize;
+    let mut total_data_observed = 0usize;
     let mut new_names: HashMap<String, HashSet<String>> = HashMap::new();
     for module in &modules {
         let name = json_str(module.get("name"));
@@ -760,6 +763,16 @@ pub fn verify_kit(
                 total_data_size_notes += 1;
             } else if line.starts_with("/* FORWARDER") {
                 total_forwarder_notes += 1;
+            } else if line
+                .starts_with("/* OBSERVED ARG DOMAIN (compare-chain)")
+            {
+                total_arg_domain_cc += 1;
+            } else if line
+                .starts_with("/* OBSERVED ARG DOMAIN (bounds-check)")
+            {
+                total_arg_domain_bnd += 1;
+            } else if line.starts_with("/* DATA OBSERVED:") {
+                total_data_observed += 1;
             }
         }
         let naming_blocks = hdr_text.matches("/* NAMING-GENERATED").count()
@@ -894,6 +907,25 @@ pub fn verify_kit(
             failures.push(format!(
                 "manifest counts.data_exports {want} != DATA SIZE comments {total_data_size_notes}"
             ));
+        }
+    }
+    // Observed-annotation totals (cycle 320 / AQ9 / P156):
+    // kits carrying counts.observed_annotations must carry
+    // exactly that many annotation lines; older kits without
+    // the counts object skip the check.
+    if let Some(oa) = counts.get("observed_annotations") {
+        for (key, total) in [
+            ("arg_domain_compare_chain_slots", total_arg_domain_cc),
+            ("arg_domain_bounds_check_slots", total_arg_domain_bnd),
+            ("data_observed_declarations", total_data_observed),
+        ] {
+            if let Some(want) = oa.get(key).and_then(|v| v.as_i64()) {
+                if want != total as i64 {
+                    failures.push(format!(
+                        "manifest counts.observed_annotations.{key} {want} != annotation comments {total}"
+                    ));
+                }
+            }
         }
     }
     if let Some(want) = counts

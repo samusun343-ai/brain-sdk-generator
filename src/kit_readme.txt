@@ -322,7 +322,21 @@ export classified as data, declared as an untyped byte
 array, and DATA SIZE gives its exact size or an upper
 bound whose basis is named (sizeof must not be trusted
 for the upper-bound form); FORWARDER names the module
-and export the PE forwards to.  The .def files carry
+and export the PE forwards to.  OBSERVED ARG DOMAIN marks
+a generic DWORD argument the function body compares
+against a few distinct small values (compare-chain) or
+unsigned bounds-checks against a small bound
+(bounds-check): an observation only, not a closed value
+set and not an enum/flags/count claim, with
+protocol-dispatch shapes not separated and the declared
+DWORD type unchanged.  DATA OBSERVED gives a data
+export's head initial-value class (zero head,
+small-number head word, pointer/string head shapes) and
+its observed reference shape in this image: the initial
+bytes are a region property (a zero/small-value area),
+runtime writes may change the value, and no
+scalar/array/struct type is claimed.  Both are counted
+in manifest.json counts.observed_annotations.  The .def files carry
 names and ordinals only; signature and confidence
 annotation lives in the module headers and manifest.json.
 

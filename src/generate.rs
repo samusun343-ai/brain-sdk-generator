@@ -985,6 +985,11 @@ pub struct ResolvedExport {
     pub naming_status: String,
     pub split_adjudicated: bool,
     pub split_sibling_guards: Vec<String>,
+    /// Display-only observed-annotation comment lines
+    /// (cycle 320 / AQ9 / P156; see annotation.rs).  Filled
+    /// by write_kit after naming/contexts; never read by any
+    /// type, argc or ordinal decision.
+    pub observed_annotations: Vec<String>,
 }
 
 impl ResolvedExport {
@@ -1015,6 +1020,7 @@ impl ResolvedExport {
             naming_status: String::new(),
             split_adjudicated: false,
             split_sibling_guards: Vec::new(),
+            observed_annotations: Vec::new(),
         }
     }
 }
@@ -5892,6 +5898,9 @@ fn header_comment(rexp: &ResolvedExport) -> String {
             ));
         }
     }
+    for note in &rexp.observed_annotations {
+        lines.push(note.clone());
+    }
     if !rexp.ghidra_prototype.is_empty() {
         let proto = rexp.ghidra_prototype.replace("*/", "* /");
         if rexp.sig_evidence.iter().any(|e| e == "ghidra:disagree") {
@@ -7304,6 +7313,87 @@ pub fn write_kit(
             .unwrap_or(0)
     };
     let contexts = compute_module_contexts(&ai.modules, &kit_modules);
+    // Observed-only annotations (cycle 320 / AQ9 / P156):
+    // detected from image bytes plus final declared facts,
+    // displayed in header comments and counted in the
+    // manifest.  Display only: no type, argc or ordinal
+    // decision reads them (see annotation.rs).
+    let annotation_counts = {
+        let inputs: Vec<crate::annotation::ModuleInput> = kit_modules
+            .iter()
+            .zip(contexts.iter())
+            .map(|(mi, ctx)| {
+                let km = &ai.modules[*mi];
+                crate::annotation::ModuleInput {
+                    name: &km.name,
+                    pe: &km.pe,
+                    bytes: &km.pe_bytes,
+                    stream_driver: ctx.stream_driver.is_some(),
+                    exports: km
+                        .exports
+                        .iter()
+                        .map(|r| {
+                            let (_, _, types) =
+                                crate::verify::decl_summary(
+                                    &r.named_declaration,
+                                )
+                                .unwrap_or_default();
+                            let const_shape_pos = r
+                                .sig_evidence
+                                .iter()
+                                .filter_map(|t| {
+                                    let rest = t.strip_prefix("arg")?;
+                                    let (pos, rest) =
+                                        rest.split_once(':')?;
+                                    rest.strip_prefix("const-shape-")?;
+                                    pos.parse::<usize>().ok()
+                                })
+                                .collect();
+                            crate::annotation::ExportInput {
+                                ordinal: r.export.ordinal,
+                                name: r.export.name.clone(),
+                                rva: r.export.rva,
+                                forwarder: r.export.forwarder.is_some(),
+                                is_data: r.export_kind == "data",
+                                param_types: types,
+                                const_shape_pos,
+                                data_size_ub: r.data_size_ub,
+                                data_size_exact: r
+                                    .data_size_exact
+                                    .is_some(),
+                            }
+                        })
+                        .collect(),
+                }
+            })
+            .collect();
+        let ann = crate::annotation::compute_annotations(&inputs);
+        for ((idx, ei), notes) in &ann.arg_notes {
+            let mi = kit_modules[*idx];
+            ai.modules[mi].exports[*ei].observed_annotations =
+                notes.iter().map(|n| n.comment()).collect();
+        }
+        for ((idx, ei), note) in &ann.data_notes {
+            let mi = kit_modules[*idx];
+            ai.modules[mi].exports[*ei]
+                .observed_annotations
+                .push(note.comment());
+        }
+        Json::Obj(vec![
+            (
+                "arg_domain_compare_chain_slots".into(),
+                Json::int(ann.compare_chain_slots as i64),
+            ),
+            (
+                "arg_domain_bounds_check_slots".into(),
+                Json::int(ann.bounds_check_slots as i64),
+            ),
+            (
+                "data_observed_declarations".into(),
+                Json::int(ann.data_declarations as i64),
+            ),
+        ])
+    };
     let user_declared_names: HashSet<String> = kit_modules
         .iter()
         .zip(contexts.iter())
@@ -7847,6 +7937,7 @@ pub fn write_kit(
         ("confidence_axes".into(), axes_counts),
         ("interval_display".into(), interval_counts),
         ("data_exports".into(), Json::int(data_exports as i64)),
+        ("observed_annotations".into(), annotation_counts),
         (
             "ghidra_second_opinions".into(),
             Json::int(ai.ghidra_second_opinions as i64),
